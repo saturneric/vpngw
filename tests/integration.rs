@@ -3,20 +3,15 @@
 //! config → fwmarks → nftables ruleset. These are the flows a real boot and the web UI
 //! drive, minus the netlink/nft syscalls.
 
-use std::path::Path;
+mod common;
 
-use vpngw::config::{Config, EgressTarget, RuleSetRef};
+use common::{example, plan_for};
+use vpngw::config::{EgressTarget, RuleSetRef};
 use vpngw::net::firewall;
 use vpngw::net::marks::Marks;
 use vpngw::net::tables::Tables;
 use vpngw::state::Store;
 use vpngw::wg::keys::KeyPair;
-
-const EXAMPLE: &str = "config.example.yaml";
-
-fn example() -> Config {
-    Config::load(Path::new(EXAMPLE)).expect("example config must load")
-}
 
 /// The full device-management flow the web UI drives: load config, open a store,
 /// materialize the server key, create peers, render a peer's config + QR, then delete.
@@ -63,8 +58,7 @@ fn peer_management_flow() {
 #[test]
 fn dump_nft_ruleset_is_coherent() {
     let cfg = example();
-    let marks = Marks::preview(&cfg);
-    let json = firewall::ruleset(&cfg, "eth0", &marks);
+    let json = firewall::ruleset(&plan_for(&cfg).firewall);
 
     // Valid JSON with the expected top-level shape.
     let v: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -75,9 +69,14 @@ fn dump_nft_ruleset_is_coherent() {
     assert!(json.contains("killswitch"));
     assert!(json.contains("\"drop\""));
 
-    // Direct CIDRs from config are present as prefixes.
-    assert!(json.contains("129.13.0.0"));
-    assert!(json.contains("2a00:1398"));
+    // Every direct CIDR the config declares is present as a prefix. Derived from the
+    // config rather than hardcoded, so it tracks `config.example.yaml` instead of rotting.
+    let direct: Vec<&String> = cfg.routing.cidrs_to(EgressTarget::Direct).collect();
+    assert!(!direct.is_empty(), "the example config must carve out direct CIDRs");
+    for cidr in &direct {
+        let addr = cidr.split('/').next().unwrap();
+        assert!(json.contains(addr), "direct CIDR {cidr} missing from ruleset");
+    }
 
     // Exactly one masquerade per upstream tunnel plus one for the uplink.
     assert_eq!(json.matches("masquerade").count(), cfg.upstreams.len() + 1);
@@ -129,20 +128,24 @@ fn multi_upstream_split_routing() {
 
     // Egress tables resolve per target: direct -> main (254), each upstream a distinct id.
     let tables = Tables::preview(&cfg);
-    assert_eq!(tables.table_for(&EgressTarget::Direct), 254);
-    let a_tbl = tables.table_for(&EgressTarget::Upstream("airvpn".into()));
-    let u_tbl = tables.table_for(&EgressTarget::Upstream("us".into()));
+    assert_eq!(tables.table_for(&EgressTarget::Direct), Some(254));
+    let a_tbl = tables.table_for(&EgressTarget::Upstream("airvpn".into())).unwrap();
+    let u_tbl = tables.table_for(&EgressTarget::Upstream("us".into())).unwrap();
     assert_ne!(a_tbl, u_tbl, "each upstream gets a unique table id");
     assert_ne!(a_tbl, 254);
     assert_ne!(u_tbl, 254);
 
     // Preview marks are all distinct.
     let marks = Marks::preview(&cfg);
-    let (d, a, u) = (marks.direct(), marks.upstream("airvpn"), marks.upstream("us"));
+    let (d, a, u) = (
+        marks.direct(),
+        marks.upstream("airvpn").unwrap(),
+        marks.upstream("us").unwrap(),
+    );
     assert!(d != a && a != u && d != u, "every egress gets a unique mark");
 
     // The ruleset carries the `us` steering sets and its extra masquerade.
-    let json = firewall::ruleset(&cfg, "eth0", &marks);
+    let json = firewall::ruleset(&plan_for(&cfg).firewall);
     assert!(json.contains("via_us4"));
     assert!(json.contains("dom_us4"));
     assert_eq!(json.matches("masquerade").count(), 3); // airvpn + us + uplink
@@ -155,7 +158,7 @@ fn direct_default_disarms_killswitch() {
     let mut cfg = example();
     cfg.routing.default = Some(EgressTarget::Direct);
     assert!(!cfg.killswitch_armed());
-    let json = firewall::ruleset(&cfg, "eth0", &Marks::preview(&cfg));
+    let json = firewall::ruleset(&plan_for(&cfg).firewall);
     assert!(!json.contains("killswitch"));
     assert!(!json.contains("\"drop\""));
 }
