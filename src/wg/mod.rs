@@ -2,7 +2,6 @@
 
 pub mod keys;
 pub mod server;
-pub mod upstream;
 
 use askama::Template;
 use serde::{Deserialize, Serialize};
