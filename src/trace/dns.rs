@@ -116,6 +116,20 @@ impl Tracker {
         }
     }
 
+    /// Every still-fresh `(answer IP, hostname)` label. Expired entries are dropped on the
+    /// way past, so this doubles as a sweep.
+    ///
+    /// Used to re-seed the resolver-populated nftables sets after a firewall re-apply: that
+    /// reset cascades away every steered element, and without re-seeding a client that has
+    /// the answer cached keeps opening new connections to an IP that has silently lost its
+    /// egress until it next re-resolves.
+    pub fn cached_labels(&self) -> Vec<(IpAddr, String)> {
+        let mut cache = self.domain_cache.lock().unwrap();
+        let now = Instant::now();
+        cache.retain(|_, e| e.expires > now);
+        cache.iter().map(|(ip, e)| (*ip, e.host.clone())).collect()
+    }
+
     /// Recent queries for a device (newest last), or empty if it has asked nothing.
     pub fn recent_queries(&self, device_ip: IpAddr) -> Vec<QueryRecord> {
         self.dns_log
