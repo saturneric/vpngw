@@ -21,11 +21,30 @@ use crate::state::Store;
 use crate::trace::{EgressMap, Meter, Tracker};
 
 #[derive(Clone)]
-struct AppState {
+pub struct AppState {
     cfg: Arc<Config>,
     store: Arc<Mutex<Store>>,
     tracker: Arc<Tracker>,
     meter: Meter,
+    /// The controller, when the kernel planes are running. `None` under `--no-kernel`.
+    ctrl: Option<crate::controller::Handle>,
+    /// Bearer token required on `/api/*`, or `None` when auth is explicitly disabled.
+    token: Option<Arc<str>>,
+}
+
+impl AppState {
+    /// Assemble the shared state, reading the API token from the store (generating and
+    /// persisting an `auto` one on first boot).
+    pub async fn new(
+        cfg: Arc<Config>,
+        store: Arc<Mutex<Store>>,
+        tracker: Arc<Tracker>,
+        meter: Meter,
+        ctrl: Option<crate::controller::Handle>,
+    ) -> anyhow::Result<AppState> {
+        let token = store.lock().await.api_token(&cfg)?.map(Arc::from);
+        Ok(AppState { cfg, store, tracker, meter, ctrl, token })
+    }
 }
 
 /// Why the management server stopped — decides whether the caller tears the kernel
@@ -48,32 +67,19 @@ pub async fn serve(
     store: Arc<Mutex<Store>>,
     tracker: Arc<Tracker>,
     meter: Meter,
+    ctrl: Option<crate::controller::Handle>,
 ) -> anyhow::Result<ShutdownReason> {
     let listen = cfg.ui.listen;
-    let state = AppState {
-        cfg,
-        store,
-        tracker,
-        meter,
-    };
+    let state = AppState::new(cfg, store, tracker, meter, ctrl).await?;
+    match &state.token {
+        Some(t) => info!(token = %t, "API bearer token (send as `Authorization: Bearer <token>`)"),
+        None => warn!(
+            "ui.token is empty: the management API is UNAUTHENTICATED. Anyone who can reach \
+             {listen} can read every peer's private key and create new peers."
+        ),
+    }
 
-    let app = Router::new()
-        .route("/api/health", get(health))
-        .route("/api/version", get(version))
-        .route("/api/status", get(status))
-        .route("/api/rules", get(rules))
-        .route("/api/peers", get(list_peers).post(create_peer))
-        .route("/api/peers/{pubkey}", axum::routing::delete(delete_peer))
-        .route("/api/peers/{pubkey}/enabled", post(set_enabled))
-        .route("/api/peers/{pubkey}/config", get(peer_config))
-        .route("/api/peers/{pubkey}/qr", get(peer_qr))
-        .route("/api/peers/{pubkey}/dns", get(peer_dns))
-        .route("/api/wg/stats", get(wg_stats))
-        .route("/api/connections", get(connections))
-        .route("/api/traffic", get(traffic))
-        .with_state(state)
-        // Everything else is the embedded React UI (see the `web/` project).
-        .fallback(static_asset);
+    let app = router(state);
 
     let listener = tokio::net::TcpListener::bind(listen)
         .await
@@ -134,18 +140,121 @@ pub async fn serve(
     Ok(r)
 }
 
-// --- error helper: map anyhow to a 500 with message ---
-struct ApiError(anyhow::Error);
+
+/// Build the API + UI router. Split out from [`serve`] so the whole HTTP surface can be
+/// driven directly in tests (via `tower`'s `oneshot`) without binding a socket.
+pub fn router(state: AppState) -> Router {
+    // `/api/health` sits outside the token gate: it is what the container HEALTHCHECK and
+    // `--health-check` poll, and neither has anywhere to get a token from. It exposes only
+    // per-plane liveness booleans and the build id — no peer data, no key material, and no
+    // way to change anything.
+    let public = Router::new().route("/api/health", get(health));
+
+    let guarded = Router::new()
+        .route("/api/version", get(version))
+        .route("/api/controller", get(controller_status))
+        .route("/api/status", get(status))
+        .route("/api/rules", get(rules))
+        .route("/api/peers", get(list_peers).post(create_peer))
+        .route("/api/peers/{pubkey}", axum::routing::delete(delete_peer))
+        .route("/api/peers/{pubkey}/enabled", post(set_enabled))
+        .route("/api/peers/{pubkey}/config", get(peer_config))
+        .route("/api/peers/{pubkey}/qr", get(peer_qr))
+        .route("/api/peers/{pubkey}/dns", get(peer_dns))
+        .route("/api/wg/stats", get(wg_stats))
+        .route("/api/connections", get(connections))
+        .route("/api/traffic", get(traffic))
+        // `route_layer` runs only for paths that matched a route in *this* router, so the
+        // public health route and the SPA fallback stay reachable without a token.
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), require_token));
+
+    public
+        .merge(guarded)
+        .with_state(state)
+        // Everything else is the embedded React UI (see the `web/` project). Unauthenticated:
+        // it is a static bundle holding no data of its own, and gating it would only stop the
+        // page that asks for the token from loading.
+        .fallback(static_asset)
+}
+
+/// Reject any `/api/*` request without the configured bearer token.
+///
+/// Compared in constant time so a wrong token leaks nothing through timing. Skipped entirely
+/// when no token is configured, which the startup log calls out loudly.
+async fn require_token(
+    State(st): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some(expected) = st.token.as_deref() else { return next.run(req).await };
+
+    let presented = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or_default();
+
+    if constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+        next.run(req).await
+    } else {
+        // A fixed delay on failure. The token is 256 bits, so this is not what makes guessing
+        // infeasible — it caps the rate at which a scanner can generate log noise and burn
+        // connections.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        (StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response()
+    }
+}
+
+/// Byte comparison that does not short-circuit on the first mismatch.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+// --- error helper ---
+
+/// An API error and the status it maps to.
+///
+/// Everything used to become a 500 carrying the raw `anyhow` message, so "no such peer" was
+/// indistinguishable from a database failure and internal detail (SQLite messages, on-disk
+/// paths) leaked into responses. Client mistakes now get a 4xx and a fixed message; genuine
+/// internal failures keep the 500 and are logged rather than echoed.
+struct ApiError {
+    status: StatusCode,
+    message: String,
+    /// The underlying error, logged but never sent to the client.
+    source: Option<anyhow::Error>,
+}
+
+impl ApiError {
+    fn not_found(what: &str) -> ApiError {
+        ApiError { status: StatusCode::NOT_FOUND, message: what.to_string(), source: None }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (StatusCode::INTERNAL_SERVER_ERROR, self.0.to_string()).into_response()
+        if let Some(e) = &self.source {
+            warn!(status = %self.status, error = %format!("{e:#}"), "api request failed");
+        }
+        (self.status, self.message).into_response()
     }
 }
+
 impl<E: Into<anyhow::Error>> From<E> for ApiError {
     fn from(e: E) -> Self {
-        ApiError(e.into())
+        ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "internal error".to_string(),
+            source: Some(e.into()),
+        }
     }
 }
+
 type ApiResult<T> = Result<T, ApiError>;
 
 // --- embedded web UI ---
@@ -183,13 +292,23 @@ async fn static_asset(uri: Uri) -> Response {
 /// carries per-plane detail plus the running build id. Unauthenticated and cheap — this
 /// is what `scripts/update.sh` and the Docker `HEALTHCHECK` poll to decide a rollout.
 async fn health(State(st): State<AppState>) -> Response {
-    let h = crate::health::check(&st.cfg).await;
-    let code = if h.healthy {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    };
+    // Reads the controller's published observation rather than inspecting the kernel again.
+    let status = st.ctrl.as_ref().map(|c| c.status());
+    let h = crate::health::from_status(status.as_ref());
+    let code = if h.healthy { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
     (code, Json(h)).into_response()
+}
+
+/// The controller's full status: generations, phase, outstanding drift, failed actions, and
+/// per-upstream evidence. The diagnostic view behind `/api/health`'s single boolean.
+async fn controller_status(State(st): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    match st.ctrl.as_ref() {
+        Some(c) => Ok(Json(serde_json::to_value(c.status())?)),
+        None => Ok(Json(serde_json::json!({
+            "phase": "disabled",
+            "detail": "running with --no-kernel; no kernel state is managed",
+        }))),
+    }
 }
 
 /// The running build (version + git sha). Lets the orchestrator confirm the live process
@@ -256,9 +375,43 @@ async fn rules(State(st): State<AppState>) -> ApiResult<Json<serde_json::Value>>
     })))
 }
 
-async fn list_peers(State(st): State<AppState>) -> ApiResult<Json<Vec<crate::wg::Peer>>> {
+/// A peer as the listing exposes it: everything the UI needs, minus the key material.
+///
+/// The listing used to serialize the full `Peer`, handing out every device's private key and
+/// pre-shared key on a single request. Nothing needs them in bulk — the one legitimate use is
+/// showing a single device's config or QR, which `/config` and `/qr` serve individually — so
+/// the blast radius of the listing is now just metadata.
+#[derive(serde::Serialize)]
+struct PeerSummary {
+    public_key: String,
+    name: String,
+    address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    address6: Option<String>,
+    enabled: bool,
+    created_at: i64,
+    /// Whether the gateway holds this peer's private key, i.e. whether it can render a
+    /// client config for it. Lets the UI decide what to offer without seeing the key.
+    has_private_key: bool,
+}
+
+impl From<crate::wg::Peer> for PeerSummary {
+    fn from(p: crate::wg::Peer) -> PeerSummary {
+        PeerSummary {
+            public_key: p.public_key,
+            name: p.name,
+            address: p.address,
+            address6: p.address6,
+            enabled: p.enabled,
+            created_at: p.created_at,
+            has_private_key: p.private_key.is_some(),
+        }
+    }
+}
+
+async fn list_peers(State(st): State<AppState>) -> ApiResult<Json<Vec<PeerSummary>>> {
     let peers = st.store.lock().await.list_peers()?;
-    Ok(Json(peers))
+    Ok(Json(peers.into_iter().map(PeerSummary::from).collect()))
 }
 
 #[derive(Deserialize)]
@@ -266,16 +419,82 @@ struct CreateReq {
     name: String,
 }
 
+/// Longest accepted device name. Names are displayed in the UI and used to derive the
+/// downloaded config's filename; unbounded input was accepted before.
+const MAX_PEER_NAME: usize = 64;
+
+fn validate_name(name: &str) -> Result<String, ApiError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            message: "device name must not be empty".into(),
+            source: None,
+        });
+    }
+    if name.chars().count() > MAX_PEER_NAME {
+        return Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            message: format!("device name must be at most {MAX_PEER_NAME} characters"),
+            source: None,
+        });
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            message: "device name must not contain control characters".into(),
+            source: None,
+        });
+    }
+    Ok(name.to_string())
+}
+
+/// The one response that carries key material: a newly created peer, so the caller can build
+/// its client config. A dedicated type rather than the internal `Peer`, so a field added to the
+/// stored struct later cannot silently start appearing in API responses.
+#[derive(serde::Serialize)]
+pub struct PeerCreated {
+    pub public_key: String,
+    pub name: String,
+    pub address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address6: Option<String>,
+    pub enabled: bool,
+    pub created_at: i64,
+    /// Present exactly once, here. Every other endpoint returns [`PeerSummary`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preshared_key: Option<String>,
+}
+
+impl From<crate::wg::Peer> for PeerCreated {
+    fn from(p: crate::wg::Peer) -> PeerCreated {
+        PeerCreated {
+            public_key: p.public_key,
+            name: p.name,
+            address: p.address,
+            address6: p.address6,
+            enabled: p.enabled,
+            created_at: p.created_at,
+            private_key: p.private_key,
+            preshared_key: p.preshared_key,
+        }
+    }
+}
+
 async fn create_peer(
     State(st): State<AppState>,
     Json(req): Json<CreateReq>,
-) -> ApiResult<Json<crate::wg::Peer>> {
+) -> ApiResult<Json<PeerCreated>> {
     let peer = {
         let store = st.store.lock().await;
-        store.create_peer(&st.cfg, &req.name)?
+        store.create_peer(&st.cfg, &validate_name(&req.name)?)?
     };
-    resync(&st).await;
-    Ok(Json(peer))
+    // The one response that has to carry key material: the caller needs it to build a client
+    // config, and it is never retrievable in bulk afterwards.
+    resync(&st).await?;
+    Ok(Json(PeerCreated::from(peer)))
 }
 
 async fn delete_peer(
@@ -283,7 +502,7 @@ async fn delete_peer(
     Path(pubkey): Path<String>,
 ) -> ApiResult<StatusCode> {
     st.store.lock().await.delete_peer(&pubkey)?;
-    resync(&st).await;
+    resync(&st).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -298,7 +517,7 @@ async fn set_enabled(
     Json(req): Json<EnabledReq>,
 ) -> ApiResult<StatusCode> {
     st.store.lock().await.set_enabled(&pubkey, req.enabled)?;
-    resync(&st).await;
+    resync(&st).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -309,7 +528,7 @@ async fn peer_config(
     let store = st.store.lock().await;
     let peer = store
         .get_peer(&pubkey)?
-        .ok_or_else(|| anyhow::anyhow!("no such peer"))?;
+        .ok_or_else(|| ApiError::not_found("no such peer"))?;
     let key = store.server_private_key(&st.cfg)?;
     let conf = peer.client_config(&st.cfg, &key)?;
     Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], conf).into_response())
@@ -319,7 +538,7 @@ async fn peer_qr(State(st): State<AppState>, Path(pubkey): Path<String>) -> ApiR
     let store = st.store.lock().await;
     let peer = store
         .get_peer(&pubkey)?
-        .ok_or_else(|| anyhow::anyhow!("no such peer"))?;
+        .ok_or_else(|| ApiError::not_found("no such peer"))?;
     let key = store.server_private_key(&st.cfg)?;
     let svg = peer.client_config_qr_svg(&st.cfg, &key)?;
     Ok(([(header::CONTENT_TYPE, "image/svg+xml")], svg).into_response())
@@ -362,12 +581,14 @@ fn online_peers(cfg: &Config) -> std::collections::HashSet<String> {
 
 /// Reconstruct the fwmark→egress map from the fwmarks persisted in the store (the same
 /// values `net::marks` allocated and the firewall stamps onto each flow's ct mark). Read
-/// straight from the store so no netlink or running interface is needed. The `"direct"`
-/// slot name mirrors `net::marks::DIRECT_SLOT`; upstreams use their config name.
+/// straight from the store so no netlink or running interface is needed. The direct slot
+/// name comes from `net::marks::DIRECT_SLOT` rather than a duplicated literal: the two must
+/// agree or every direct flow is mis-attributed, and a rename would not have caught it.
 fn egress_map(cfg: &Config, store: &Store) -> anyhow::Result<EgressMap> {
     let mut marks: Vec<(u32, String)> = Vec::new();
-    if let Some(m) = store.get_fwmark("direct")? {
-        marks.push((m, "direct".to_string()));
+    use crate::net::marks::DIRECT_SLOT;
+    if let Some(m) = store.get_fwmark(DIRECT_SLOT)? {
+        marks.push((m, DIRECT_SLOT.to_string()));
     }
     for u in &cfg.upstreams {
         if let Some(m) = store.get_fwmark(&u.name)? {
@@ -392,14 +613,30 @@ async fn peer_dns(
         .lock()
         .await
         .get_peer(&pubkey)?
-        .ok_or_else(|| anyhow::anyhow!("no such peer"))?;
+        .ok_or_else(|| ApiError::not_found("no such peer"))?;
     Ok(Json(crate::trace::device_queries(&peer, &st.tracker)))
 }
 
-/// Push the current peer set to the running interface after a change (best-effort).
-async fn resync(st: &AppState) {
-    let store = st.store.lock().await;
-    if let Err(e) = crate::wg::server::resync(&st.cfg, &store) {
-        warn!(error = %e, "wg resync after API change failed (interface not up?)");
+/// How long an API mutation waits for the kernel to catch up before answering.
+const CONVERGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Tell the controller the peer set changed, and wait for it to converge.
+///
+/// The store row is already committed when this runs, so the question is only whether the
+/// kernel matches yet. Answering 2xx regardless — as this used to — told the operator a device
+/// was added and working when the interface had not been touched at all. Now the response
+/// distinguishes the two: 2xx means live, 503 means recorded and still converging.
+async fn resync(st: &AppState) -> ApiResult<()> {
+    let Some(ctrl) = st.ctrl.as_ref() else { return Ok(()) }; // --no-kernel: nothing to converge
+    let target = ctrl.status().desired_generation + 1;
+    ctrl.notify(crate::controller::Event::PeersChanged);
+    if ctrl.wait_converged(target, CONVERGE_TIMEOUT).await {
+        return Ok(());
     }
+    warn!("peer change did not reach the kernel within the timeout");
+    Err(ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        message: "change saved; the WireGuard interface has not caught up yet".to_string(),
+        source: None,
+    })
 }
