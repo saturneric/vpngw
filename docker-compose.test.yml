@@ -1,0 +1,30 @@
+# Test-only stack: a privileged container that can create network namespaces, program
+# nftables and move veth pairs around, so the kernel-conformance tests have a kernel to
+# conform to. Nothing here is used in production; see docker-compose.yml for that.
+services:
+  kerneltest:
+    build:
+      context: .
+      target: build # the build stage has cargo and the sources; the runtime stage has neither
+    # Namespaces, nftables and veth manipulation need more than NET_ADMIN alone: the harness
+    # creates named netns under /var/run/netns and enters them.
+    privileged: true
+    network_mode: none
+    working_dir: /src
+    volumes:
+      - .:/src
+      - cargo-registry:/usr/local/cargo/registry
+      - target-cache:/src/target
+    environment:
+      VPNGW_SKIP_WEB_BUILD: "1"
+      CARGO_TERM_COLOR: always
+    # `nft` and `nc` live in the runtime image, not the build one; install them here so the
+    # test stage does not need a bespoke image.
+    command: >
+      sh -c "apt-get update -qq
+      && apt-get install -y -qq --no-install-recommends nftables iproute2 netcat-openbsd
+      && cargo test --test kernel_routing --test kernel_packets -- --ignored --include-ignored --test-threads=1"
+
+volumes:
+  cargo-registry:
+  target-cache:

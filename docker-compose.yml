@@ -12,13 +12,23 @@ services:
     image: vpngw:${VPNGW_TAG:-current}
     container_name: vpngw
     # `wg0`'s listen_port must be reachable from the user's devices; DNAT publishes it.
-    # WireGuard is roaming UDP, so it tolerates the port-forward. 51821 is the API/UI, also
-    # reachable via the tunnel — bound to loopback here so only the host can hit it.
+    # WireGuard is roaming UDP, so it tolerates the port-forward.
+    #
+    # The API/UI on 51821 is bound to the host's loopback explicitly. Without the
+    # `127.0.0.1:` prefix Docker publishes on every host interface, which is what this
+    # previously did while the comment claimed otherwise — leaving a management API that can
+    # mint peers and hand out their configs reachable from the network. Reach it over SSH
+    # (`ssh -L 51821:localhost:51821 host`) or through the tunnel itself.
     ports:
       - "51820:51820/udp"
-      - "51821:51821/tcp"
+      - "127.0.0.1:51821:51821/tcp"
     cap_add:
       - NET_ADMIN
+    environment:
+      # The daemon's tracing filter defaults to `warn`, which suppressed the startup banner,
+      # "nftables ruleset applied", "policy routing installed", "upstream tunnel up" and the
+      # API token line — so a healthy boot produced no output at all.
+      VPNGW_LOG: ${VPNGW_LOG:-info}
     # Docker mounts /proc/sys read-only even with NET_ADMIN, so the daemon can't set its own
     # forwarding/rp_filter knobs — without these the gateway forwards nothing. Docker sets
     # them at container init: all are namespaced net.* sysctls, so
