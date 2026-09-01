@@ -68,6 +68,32 @@ impl Store {
         }
     }
 
+    /// The API bearer token: a literal/file value verbatim, or an `auto` token generated
+    /// once and persisted. `None` means authentication is disabled (an explicitly empty
+    /// literal).
+    ///
+    /// Auto tokens are 32 random bytes, base64-encoded — the same generator the WireGuard
+    /// keys use, so there is one source of randomness in the daemon.
+    pub fn api_token(&self, cfg: &Config) -> Result<Option<String>> {
+        use crate::config::Key;
+        let tok = match &cfg.ui.token {
+            Key::Literal(t) => t.trim().to_string(),
+            Key::File(p) => std::fs::read_to_string(p)
+                .with_context(|| format!("reading ui.token file {}", p.display()))?
+                .trim()
+                .to_string(),
+            Key::Auto => match self.meta_get("api_token")? {
+                Some(t) => t,
+                None => {
+                    let t = crate::wg::keys::generate_preshared();
+                    self.meta_set("api_token", &t)?;
+                    t
+                }
+            },
+        };
+        Ok((!tok.is_empty()).then_some(tok))
+    }
+
     // --- persisted fwmarks (auto-allocated per egress; see net::marks) ---
 
     /// The persisted fwmark for an egress `slot` (`"direct"` or an upstream name), if

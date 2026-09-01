@@ -8,7 +8,6 @@
 //! The app is a *control plane*: it configures kernel WireGuard, nftables and policy
 //! routing via netlink, and answers DNS. The kernel forwards at native speed.
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -18,7 +17,7 @@ use tracing::{info, warn};
 use tracing_subscriber::{prelude::*, EnvFilter};
 
 use vpngw::config::{self, Config};
-use vpngw::{api, dns, net, ruleset, state, trace, wg};
+use vpngw::{actors, api, controller, dns, net, ruleset, state, trace};
 
 /// `--version` string: crate version plus the git sha embedded by `build.rs`.
 const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("VPNGW_GIT_SHA"), ")");
@@ -50,6 +49,23 @@ struct Cli {
     /// Print the nftables ruleset that would be applied, then exit.
     #[arg(long)]
     dump_nft: bool,
+
+    /// Report which egress a destination would take, and why, then exit.
+    ///
+    /// Answers "why did this go out the wrong way?" from the config alone — no kernel, no
+    /// running daemon. Replays the same policy plan the daemon programs, printing every stage
+    /// of the decision: classification, mark, matched rule, table, egress, interface, outcome.
+    #[arg(long, value_name = "IP")]
+    explain_route: Option<std::net::IpAddr>,
+
+    /// With `--explain-route`: treat the flow as already established and pinned to this
+    /// conntrack mark, to see how an existing connection would be handled.
+    #[arg(long, value_name = "MARK", default_value_t = 0, requires = "explain_route")]
+    pinned_mark: u32,
+
+    /// With `--explain-route`: the destination port, so DNS interception can be shown.
+    #[arg(long = "port", value_name = "PORT", requires = "explain_route")]
+    explain_port: Option<u16>,
 
     /// Run only the DNS resolver plane (no kernel/WireGuard). For local testing.
     #[arg(long)]
@@ -86,12 +102,24 @@ async fn main() -> Result<()> {
 
     // Merge external sing-box rule-sets into the routing rules before anything reads them.
     // Keep the unmerged config so the periodic refresh can re-merge fresh copies later.
+    // On a blocking thread: `resolve_into` does synchronous HTTP with retries and sleeps, so
+    // on a cold cache behind a throttling CDN it can run for minutes. Left on the runtime it
+    // would block every worker before the kernel is programmed at all.
     let base_cfg = Arc::new(cfg.clone());
-    ruleset::resolve_into(&mut cfg);
+    cfg = tokio::task::spawn_blocking(move || {
+        ruleset::resolve_into(&mut cfg);
+        cfg
+    })
+    .await?;
+
+    if let Some(dst) = cli.explain_route {
+        print!("{}", net::sim::explain(&cfg, dst, cli.pinned_mark, cli.explain_port)?);
+        return Ok(());
+    }
 
     if cli.dump_nft {
         let uplink = net::routing::uplink(&cfg).unwrap_or_else(|_| "eth0".to_string());
-        print!("{}", net::firewall::ruleset(&cfg, &uplink, &net::marks::Marks::preview(&cfg)));
+        print!("{}", net::firewall::ruleset(&preview_plan(&cfg, &uplink)?.firewall));
         return Ok(());
     }
 
@@ -103,9 +131,16 @@ async fn main() -> Result<()> {
 
     if cli.dns_only {
         let routes = dns::spawn(&cfg, tracker.clone()).await?;
-        spawn_ruleset_refresh(base_cfg.clone(), cfg.clone(), routes, None);
-        info!("resolver-only mode; Ctrl-C to exit");
-        tokio::signal::ctrl_c().await?;
+        spawn_ruleset_refresh(base_cfg.clone(), cfg.clone(), routes, None, None);
+        info!("resolver-only mode; Ctrl-C or SIGTERM to exit");
+        // SIGTERM as well as SIGINT: under Docker this mode was killed ungracefully, since
+        // only `ctrl_c` was awaited.
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
         return Ok(());
     }
 
@@ -119,61 +154,79 @@ async fn main() -> Result<()> {
         Err(e) => warn!(error = %e, "IPv6 backfill failed"),
     }
 
-    // Kept for a full teardown on exit: the fwmarks identify the policy rules to remove.
-    // `fw_ctx` carries the uplink + marks so the rule-set refresh can re-apply the firewall
-    // when a rule-set's CIDRs change.
-    let mut fw_ctx: Option<(String, net::marks::Marks)> = None;
-    let marks = if cli.no_kernel {
+    // Resolver plane: DNS server (DoH forward + domain steering). Publishes a flag the
+    // controller observes, instead of being probed with a fresh TCP connection every check.
+    let resolver_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let routes = dns::spawn(&cfg, tracker.clone()).await?;
+    resolver_up.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    let store = Arc::new(tokio::sync::Mutex::new(store));
+
+    // The controller owns the kernel from here. Startup is simply its first reconcile pass,
+    // so the fail-closed ordering (firewall before anything can forward, `wg0` last) applies
+    // to a cold boot exactly as it does to drift repair — there is only one code path.
+    let ctrl = if cli.no_kernel {
         warn!("--no-kernel: skipping WireGuard/routing/firewall (dev mode)");
         None
     } else {
-        // Detect the physical uplink up front: needed by the firewall (source NAT + kill-switch).
+        // The physical uplink: the firewall needs it for source NAT and the kill-switch.
+        // Forwarding and rp_filter sysctls belong to Docker's compose `sysctls:` block, not
+        // the daemon — under bridge mode `/proc/sys` is read-only, so it could not set them.
         let uplink = net::routing::uplink(&cfg)?;
-        // Forwarding + reverse-path-filtering sysctls are owned by Docker's compose `sysctls:`
-        // block (all namespaced `net.*`, applied at container init), not the daemon: under bridge
-        // mode `/proc/sys` is read-only, so the daemon can't write them anyway.
-        // Device plane: bring up wg0 and sync peers. (Requires NET_ADMIN + wireguard module.)
-        wg::server::apply(&cfg, &store).await?;
-        // Auto-allocate the (persisted, conflict-free) fwmarks and routing-table ids the
-        // next two planes share.
-        let marks = net::marks::Marks::resolve(&cfg, &store).await?;
-        let tables = net::tables::Tables::resolve(&cfg, &store).await?;
-        // Traffic plane: upstream tunnel + policy routing + nftables (marking, NAT, kill-switch).
-        wg::upstream::apply(&cfg).await?;
-        net::routing::apply(&cfg, &marks, &tables).await?;
-        net::firewall::apply(&cfg, &uplink, &marks)?;
-        fw_ctx = Some((uplink, marks.clone()));
-        Some(marks)
+        // Auto-allocated, persisted, collision-free marks and table ids shared by every plane.
+        let (marks, tables) = {
+            let store = store.lock().await;
+            (
+                net::marks::Marks::resolve(&cfg, &store).await?,
+                net::tables::Tables::resolve(&cfg, &store).await?,
+            )
+        };
+
+        // Desired state is rebuilt from the store on demand, so a peer change becomes a new
+        // generation the controller converges on — not a side-channel poke at the kernel.
+        let build: controller::PlanBuilder = {
+            let (cfg, uplink, marks, tables, store) =
+                (cfg.clone(), uplink.clone(), marks.clone(), tables.clone(), store.clone());
+            Arc::new(move |generation| {
+                let store = store.blocking_lock();
+                let key = store.server_private_key(&cfg)?;
+                let peers = store.list_peers()?;
+                net::plan::PolicyPlan::from_config(
+                    &cfg, &uplink, &marks, &tables, &key, &peers, generation,
+                )
+            })
+        };
+
+        let plan = {
+            let store = store.lock().await;
+            let key = store.server_private_key(&cfg)?;
+            let peers = store.list_peers()?;
+            net::plan::PolicyPlan::from_config(
+                &cfg, &uplink, &marks, &tables, &key, &peers, 1,
+            )?
+        };
+        let kernel = Arc::new(actors::RealKernel::new(resolver_up.clone()));
+        Some(controller::start(kernel, plan, build).await?)
     };
 
-    // Resolver plane: DNS server (DoH forward + direct-domain routing).
-    let routes = dns::spawn(&cfg, tracker.clone()).await?;
-    // Periodically re-fetch rule-sets and hot-swap the steering table (and, on a CIDR
-    // change, re-apply the firewall).
-    spawn_ruleset_refresh(base_cfg.clone(), cfg.clone(), routes, fw_ctx);
+    // Periodically re-fetch rule-sets, hot-swap the DNS steering table, and hand the
+    // controller a new desired state when the resulting policy actually differs.
+    spawn_ruleset_refresh(base_cfg.clone(), cfg.clone(), routes, ctrl.clone(), Some(store.clone()));
 
     // Live throughput meter: samples per-device WireGuard counters once a second.
     let meter = trace::meter::spawn(cfg.clone());
 
     // Management API + web UI (serves until SIGINT/SIGTERM; reports which one).
-    let store = Arc::new(tokio::sync::Mutex::new(store));
-    let reason = api::serve(cfg.clone(), store, tracker, meter).await?;
+    let reason = api::serve(cfg.clone(), store, tracker, meter, ctrl.clone()).await?;
 
-    // Tear our nftables table down only when we're really going away: an interactive
-    // Ctrl-C, or an explicit --teardown-on-exit. A SIGTERM restart/upgrade leaves the
-    // kernel data plane (interfaces, routing, NAT, kill-switch) in place so forwarded
-    // traffic keeps flowing until the incoming process re-applies idempotently over it.
-    if let Some(marks) = &marks {
+    // Tear the kernel data plane down only when we are really going away: an interactive
+    // Ctrl-C, or an explicit --teardown-on-exit. A SIGTERM restart or upgrade leaves it in
+    // place so forwarded traffic keeps flowing until the incoming process converges over it.
+    if let Some(ctrl) = &ctrl {
         if cli.teardown_on_exit || reason == api::ShutdownReason::Interactive {
-            if let Err(e) = net::firewall::teardown(&cfg) {
-                warn!(error = %e, "nftables teardown failed");
-            } else {
-                info!("firewall torn down (network restored)");
-            }
-            // Also remove the policy `ip rule`s we installed, so a full teardown leaves no
-            // fwmark/iif rules behind (they're otherwise never torn down).
-            if let Err(e) = net::routing::teardown(&cfg, marks).await {
-                warn!(error = %e, "policy-rule teardown failed");
+            match ctrl.teardown().await {
+                Ok(()) => info!("kernel data plane torn down (network restored)"),
+                Err(e) => warn!(error = %e, "teardown failed"),
             }
         } else {
             info!("leaving kernel data plane in place for a seamless restart");
@@ -183,32 +236,33 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// The set of direct-egress CIDRs in a (merged) config — used to detect when a rule-set
-/// refresh changed the static direct sets and the firewall must be re-applied.
-fn direct_cidrs(cfg: &Config) -> BTreeSet<String> {
-    cfg.routing.cidrs_to(config::EgressTarget::Direct).cloned().collect()
-}
-
-/// Spawn the background rule-set refresh loop, if any rule-sets are configured. On each tick
-/// it re-fetches every rule-set (from a fresh clone of the unmerged `base` config), hot-swaps
-/// the DNS steering table, and — only when the direct CIDR set actually changed — re-applies
-/// the firewall (`fw` carries the uplink + marks; `None` under `--no-kernel`/`--dns-only`).
+/// Spawn the background rule-set refresh loop, if any rule-sets are configured.
+///
+/// Each tick re-fetches every rule-set from a fresh clone of the *unmerged* config (the merge
+/// appends, so it must never run twice on the same value), hot-swaps the DNS steering table so
+/// domain changes take effect on the next query, and hands the controller a new desired state.
+///
+/// It never touches the kernel itself. Deciding what the kernel needs is the controller's job,
+/// and routing a rule-set change through the same diff means it converges by the same path —
+/// and with the same fail-closed ordering — as everything else. It also means a refresh that
+/// changes no CIDRs and no domains costs nothing: the controller compares plan fingerprints.
 fn spawn_ruleset_refresh(
     base: Arc<Config>,
     initial: Arc<Config>,
     routes: dns::RouteHandle,
-    fw: Option<(String, net::marks::Marks)>,
+    ctrl: Option<controller::Handle>,
+    store: Option<Arc<tokio::sync::Mutex<state::Store>>>,
 ) {
     let Some(interval) = ruleset::min_refresh(&base) else {
         return; // no rule-sets → nothing to refresh
     };
+    let _ = initial;
     tokio::spawn(async move {
-        let mut prev_cidrs = direct_cidrs(&initial);
         let mut ticker = tokio::time::interval(interval);
         ticker.tick().await; // the first tick fires immediately — the initial merge already ran
         loop {
             ticker.tick().await;
-            // Re-merge on a blocking thread (the fetch/decode is synchronous I/O).
+            // Re-merge on a blocking thread: the fetch and decode are synchronous I/O.
             let base2 = base.clone();
             let merged = match tokio::task::spawn_blocking(move || {
                 let mut c = (*base2).clone();
@@ -224,27 +278,59 @@ fn spawn_ruleset_refresh(
                 }
             };
 
-            // Hot-swap the domain steering table so new/removed domains take effect live.
+            // Hot-swap the domain steering table so new or removed domains take effect live.
+            // A poisoned lock is recovered rather than skipped: the value behind it is an
+            // immutable `Arc` that a panicking reader cannot have left half-written.
+            let built = Arc::new(dns::build_routes(&merged));
             match routes.write() {
-                Ok(mut guard) => *guard = Arc::new(dns::build_routes(&merged)),
-                Err(e) => warn!(error = %e, "routes lock poisoned; skipping swap"),
+                Ok(mut guard) => *guard = built,
+                Err(poisoned) => *poisoned.into_inner() = built,
             }
 
-            // Static direct CIDRs only change for IP-bearing rule-sets (geoip); re-apply the
-            // firewall just when they do, to avoid needlessly resetting the dynamic sets.
-            if let Some((uplink, marks)) = &fw {
-                let new_cidrs = direct_cidrs(&merged);
-                if new_cidrs != prev_cidrs {
-                    match net::firewall::apply(&merged, uplink, marks) {
-                        Ok(()) => info!(cidrs = new_cidrs.len(), "rule-set CIDRs changed; firewall re-applied"),
-                        Err(e) => warn!(error = %e, "firewall re-apply after rule-set refresh failed"),
-                    }
-                    prev_cidrs = new_cidrs;
+            // Hand the controller the new desired state.
+            if let (Some(ctrl), Some(store)) = (&ctrl, &store) {
+                let generation = ctrl.status().desired_generation + 1;
+                let plan = {
+                    let store = store.lock().await;
+                    rebuild_plan(&merged, generation, &store)
+                };
+                match plan {
+                    Ok(p) => ctrl.notify(controller::Event::PlanChanged(Box::new(p))),
+                    Err(e) => warn!(error = %e, "could not rebuild the plan after a refresh"),
                 }
             }
             info!("rule-sets refreshed");
         }
     });
+}
+
+/// Rebuild the desired state from a merged config, reusing the marks and table ids already
+/// persisted for this gateway so a refresh never renumbers a live egress.
+fn rebuild_plan(
+    cfg: &Config,
+    generation: u64,
+    store: &state::Store,
+) -> Result<net::plan::PolicyPlan> {
+    let uplink = net::routing::uplink(cfg)?;
+    let marks = net::marks::Marks::from_store(cfg, store)?;
+    let tables = net::tables::Tables::from_store(cfg, store)?;
+    let key = store.server_private_key(cfg)?;
+    let peers = store.list_peers()?;
+    net::plan::PolicyPlan::from_config(cfg, &uplink, &marks, &tables, &key, &peers, generation)
+}
+
+/// A side-effect-free plan for `--dump-nft` and `--explain-route`: preview marks and table ids,
+/// no store, no kernel. Only the structure of the ruleset matters there.
+fn preview_plan(cfg: &Config, uplink: &str) -> Result<net::plan::PolicyPlan> {
+    net::plan::PolicyPlan::from_config(
+        cfg,
+        uplink,
+        &net::marks::Marks::preview(cfg),
+        &net::tables::Tables::preview(cfg),
+        "PREVIEW",
+        &[],
+        0,
+    )
 }
 
 /// Probe the running daemon's `/api/health` over loopback and map the result to an exit

@@ -5,13 +5,18 @@
 //! `wireguard-control` crate in [`crate::wg::server`]; here we only manage the
 //! interfaces themselves and the routing/rule tables around them.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use anyhow::{Context, Result};
 use futures::TryStreamExt;
+use ipnet::IpNet;
+use rtnetlink::packet_route::address::AddressAttribute;
+use rtnetlink::packet_route::route::RouteAttribute;
 use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute};
 use rtnetlink::{Handle, IpVersion, LinkUnspec, LinkWireguard, RouteMessageBuilder};
+
+use crate::net::routing::{PolicyRule, Selector};
 
 /// Open a netlink connection and spawn its background task, returning a handle.
 pub fn connect() -> Result<Handle> {
@@ -67,6 +72,18 @@ pub async fn set_mtu(handle: &Handle, index: u32, mtu: u32) -> Result<()> {
         .execute()
         .await
         .with_context(|| format!("setting link {index} mtu {mtu}"))?;
+    Ok(())
+}
+
+/// Delete a link by name. A link that is already gone is not an error.
+pub async fn del_link(handle: &Handle, name: &str) -> Result<()> {
+    let Some(idx) = link_index(handle, name).await? else { return Ok(()) };
+    handle
+        .link()
+        .del(idx)
+        .execute()
+        .await
+        .with_context(|| format!("deleting link {name}"))?;
     Ok(())
 }
 
@@ -135,36 +152,125 @@ pub async fn used_tables(handle: &Handle) -> Result<HashSet<u32>> {
     Ok(tables)
 }
 
-/// Remove every policy rule that belongs to us — one whose fwmark is in `our_marks`, or
-/// whose input interface is `iif` — across v4 and v6, returning how many were deleted.
+/// Read every policy rule currently installed, as [`PolicyRule`]s.
 ///
-/// Our fwmarks and wg interface are stable (persisted / configured), so any rule carrying
-/// them is unambiguously ours. Deleting them before re-installing the current generation
-/// converges the kernel to exactly one clean set even when an upstream's table id changed
-/// between runs: the policy rules are added idempotently and never otherwise torn down, so
-/// a stale rule pointing at the old table would linger forever (see [`crate::net::tables`]).
-/// Best-effort per rule — a rule that's already gone is not an error.
-pub async fn purge_our_rules(handle: &Handle, our_marks: &HashSet<u32>, iif: &str) -> Result<usize> {
-    let mut purged = 0;
+/// Used by the reconcile loop to tell "our rules are in place" from "someone flushed them".
+/// Rules are reported once even though each is installed for both families: the selector,
+/// table and priority are identical for v4 and v6, so the deduplicated set is what matters.
+/// A rule carrying neither a fwmark nor an `iif` (the kernel's own defaults) is skipped —
+/// we only ever ask whether *our* rules survived.
+pub async fn installed_rules(handle: &Handle) -> Result<Vec<PolicyRule>> {
+    let mut out: Vec<PolicyRule> = Vec::new();
     for v in [IpVersion::V4, IpVersion::V6] {
-        // Snapshot the dump before deleting — mutating the table mid-stream can disturb it.
+        let mut rules = handle.rule().get(v).execute();
+        while let Some(rule) = rules.try_next().await? {
+            let mut selector = None;
+            // Small table ids live in the compact header field, larger ones in the attribute.
+            let mut table = rule.header.table as u32;
+            let mut priority = 0u32;
+            for attr in &rule.attributes {
+                match attr {
+                    RuleAttribute::FwMark(m) => selector = Some(Selector::FwMark(*m)),
+                    RuleAttribute::Iifname(n) => selector = Some(Selector::Iif(n.clone())),
+                    RuleAttribute::Table(t) => table = *t,
+                    RuleAttribute::Priority(p) => priority = *p,
+                    _ => {}
+                }
+            }
+            let Some(selector) = selector else { continue };
+            let found = PolicyRule { selector, table, priority };
+            if !out.contains(&found) {
+                out.push(found);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Every address configured on a link, or an empty set if the link is absent.
+pub async fn link_addrs(handle: &Handle, name: &str) -> Result<BTreeSet<IpNet>> {
+    let Some(idx) = link_index(handle, name).await? else { return Ok(BTreeSet::new()) };
+    let mut out = BTreeSet::new();
+    let mut addrs = handle.address().get().set_link_index_filter(idx).execute();
+    while let Some(msg) = addrs.try_next().await? {
+        let prefix = msg.header.prefix_len;
+        for attr in &msg.attributes {
+            if let AddressAttribute::Address(ip) = attr {
+                if let Ok(net) = IpNet::new(*ip, prefix) {
+                    out.insert(net);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a routing table already holds a default route for this family.
+///
+/// Used by the reconcile pass to tell "the tunnel's table is populated" from "its default
+/// route went away with the interface", which is the difference between a working egress and
+/// a black hole.
+pub async fn has_default_route(handle: &Handle, table: u32, v6: bool) -> Result<bool> {
+    // The route dump is filtered by the message we hand `get`, so build an empty message of
+    // the right family rather than passing an `IpVersion`.
+    let probe = if v6 {
+        RouteMessageBuilder::<Ipv6Addr>::new().build()
+    } else {
+        RouteMessageBuilder::<Ipv4Addr>::new().build()
+    };
+    let mut routes = handle.route().get(probe).execute();
+    while let Some(r) = routes.try_next().await? {
+        let mut this_table = r.header.table as u32;
+        for attr in &r.attributes {
+            if let RouteAttribute::Table(t) = attr {
+                this_table = *t;
+            }
+        }
+        // Destination prefix length 0 and no destination attribute = the default route.
+        let is_default = r.header.destination_prefix_length == 0
+            && !r.attributes.iter().any(|a| matches!(a, RouteAttribute::Destination(_)));
+        if this_table == table && is_default {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Delete one policy rule, both families. A rule that is already gone is not an error.
+///
+/// Replaces the old blanket purge: converging one stale rule should remove exactly that rule,
+/// not every rule carrying one of our marks.
+pub async fn del_policy_rule(handle: &Handle, want: &PolicyRule) -> Result<()> {
+    for v in [IpVersion::V4, IpVersion::V6] {
         let mut msgs = Vec::new();
         let mut rules = handle.rule().get(v).execute();
         while let Some(rule) = rules.try_next().await? {
             msgs.push(rule);
         }
         for rule in msgs {
-            let ours = rule.attributes.iter().any(|a| match a {
-                RuleAttribute::FwMark(m) => our_marks.contains(m),
-                RuleAttribute::Iifname(name) => name.as_str() == iif,
-                _ => false,
-            });
-            if ours && handle.rule().del(rule).execute().await.is_ok() {
-                purged += 1;
+            if rule_matches(&rule, want) {
+                let _ = handle.rule().del(rule).execute().await;
             }
         }
     }
-    Ok(purged)
+    Ok(())
+}
+
+/// Whether a kernel rule message is the rule described by `want`.
+fn rule_matches(msg: &rtnetlink::packet_route::rule::RuleMessage, want: &PolicyRule) -> bool {
+    let mut table = msg.header.table as u32;
+    let mut priority = 0u32;
+    let mut selector = None;
+    for attr in &msg.attributes {
+        match attr {
+            RuleAttribute::FwMark(m) => selector = Some(Selector::FwMark(*m)),
+            RuleAttribute::Iifname(n) => selector = Some(Selector::Iif(n.clone())),
+            RuleAttribute::Table(t) => table = *t,
+            RuleAttribute::Priority(p) => priority = *p,
+            _ => {}
+        }
+    }
+    selector.as_ref() == Some(&want.selector) && table == want.table && priority == want.priority
 }
 
 /// Add an `ip rule` matching `fwmark` that looks up `table` (v4 or v6), at `priority`.

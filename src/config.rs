@@ -110,7 +110,7 @@ pub struct UpstreamConfig {
     pub peer_public_key: String,
     /// Optional pre-shared key.
     #[serde(default)]
-    pub preshared_key: Option<String>,
+    pub preshared_key: Option<Secret>,
     /// Concrete provider endpoint `ip:port` (AirVPN gives no auto-discovery here).
     pub endpoint: String,
     /// Provider-assigned tunnel address(es), e.g. `10.168.50.171/32`.
@@ -230,7 +230,7 @@ impl RoutingConfig {
 }
 
 /// An egress target: a named upstream tunnel, or the direct (non-VPN) path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum EgressTarget {
     Direct,
     Upstream(String),
@@ -289,11 +289,23 @@ pub struct DnsConfig {
 pub struct UiConfig {
     #[serde(default = "default_ui_listen")]
     pub listen: SocketAddr,
+    /// Bearer token required on every `/api/*` request.
+    ///
+    /// `auto` (the default) generates one on first boot, persists it in the state store and
+    /// logs it once at startup. `{ literal: … }` / `{ file: … }` pin a known value, which is
+    /// what you want if something else needs to call the API.
+    ///
+    /// This exists because the API is a full administrative surface — it can mint peers and
+    /// hand out their configs — and it was previously wide open to anyone who could reach
+    /// the port. Set `{ literal: "" }` to disable authentication, which is only reasonable
+    /// when the listen address is genuinely unreachable from anywhere untrusted.
+    #[serde(default)]
+    pub token: Key,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
-        UiConfig { listen: default_ui_listen() }
+        UiConfig { listen: default_ui_listen(), token: Key::Auto }
     }
 }
 
@@ -304,7 +316,7 @@ impl Default for UiConfig {
 ///   * `"<base64>"`                 -> `Literal`
 ///   * `{ literal: "<base64>" }`    -> `Literal`
 ///   * `{ file: /path/to/key }`     -> `File`
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Default)]
 pub enum Key {
     /// Generate on first boot and persist under `state_dir`.
     #[default]
@@ -314,6 +326,50 @@ pub enum Key {
     /// Read the base64 key from this file path.
     File(PathBuf),
 }
+
+/// Serializes as `"<redacted>"`, never as the key material.
+///
+/// `Key` is reachable from `Config` through `server.wg.private_key`, every
+/// `upstreams[].private_key` and `ui.token`. Nothing serializes a whole `Config` today, but
+/// the API does hand back hand-picked slices of it, and a future `json!(cfg)` or a debug
+/// endpoint would otherwise leak every secret the daemon holds. Redacting at the type makes
+/// that impossible by construction rather than by remembering.
+impl Serialize for Key {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Key::Auto => s.serialize_str("auto"),
+            Key::Literal(_) | Key::File(_) => s.serialize_str(REDACTED),
+        }
+    }
+}
+
+/// A configured secret held as a plain string (pre-shared keys). Deserializes transparently
+/// and serializes as `"<redacted>"`, for the same reason as [`Key`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Serialize for Secret {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(REDACTED)
+    }
+}
+
+impl From<String> for Secret {
+    fn from(s: String) -> Secret {
+        Secret(s)
+    }
+}
+
+/// What a redacted secret serializes to. Tests assert no response body contains real key
+/// material; this is what they see instead.
+pub const REDACTED: &str = "<redacted>";
 
 impl<'de> Deserialize<'de> for Key {
     fn deserialize<D>(de: D) -> Result<Self, D::Error>
@@ -520,6 +576,18 @@ impl Config {
                     anyhow::bail!("invalid domain_regex {re:?}: {e}");
                 }
             }
+            // CIDRs go into nftables sets verbatim. An unparseable one used to degrade to a
+            // plain string element and only blow up when `nft` rejected the whole ruleset —
+            // at which point the firewall (kill-switch included) fails to apply. Catch it at
+            // load instead, where the message can name the offending entry.
+            for c in &rule.cidrs {
+                if c.parse::<IpNet>().is_err() {
+                    anyhow::bail!(
+                        "routing rule to {:?} has an invalid cidr {c:?} (expected e.g. 10.0.0.0/8 or fc00::/7)",
+                        rule.to.as_str()
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -660,7 +728,7 @@ dns:
 
     #[test]
     fn key_file_spelling() {
-        assert!(matches!(key_of("{ file: /etc/wg.key }"), Key::File(p) if p == PathBuf::from("/etc/wg.key")));
+        assert!(matches!(key_of("{ file: /etc/wg.key }"), Key::File(p) if p == std::path::Path::new("/etc/wg.key")));
     }
 
     #[test]
@@ -760,6 +828,45 @@ dns:
     }
 
     #[test]
+    fn rejects_invalid_rule_cidrs() {
+        // CIDRs are spliced into nftables sets verbatim. A malformed one used to become a
+        // bogus set element and fail only when `nft` rejected the whole ruleset — which
+        // takes the kill-switch down with it. It must fail at load instead.
+        for bad in ["10.0.0.0/33", "10.0.0.0/notnum", "not-an-ip", "10.0.0.0/", "fc00::/129"] {
+            let mut cfg = base();
+            cfg.routing.rules.push(Rule {
+                to: EgressTarget::Direct,
+                cidrs: vec![bad.to_string()],
+                domains: vec![],
+                domain_keywords: vec![],
+                domain_regexes: vec![],
+                rule_sets: vec![],
+            });
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains(bad), "error should name the bad cidr {bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn accepts_valid_rule_cidrs_in_both_families() {
+        let mut cfg = base();
+        cfg.routing.rules.push(Rule {
+            to: EgressTarget::Direct,
+            cidrs: vec![
+                "10.0.0.0/8".into(),
+                "192.168.1.0/24".into(),
+                "fc00::/7".into(),
+                "2001:db8::/32".into(),
+            ],
+            domains: vec![],
+            domain_keywords: vec![],
+            domain_regexes: vec![],
+            rule_sets: vec![],
+        });
+        cfg.validate().expect("well-formed CIDRs must validate");
+    }
+
+    #[test]
     fn rejects_empty_dns_upstreams() {
         expect_invalid(|c| c.dns.upstreams.clear());
     }
@@ -849,8 +956,13 @@ dns:
         let cfg = Config::load(std::path::Path::new("config.example.yaml")).unwrap();
         assert_eq!(cfg.default_egress(), EgressTarget::Upstream("airvpn".into()));
         assert!(cfg.killswitch_armed());
-        // The example steers a good number of direct domains and CIDRs.
-        assert!(cfg.routing.domains_to(EgressTarget::Direct).count() > 10);
-        assert!(cfg.routing.cidrs_to(EgressTarget::Direct).count() > 5);
+        // The example carves out both domains and CIDRs to direct. Asserted by shape, not
+        // by count: the example config is documentation and its contents change.
+        assert!(cfg.routing.domains_to(EgressTarget::Direct).next().is_some());
+        assert!(cfg.routing.cidrs_to(EgressTarget::Direct).next().is_some());
+        // Both families are represented, so the v4/v6 split in the ruleset is exercised.
+        let direct: Vec<&String> = cfg.routing.cidrs_to(EgressTarget::Direct).collect();
+        assert!(direct.iter().any(|c| !c.contains(':')), "a v4 direct CIDR: {direct:?}");
+        assert!(direct.iter().any(|c| c.contains(':')), "a v6 direct CIDR: {direct:?}");
     }
 }
