@@ -39,13 +39,51 @@ fn bench_config_load(c: &mut Criterion) {
     g.finish();
 }
 
-/// nftables ruleset generation: pure JSON build, re-run on every config apply.
-fn bench_firewall_ruleset(c: &mut Criterion) {
+/// Desired-state derivation: runs on every config load and every rule-set refresh.
+fn bench_policy_plan(c: &mut Criterion) {
     let cfg = load_cfg();
     let marks = Marks::preview(&cfg);
-    c.bench_function("firewall_ruleset", |b| {
-        b.iter(|| firewall::ruleset(black_box(&cfg), black_box("eth0"), black_box(&marks)))
+    let tables = vpngw::net::tables::Tables::preview(&cfg);
+    c.bench_function("policy_plan", |b| {
+        b.iter(|| {
+            vpngw::net::plan::PolicyPlan::from_config(
+                black_box(&cfg),
+                black_box("eth0"),
+                black_box(&marks),
+                black_box(&tables),
+                black_box("KEY"),
+                black_box(&[]),
+                1,
+            )
+            .unwrap()
+        })
     });
+}
+
+/// nftables ruleset generation: pure JSON build, re-run on every firewall apply.
+fn bench_firewall_ruleset(c: &mut Criterion) {
+    let cfg = load_cfg();
+    let plan = vpngw::net::plan::PolicyPlan::from_config(
+        &cfg,
+        "eth0",
+        &Marks::preview(&cfg),
+        &vpngw::net::tables::Tables::preview(&cfg),
+        "KEY",
+        &[],
+        1,
+    )
+    .unwrap();
+    c.bench_function("firewall_ruleset", |b| {
+        b.iter(|| firewall::ruleset(black_box(&plan.firewall)))
+    });
+}
+
+/// The egress oracle: one decision per `--explain-route` and per flow-matrix case.
+fn bench_simulator_decide(c: &mut Criterion) {
+    let cfg = load_cfg();
+    let sim = vpngw::net::sim::Simulator::preview(&cfg, "eth0").unwrap();
+    let flow = vpngw::net::sim::Flow::new("wg0", "1.1.1.1".parse().unwrap());
+    c.bench_function("simulator_decide", |b| b.iter(|| sim.decide(black_box(&flow))));
 }
 
 /// WireGuard key operations: one keypair + PSK per new peer; pubkey derivation per config render.
@@ -150,7 +188,9 @@ fn bench_decode_key(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_config_load,
+    bench_policy_plan,
     bench_firewall_ruleset,
+    bench_simulator_decide,
     bench_keys,
     bench_client_config,
     bench_peer_allocation,
