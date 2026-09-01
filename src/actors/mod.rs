@@ -1,0 +1,103 @@
+//! Subsystem actors: the only code that touches the kernel.
+//!
+//! Each actor owns exactly one subsystem and does exactly two things for it: `observe` it into
+//! the controller's snapshot, and `perform` an [`Action`] the controller decided on. Actors
+//! never interpret [`Config`](crate::config::Config), never decide global policy, and never
+//! schedule themselves — that is the controller's job. Conversely the controller holds no
+//! `nft`, netlink or WireGuard detail; it only orders actions.
+//!
+//! Actors converge *incrementally*. Given "one policy rule is missing", the routing actor adds
+//! that rule; it does not purge and rebuild the rule set. Given "the static firewall policy
+//! differs", the firewall actor updates the static objects in place and leaves the resolver's
+//! dynamic sets alone. Resetting a subsystem is reserved for the case where it is genuinely
+//! absent.
+
+pub mod firewall;
+pub mod routing;
+pub mod upstream;
+pub mod wireguard;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::Result;
+use async_trait::async_trait;
+
+use crate::controller::diff::Action;
+use crate::controller::state::KernelSnapshot;
+use crate::net::plan::PolicyPlan;
+
+/// The controller's window onto the machine.
+///
+/// A trait so tests can drive full convergence against an in-memory kernel: the controller
+/// logic, the ordering and the fail-closed guarantees are then exercised without root, netlink
+/// or `nft`.
+#[async_trait]
+pub trait Kernel: Send + Sync + 'static {
+    /// Read current state. Must not mutate anything.
+    async fn observe(&self, plan: &PolicyPlan) -> Result<KernelSnapshot>;
+
+    /// Carry out one action. Should be the smallest safe change that satisfies it.
+    async fn perform(&self, action: &Action, plan: &PolicyPlan) -> Result<()>;
+
+    /// Remove everything we installed, in the order that never opens a leak.
+    async fn teardown(&self, plan: &PolicyPlan) -> Result<()>;
+}
+
+/// The real kernel, composed of the four subsystem actors.
+pub struct RealKernel {
+    /// Set by the resolver task once its sockets are bound. Reading a flag beats opening a TCP
+    /// connection to ourselves on every health check.
+    pub resolver_up: Arc<AtomicBool>,
+}
+
+impl RealKernel {
+    pub fn new(resolver_up: Arc<AtomicBool>) -> RealKernel {
+        RealKernel { resolver_up }
+    }
+}
+
+#[async_trait]
+impl Kernel for RealKernel {
+    async fn observe(&self, plan: &PolicyPlan) -> Result<KernelSnapshot> {
+        Ok(KernelSnapshot {
+            taken_at: Instant::now(),
+            firewall: firewall::observe(plan).await,
+            routing: routing::observe(plan).await?,
+            device: wireguard::observe(plan).await,
+            upstreams: upstream::observe(plan).await,
+            resolver_listening: self.resolver_up.load(Ordering::Relaxed),
+        })
+    }
+
+    async fn perform(&self, action: &Action, plan: &PolicyPlan) -> Result<()> {
+        match action.subsystem() {
+            crate::controller::diff::Subsystem::Firewall => firewall::perform(action, plan).await,
+            crate::controller::diff::Subsystem::Routing => routing::perform(action, plan).await,
+            crate::controller::diff::Subsystem::Upstream => upstream::perform(action, plan).await,
+            crate::controller::diff::Subsystem::Device => wireguard::perform(action, plan).await,
+        }
+    }
+
+    async fn teardown(&self, plan: &PolicyPlan) -> Result<()> {
+        // Device first: with `wg0` gone nothing can enter, so the kill-switch and policy rules
+        // can come down behind it without ever exposing a forwarding path. The reverse order
+        // would open exactly the leak this teardown exists to avoid.
+        let mut first_err = None;
+        for r in [
+            wireguard::teardown(plan).await,
+            firewall::teardown().await,
+            routing::teardown(plan).await,
+        ] {
+            if let Err(e) = r {
+                tracing::warn!(error = %e, "teardown step failed");
+                first_err.get_or_insert(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
