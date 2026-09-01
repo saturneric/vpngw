@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use ipnet::IpNet;
 use tracing::{debug, info, warn};
 
 use crate::config::{Config, Rule, RuleSetRef};
@@ -90,7 +91,16 @@ pub fn resolve_into(cfg: &mut Config) {
                     domains.extend(decoded.domains);
                     domain_keywords.extend(decoded.keywords);
                     domain_regexes.extend(decoded.regexes);
-                    cidrs.extend(decoded.cidrs);
+                    // Rule-set CIDRs are remote input and go straight into nftables sets, so
+                    // a single malformed entry would make the whole ruleset unappliable —
+                    // taking the kill-switch down with it. Drop the bad ones and keep going.
+                    let (ok, bad): (Vec<String>, Vec<String>) =
+                        decoded.cidrs.into_iter().partition(|c| c.parse::<IpNet>().is_ok());
+                    if !bad.is_empty() {
+                        warn!(url = %rs.url, count = bad.len(), sample = %bad[0],
+                              "dropping unparseable cidrs from rule-set");
+                    }
+                    cidrs.extend(ok);
                 }
                 // `{:#}` unrolls the anyhow chain so the log names the *underlying* transport /
                 // decode failure, not just the outer "fetching <url>" context.

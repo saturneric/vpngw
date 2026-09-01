@@ -66,8 +66,56 @@ const ITEM_WIFI_SSID: u8 = 14;
 const ITEM_WIFI_BSSID: u8 = 15;
 const ITEM_FINAL: u8 = 0xFF;
 
-/// Decode a `.srs` byte buffer into routing-ready domains and CIDRs.
+/// Resource bounds enforced while decoding.
+///
+/// A `.srs` is fetched over the network from a URL in the config, so its bytes are not
+/// trusted input: a hostile or corrupted file must fail the decode, never exhaust memory or
+/// the stack. Every bound here is checked during the parse rather than validated afterwards,
+/// so the *peak* cost of a decode is bounded, not just its result.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Cap on the zlib stream's decompressed size. Without this a decompression bomb — a few
+    /// KiB expanding to gigabytes — is an OOM rather than an error.
+    pub max_decompressed: usize,
+    /// Cap on nested `logical` rules. These recurse, so an adversarial file could otherwise
+    /// overflow the stack, which aborts the process (a stack overflow is not a catchable
+    /// panic). Real rule-sets nest one or two levels.
+    pub max_rule_depth: u32,
+    /// Cap on succinct-trie depth, which equals the byte length of the longest stored
+    /// matcher — the trie walk recurses once per byte. A legal DNS name is at most 253
+    /// bytes and sing-box prepends one sentinel, so this is a generous bound that still
+    /// keeps the walk's stack depth finite on a crafted file.
+    pub max_domain_len: u32,
+    /// Cap on the total number of matchers accumulated across every rule in the file.
+    pub max_entries: usize,
+}
+
+impl Limits {
+    /// Bounds for a real rule-set. The largest published geosite categories decompress to a
+    /// few MiB and hold low hundreds of thousands of entries, so these leave ample headroom
+    /// while keeping a hostile file's cost bounded.
+    pub const DEFAULT: Limits = Limits {
+        max_decompressed: 64 * 1024 * 1024,
+        max_rule_depth: 32,
+        max_domain_len: 512,
+        max_entries: 2_000_000,
+    };
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits::DEFAULT
+    }
+}
+
+/// Decode a `.srs` byte buffer into routing-ready domains and CIDRs, under [`Limits::DEFAULT`].
 pub fn decode(bytes: &[u8]) -> Result<Decoded> {
+    decode_with(bytes, &Limits::DEFAULT)
+}
+
+/// Decode under explicit resource [`Limits`]. Exceeding any bound is an `Err`, never a panic,
+/// an abort, or unbounded allocation.
+pub fn decode_with(bytes: &[u8], limits: &Limits) -> Result<Decoded> {
     if bytes.len() < 4 || &bytes[0..3] != b"SRS" {
         bail!("not a sing-box rule-set (bad magic)");
     }
@@ -75,16 +123,23 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded> {
     // We parse by item tag, and the tags we consume (domain=2, ip_cidr=6, final=0xFF) have
     // been stable across every `.srs` version, so we accept any version and let an unknown
     // item — not the version number — be the thing that fails.
-    let mut z = flate2::read::ZlibDecoder::new(&bytes[4..]);
+    //
+    // Read through `take(max + 1)`: hitting the cap means the stream was longer than allowed,
+    // and we stop there rather than letting `read_to_end` grow the buffer without limit.
+    let cap = limits.max_decompressed;
+    let mut z = flate2::read::ZlibDecoder::new(&bytes[4..]).take(cap as u64 + 1);
     let mut body = Vec::new();
     z.read_to_end(&mut body)
         .with_context(|| format!("decompressing rule-set (version {version})"))?;
+    if body.len() > cap {
+        bail!("rule-set decompresses to more than {cap} bytes; refusing (decompression bomb?)");
+    }
 
     let mut cur = Cursor::new(&body);
     let rule_count = cur.uvarint().context("reading rule count")?;
-    let mut acc = Acc::default();
+    let mut acc = Acc::new(limits.max_entries);
     for i in 0..rule_count {
-        read_rule(&mut cur, &mut acc).with_context(|| format!("reading rule[{i}]"))?;
+        read_rule(&mut cur, &mut acc, limits, 0).with_context(|| format!("reading rule[{i}]"))?;
     }
     Ok(Decoded {
         domains: acc.domains.into_iter().collect(),
@@ -95,41 +150,77 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded> {
 }
 
 /// De-duplicating accumulator for the matchers gathered across a rule-set's rules.
+///
+/// Tracks a running total against [`Limits::max_entries`]: the count is of entries *offered*,
+/// not of the de-duplicated result, so a file that repeats one domain a billion times is
+/// rejected on cost rather than on its (tiny) output.
 #[derive(Default)]
 struct Acc {
     domains: BTreeSet<String>,
     keywords: BTreeSet<String>,
     regexes: BTreeSet<String>,
     cidrs: BTreeSet<String>,
+    offered: usize,
+    max_entries: usize,
 }
 
-fn read_rule(cur: &mut Cursor, acc: &mut Acc) -> Result<()> {
+impl Acc {
+    fn new(max_entries: usize) -> Acc {
+        Acc { max_entries, ..Acc::default() }
+    }
+
+    /// Charge `n` entries against the budget, failing if it is exhausted.
+    fn charge(&mut self, n: usize) -> Result<()> {
+        self.offered = self.offered.saturating_add(n);
+        if self.offered > self.max_entries {
+            bail!("rule-set holds more than {} matchers; refusing", self.max_entries);
+        }
+        Ok(())
+    }
+}
+
+fn read_rule(cur: &mut Cursor, acc: &mut Acc, limits: &Limits, depth: u32) -> Result<()> {
+    // Depth is checked on entry, before any further recursion, so the guard holds however
+    // deeply the file nests.
+    if depth > limits.max_rule_depth {
+        bail!("rule nesting deeper than {} levels; refusing", limits.max_rule_depth);
+    }
     match cur.u8().context("rule type")? {
-        0 => read_default_rule(cur, acc),
-        1 => read_logical_rule(cur, acc),
+        0 => read_default_rule(cur, acc, limits, depth),
+        1 => read_logical_rule(cur, acc, limits, depth),
         other => bail!("unknown rule type {other}"),
     }
 }
 
 /// A logical rule is `mode(u8), count(uvarint), sub-rules…, invert(u8)`. We recurse into
 /// the sub-rules so an `and`/`or` wrapper around a domain set still yields its domains.
-fn read_logical_rule(cur: &mut Cursor, acc: &mut Acc) -> Result<()> {
+///
+/// `depth` bounds that recursion: a file nesting logical rules a million deep would otherwise
+/// overflow the stack, which aborts the process rather than raising a catchable panic.
+fn read_logical_rule(cur: &mut Cursor, acc: &mut Acc, limits: &Limits, depth: u32) -> Result<()> {
     let _mode = cur.u8().context("logical mode")?;
     let count = cur.uvarint().context("logical sub-rule count")?;
     for i in 0..count {
-        read_rule(cur, acc).with_context(|| format!("logical sub-rule[{i}]"))?;
+        read_rule(cur, acc, limits, depth + 1)
+            .with_context(|| format!("logical sub-rule[{i}]"))?;
     }
     let _invert = cur.u8().context("logical invert")?;
     Ok(())
 }
 
-fn read_default_rule(cur: &mut Cursor, acc: &mut Acc) -> Result<()> {
+fn read_default_rule(cur: &mut Cursor, acc: &mut Acc, limits: &Limits, _depth: u32) -> Result<()> {
     loop {
         let item = cur.u8().context("rule item type")?;
         match item {
-            ITEM_DOMAIN => acc.domains.extend(read_domain_matcher(cur)?),
+            ITEM_DOMAIN => {
+                let domains = read_domain_matcher(cur, limits)?;
+                acc.charge(domains.len())?;
+                acc.domains.extend(domains);
+            }
             ITEM_DOMAIN_KEYWORD => {
-                for k in read_string_list(cur)? {
+                let list = read_string_list(cur)?;
+                acc.charge(list.len())?;
+                for k in list {
                     let k = k.trim().to_ascii_lowercase();
                     if !k.is_empty() {
                         acc.keywords.insert(k);
@@ -137,16 +228,22 @@ fn read_default_rule(cur: &mut Cursor, acc: &mut Acc) -> Result<()> {
                 }
             }
             ITEM_DOMAIN_REGEX => {
-                for r in read_string_list(cur)? {
+                let list = read_string_list(cur)?;
+                acc.charge(list.len())?;
+                for r in list {
                     if !r.is_empty() {
                         acc.regexes.insert(r);
                     }
                 }
             }
-            ITEM_IP_CIDR => acc.cidrs.extend(read_ip_set(cur).context("ip_cidr")?),
+            ITEM_IP_CIDR => {
+                let cidrs = read_ip_set(cur, limits).context("ip_cidr")?;
+                acc.charge(cidrs.len())?;
+                acc.cidrs.extend(cidrs);
+            }
             // Source CIDRs don't constrain the *destination* egress, so drop them.
             ITEM_SOURCE_IP_CIDR => {
-                read_ip_set(cur).context("source_ip_cidr")?;
+                read_ip_set(cur, limits).context("source_ip_cidr")?;
             }
             // Self-describing items we have no matcher for: consume and discard.
             ITEM_QUERY_TYPE | ITEM_SOURCE_PORT | ITEM_PORT => {
@@ -196,14 +293,19 @@ fn read_uint16_list(cur: &mut Cursor) -> Result<()> {
 /// The compiled IP range set (`srs/ip_set.go`): `version(u8)==1`, `len(u64 BE)`, then each
 /// range as `fromLen(uvarint)+bytes` / `toLen(uvarint)+bytes` (4-byte v4 or 16-byte v6
 /// addresses). Each `[from,to]` range is expanded to minimal CIDR prefixes.
-fn read_ip_set(cur: &mut Cursor) -> Result<Vec<String>> {
+fn read_ip_set(cur: &mut Cursor, limits: &Limits) -> Result<Vec<String>> {
     let version = cur.u8()?;
     if version != 1 {
         bail!("unsupported ip-set version {version}");
     }
     let len = cur.u64_be()?;
+    // `len` itself is bounded by the remaining input (every iteration consumes bytes), but a
+    // single range expands to up to 2×bits prefixes, so the *output* needs its own cap.
     let mut out = Vec::new();
     for _ in 0..len {
+        if out.len() > limits.max_entries {
+            bail!("ip-set expands to more than {} prefixes; refusing", limits.max_entries);
+        }
         let from_len = cur.uvarint()? as usize;
         let from = cur.take(from_len)?;
         let to_len = cur.uvarint()? as usize;
@@ -248,7 +350,7 @@ const ROOT_LABEL: u8 = b'\n';
 /// dot-trimmed suffix. sing-box stores each entry reversed with an optional sentinel
 /// prefix; we reverse back, strip the sentinel and any leading dot, and de-duplicate — the
 /// union of exact `domain` and `domain_suffix` entries, all treated as suffixes by vpngw.
-fn read_domain_matcher(cur: &mut Cursor) -> Result<Vec<String>> {
+fn read_domain_matcher(cur: &mut Cursor, limits: &Limits) -> Result<Vec<String>> {
     let _set_version = cur.u8().context("succinct set version")?;
     let leaves = cur.u64_slice().context("succinct leaves")?;
     let label_bitmap = cur.u64_slice().context("succinct label bitmap")?;
@@ -256,7 +358,7 @@ fn read_domain_matcher(cur: &mut Cursor) -> Result<Vec<String>> {
     let set = SuccinctSet { leaves, label_bitmap, labels };
 
     let mut out = Vec::new();
-    for key in set.keys() {
+    for key in set.keys(limits)? {
         // `keys()` yields the stored (reversed) form; reverse it back to the marked domain.
         let marked = reverse_utf8(&key);
         let bytes = marked.as_bytes();
@@ -277,6 +379,10 @@ fn read_domain_matcher(cur: &mut Cursor) -> Result<Vec<String>> {
 /// A LOUDS-encoded succinct trie of byte strings (`sing/common/domain/set.go`). We only
 /// need full enumeration (`keys`), so instead of the crate's rank/select lookup tables we
 /// precompute a zero-prefix count and per-node block offsets in one linear pass.
+///
+/// Every index into the three arrays below is derived from values *inside* the file, so on a
+/// corrupt or hostile rule-set they can point anywhere. Enumeration therefore treats a
+/// malformed trie as a decode error: no unchecked indexing, no unbounded recursion.
 struct SuccinctSet {
     leaves: Vec<u64>,
     label_bitmap: Vec<u64>,
@@ -284,10 +390,10 @@ struct SuccinctSet {
 }
 
 impl SuccinctSet {
-    fn keys(&self) -> Vec<Vec<u8>> {
+    fn keys(&self, limits: &Limits) -> Result<Vec<Vec<u8>>> {
         let nbits = self.label_bitmap.len() * 64;
         if nbits == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         // zeros_upto[i] = number of 0-bits in label_bitmap[0..i]; countZeros(bm, i).
         // block_start[k] = bit index just past the k-th 1-bit (node k's child block);
@@ -304,39 +410,78 @@ impl SuccinctSet {
             zeros_upto[i + 1] = zeros;
         }
 
-        let mut out = Vec::new();
-        let mut key = Vec::new();
-        self.walk(0, 0, &zeros_upto, &block_start, &mut key, &mut out);
-        out
+        let mut ctx = Walk {
+            zeros_upto: &zeros_upto,
+            block_start: &block_start,
+            nbits,
+            max_depth: limits.max_domain_len,
+            max_keys: limits.max_entries,
+            key: Vec::new(),
+            out: Vec::new(),
+        };
+        self.walk(0, 0, 0, &mut ctx)?;
+        Ok(ctx.out)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        &self,
-        node_id: usize,
-        start_bm: usize,
-        zeros_upto: &[u32],
-        block_start: &[usize],
-        key: &mut Vec<u8>,
-        out: &mut Vec<Vec<u8>>,
-    ) {
+    /// Depth-first enumeration. Returns an error rather than panicking on any index the file
+    /// puts out of range, and stops at `max_depth` / `max_keys`.
+    fn walk(&self, node_id: usize, start_bm: usize, depth: u32, ctx: &mut Walk) -> Result<()> {
+        if depth > ctx.max_depth {
+            bail!("succinct trie entry longer than {} bytes; refusing", ctx.max_depth);
+        }
         if get_bit(&self.leaves, node_id) != 0 {
-            out.push(key.clone());
+            if ctx.out.len() >= ctx.max_keys {
+                bail!("succinct trie holds more than {} entries; refusing", ctx.max_keys);
+            }
+            ctx.out.push(ctx.key.clone());
         }
         let mut bm = start_bm;
         loop {
-            if get_bit(&self.label_bitmap, bm) != 0 {
-                return; // end of this node's child block
+            // Past the end of the bitmap the reference implementation would read zeros
+            // forever; stop instead, so a truncated or crafted bitmap terminates.
+            if bm >= ctx.nbits {
+                return Ok(());
             }
-            let label = self.labels[bm - node_id];
-            let next_node = zeros_upto[bm + 1] as usize;
-            let next_bm = block_start[next_node];
-            key.push(label);
-            self.walk(next_node, next_bm, zeros_upto, block_start, key, out);
-            key.pop();
+            if get_bit(&self.label_bitmap, bm) != 0 {
+                return Ok(()); // end of this node's child block
+            }
+            // `bm - node_id` is the reference code's label index; both operands come from the
+            // file, so the subtraction can underflow and the result can exceed `labels`.
+            let label = bm
+                .checked_sub(node_id)
+                .and_then(|i| self.labels.get(i))
+                .copied()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("succinct trie label index out of range (corrupt rule-set)")
+                })?;
+            let next_node = *ctx
+                .zeros_upto
+                .get(bm + 1)
+                .ok_or_else(|| anyhow::anyhow!("succinct trie rank index out of range"))?
+                as usize;
+            let next_bm = *ctx
+                .block_start
+                .get(next_node)
+                .ok_or_else(|| anyhow::anyhow!("succinct trie child block out of range"))?;
+            ctx.key.push(label);
+            let r = self.walk(next_node, next_bm, depth + 1, ctx);
+            ctx.key.pop();
+            r?;
             bm += 1;
         }
     }
+}
+
+/// Scratch state threaded through [`SuccinctSet::walk`], kept in one struct so the recursive
+/// call stays a two-argument call rather than an eight-argument one.
+struct Walk<'a> {
+    zeros_upto: &'a [u32],
+    block_start: &'a [usize],
+    nbits: usize,
+    max_depth: u32,
+    max_keys: usize,
+    key: Vec<u8>,
+    out: Vec<Vec<u8>>,
 }
 
 /// Bit `i` of a little-endian `[]uint64` bitmap. Out-of-range indices read as 0 (the leaves
@@ -450,6 +595,14 @@ impl<'a> Cursor<'a> {
                 }
                 return Ok(x | (b as u64) << s);
             }
+            // Check the shift *before* performing it. A run of continuation bytes (every byte
+            // with the high bit set) drives `s` past 63, and `<<` on a u64 by 64 or more is a
+            // panic in debug builds and undefined-ish nonsense in release. Go's reference
+            // implementation bails after 10 groups for the same reason; this is the equivalent
+            // bound expressed in bits.
+            if s >= 64 {
+                bail!("uvarint overflows u64");
+            }
             x |= ((b & 0x7f) as u64) << s;
             s += 7;
         }
@@ -458,7 +611,10 @@ impl<'a> Cursor<'a> {
     /// `len(uvarint)` then `len` big-endian u64 words (`readUint64Slice`).
     fn u64_slice(&mut self) -> Result<Vec<u64>> {
         let len = self.uvarint()? as usize;
-        let bytes = self.take(len * 8)?;
+        // `len` is a file-supplied u64; `len * 8` wraps on 64-bit for a huge value, which
+        // would then pass the bounds check below and mis-parse rather than fail.
+        let want = len.checked_mul(8).context("u64 slice length overflows")?;
+        let bytes = self.take(want)?;
         Ok(bytes.chunks_exact(8).map(|c| u64::from_be_bytes(c.try_into().unwrap())).collect())
     }
 
