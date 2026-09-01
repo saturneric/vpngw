@@ -1,90 +1,66 @@
-//! Cross-plane health checks: is each of the three planes the daemon programs actually
-//! up right now? Shared by the `/api/health` endpoint (which the upgrade orchestrator
-//! and the Docker `HEALTHCHECK` poll) so "the new version is working" has one truthful
-//! definition.
+//! Health reporting.
 //!
-//! These checks are deliberately **cheap and side-effect-free** — they read kernel/nft
-//! state and confirm the resolver socket is bound, but never trigger upstream egress.
-//! The deep end-to-end probe (real DNS resolution + a canary fetch through the tunnel)
-//! lives in `scripts/update.sh`, not here, so polling health can't hammer the upstream.
-
-use std::time::Duration;
+//! This used to inspect the kernel itself — reading the nft ruleset, dumping links, opening a
+//! TCP connection to our own resolver — on every probe, while the reconcile path performed a
+//! second, subtly different set of checks. Two sources of truth for "is this working" is one
+//! too many: they could and did disagree, and each had its own blind spot (link existence was
+//! read as a live tunnel; policy rules were never checked at all).
+//!
+//! Now there is one observer. The controller observes the kernel each pass and publishes a
+//! [`ControllerStatus`]; this module only projects that into the API's shape. A probe costs a
+//! read of a watch channel.
 
 use serde::Serialize;
-use tokio::time::timeout;
 
-use crate::config::Config;
+use crate::controller::state::{ControllerStatus, Phase, Planes, UpstreamHealth};
 
 /// Per-plane health, an overall verdict, and the running build id.
 #[derive(Debug, Clone, Serialize)]
 pub struct Health {
-    /// True only when every plane below is up.
+    /// True only when the controller has converged on the current desired state and every
+    /// plane is up.
     pub healthy: bool,
     pub version: &'static str,
     pub git_sha: &'static str,
     pub planes: Planes,
+    /// Convergence state, so a probe can distinguish "still settling" from "broken".
+    pub phase: Phase,
+    pub desired_generation: u64,
+    pub observed_generation: u64,
+    pub upstreams: Vec<UpstreamHealth>,
 }
 
-/// One boolean per plane the daemon owns.
-#[derive(Debug, Clone, Serialize)]
-pub struct Planes {
-    /// Device plane: the `wg0` server interface is present and queryable.
-    pub device: bool,
-    /// Traffic plane: every configured upstream `wgvpn*` interface exists.
-    pub traffic: bool,
-    /// Firewall plane: the `inet vpngw` nftables table is installed.
-    pub firewall: bool,
-    /// Resolver plane: the DNS listener is bound and accepting connections.
-    pub resolver: bool,
-}
-
-/// How long to wait for the resolver's TCP listener before calling it down.
-const RESOLVER_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
-
-/// Run all plane checks and combine them into an overall verdict.
-pub async fn check(cfg: &Config) -> Health {
-    let device = crate::wg::server::stats(cfg).is_ok();
-    let traffic = upstreams_present(cfg).await;
-    let firewall = crate::net::firewall::is_present();
-    let resolver = resolver_listening(cfg).await;
-    Health {
-        healthy: device && traffic && firewall && resolver,
-        version: crate::VERSION,
-        git_sha: crate::GIT_SHA,
-        planes: Planes {
-            device,
-            traffic,
-            firewall,
-            resolver,
+/// Project the controller's published status into the health DTO.
+///
+/// `None` means the kernel planes aren't running (`--no-kernel`), in which case there is
+/// nothing to be healthy or unhealthy about — report healthy so a dev instance's probe passes.
+pub fn from_status(status: Option<&ControllerStatus>) -> Health {
+    match status {
+        Some(s) => Health {
+            healthy: s.healthy(),
+            version: crate::VERSION,
+            git_sha: crate::GIT_SHA,
+            planes: s.planes.clone(),
+            phase: s.phase,
+            desired_generation: s.desired_generation,
+            observed_generation: s.observed_generation,
+            upstreams: s.upstreams.clone(),
+        },
+        None => Health {
+            healthy: true,
+            version: crate::VERSION,
+            git_sha: crate::GIT_SHA,
+            planes: Planes {
+                device: false,
+                traffic: false,
+                routing: false,
+                firewall: false,
+                resolver: true,
+            },
+            phase: Phase::Converged,
+            desired_generation: 0,
+            observed_generation: 0,
+            upstreams: Vec::new(),
         },
     }
-}
-
-/// True when every configured upstream interface exists in the kernel. With no upstreams
-/// configured this is trivially true (a direct-only gateway has no traffic plane to check).
-async fn upstreams_present(cfg: &Config) -> bool {
-    if cfg.upstreams.is_empty() {
-        return true;
-    }
-    let handle = match crate::netlink::connect() {
-        Ok(h) => h,
-        Err(_) => return false,
-    };
-    for up in &cfg.upstreams {
-        match crate::netlink::link_index(&handle, &up.interface).await {
-            Ok(Some(_)) => {}
-            _ => return false,
-        }
-    }
-    true
-}
-
-/// True when the DNS resolver's TCP listener accepts a connection — proof the in-process
-/// resolver is up and holding its socket, without issuing an actual (upstream-hitting)
-/// query. The resolver binds both UDP and TCP on the gateway address(es) at `dns.port`.
-async fn resolver_listening(cfg: &Config) -> bool {
-    matches!(
-        timeout(RESOLVER_PROBE_TIMEOUT, tokio::net::TcpStream::connect(cfg.dns_listen())).await,
-        Ok(Ok(_))
-    )
 }
