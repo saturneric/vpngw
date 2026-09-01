@@ -1,0 +1,46 @@
+# --- Rust ---
+/target/
+**/*.rs.bk
+*.pdb
+
+# --- Web UI (see also web/.gitignore) ---
+node_modules/
+web/dist/
+*.tsbuildinfo
+npm-debug.log*
+yarn-error.log*
+
+# --- Local config & secrets ---
+# Only config.example.yaml is tracked; real configs hold WireGuard private keys
+# and upstream (AirVPN) credentials.
+/config.yaml
+/config.*.yaml
+!/config.example.yaml
+*.key
+*.pem
+.env
+.env.*
+
+# --- Runtime state (peer DB, generated keys, ruleset cache) ---
+# Normally a Docker volume / /var/lib/vpngw, but ignore local strays.
+/state/
+/var/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+/rulesets/
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# --- Misc ---
+*.log
+/tmp/
+perf.data*
+flamegraph.svg

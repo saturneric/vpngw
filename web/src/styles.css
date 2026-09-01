@@ -1,0 +1,14 @@
+/* Mantine provides essentially all styling. This file holds only the few things
+   that are cleaner as plain CSS than as inline props. */
+
+body {
+  margin: 0;
+}
+
+/* Monospace, wrapping config/QR text inside modals. */
+.mono-block {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}

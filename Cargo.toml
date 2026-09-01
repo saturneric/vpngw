@@ -1,0 +1,81 @@
+[package]
+name = "vpngw"
+version = "0.1.0"
+edition = "2021"
+description = "Personal VPN gateway: native WireGuard server + DNS filtering + split routing, kernel control-plane"
+license = "MIT"
+
+[lib]
+name = "vpngw"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vpngw"
+path = "src/main.rs"
+
+[dependencies]
+# --- runtime / plumbing ---
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "fs"] }
+anyhow = "1"
+thiserror = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive", "env"] }
+
+# --- config / serde ---
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+serde_json = "1"
+
+# --- rule-set ingestion (sing-box `.srs`) ---
+# Blocking HTTP client (rustls) for fetching rule-sets; zlib for the `.srs` container.
+ureq = "2"
+flate2 = "1"
+# `domain_regex` rule-set/config matching (already in the tree via tracing-subscriber).
+regex = "1"
+
+# --- device plane (milestone 2) ---
+base64 = "0.22"
+ipnet = { version = "2", features = ["serde"] }
+rand = "0.8"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+rusqlite = { version = "0.31", features = ["bundled"] }
+qrcode = "0.14"
+# Compile-time-checked templates for rendering client `.conf` files.
+askama = "0.16"
+
+# --- kernel dataplane (milestones 2-3) ---
+wireguard-control = "2"
+rtnetlink = "0.21"
+futures = "0.3"
+# Typed nftables ruleset (native JSON via libnftables/`nft -j`) — no rendered rule text.
+nftables = "0.6"
+
+# --- resolver plane (milestone 4) ---
+hickory-server = "0.25"
+hickory-resolver = { version = "0.25", features = ["https-ring", "webpki-roots", "tokio"] }
+hickory-proto = "0.25"
+async-trait = "0.1"
+
+# --- management API + web UI (milestone 6) ---
+axum = "0.8"
+# The React UI in `web/` is built by build.rs and baked into the binary.
+rust-embed = "8"
+mime_guess = "2"
+
+[dev-dependencies]
+tempfile = "3"
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "core"
+harness = false
+
+[profile.dev]
+# Skip debuginfo: keeps the dev binary small and sidesteps a bfd-linker
+# "bad reloc symbol index" bug on large .debug_info sections.
+debug = 0
+
+[profile.release]
+strip = true
+lto = "thin"

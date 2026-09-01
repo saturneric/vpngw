@@ -1,0 +1,117 @@
+# vpngw configuration — single source of truth.
+# Mutable device/peer state is NOT here; it lives in the SQLite store under state_dir
+# and is managed through the web UI / API.
+
+server:
+  wg:
+    interface: wg0
+    # Client subnets as CIDR ranges — the gateway always takes the .1 (and ::1) host.
+    address: 10.8.0.0/24
+    address6: fd00:8::/64
+    listen_port: 51820
+    private_key: auto # 'auto' | { literal: <base64> } | { file: /path }
+    public_endpoint: vpn.example.com # hostname/IP your devices dial (for generated peer configs)
+
+# One or more upstream provider tunnels. Each owns a distinct interface; its routing
+# table id and fwmark are auto-allocated and persisted (not configured here).
+# `name` is referenced by `routing.default` and `routing.via`.
+upstreams:
+  - name: airvpn # [a-z0-9_]; used verbatim in nftables set names
+    interface: wgvpn0
+    # AirVPN-issued WireGuard credentials (ported from the old stack's config.yaml).
+    private_key: { literal: "" }
+    peer_public_key: ""
+    preshared_key: ""
+    # PREREQUISITE: the old stack never pinned an endpoint (gluetun resolved "Netherlands").
+    # Get a concrete AirVPN WireGuard endpoint ip:port from AirVPN's config generator.
+    endpoint: "CHANGE_ME.example.com:51820"
+    address: 10.16.1.1/32
+    address6: fd00:8::1/128
+    persistent_keepalive: 25
+  # A second upstream to steer specific traffic through (see routing.via below):
+  # - name: us
+  #   interface: wgvpn1
+  #   private_key: { literal: "..." }
+  #   peer_public_key: "..."
+  #   endpoint: "us.airvpn.example:1637"
+  #   address: 10.170.0.5/32
+
+routing:
+  # Where unmatched client traffic egresses: an upstream `name`, or `direct`.
+  default: airvpn
+  # Physical uplink for direct egress. Auto-detected from the default route when unset.
+  # uplink: eth0
+
+  # Carve-outs: send matching destinations to a specific egress instead of `default`.
+  # Each rule has `to:` (`direct` or an upstream name) plus any of `cidrs:`, `domains:`
+  # (suffix match), `domain_keywords:` (substring match), `domain_regexes:` (regex over the
+  # query name), and `rule_sets:` (below). A destination matching both a `direct` rule and an
+  # upstream rule egresses direct.
+  rules:
+    # Private / LAN — never tunnel.
+    - to: direct
+      cidrs:
+        - 10.0.0.0/8
+        - 172.16.0.0/12
+        - 192.168.0.0/16
+        - fc00::/7
+
+    # Domains that behave better off-VPN (resolved IPs are steered at query time).
+    - to: direct
+      domains:
+        - github.com
+        - githubusercontent.com
+        - githubassets.com
+        - github.io
+        - crates.io
+        - deb.debian.org
+        - debian.org
+        - files.pythonhosted.org
+
+    # Pull in curated sing-box binary rule-sets (`.srs`) instead of hand-listing domains.
+    # A rule-set's `domain`/`domain_suffix` entries are merged in as domain suffixes and its
+    # `ip_cidr` ranges as CIDRs, on top of any `domains:`/`cidrs:` above. Fetched at startup
+    # (cached under state_dir, offline-safe) and re-fetched + hot-reloaded every
+    # `refresh_hours` (default 24). Only the `.srs` binary format is supported.
+    # - to: direct
+    #   rule_sets:
+    #     - url: https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-openai.srs
+    #     - url: https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-github.srs
+    #       refresh_hours: 168
+
+    # Keyword and regex matchers (also populated by rule-sets — e.g. CDN patterns like
+    # *.googlevideo.com that a plain suffix can't express):
+    # - to: direct
+    #   domain_keywords: [steamcontent]
+    #   domain_regexes:
+    #     - '^r[0-9]+---sn-.*\.googlevideo\.com$'
+
+    # Steer specific traffic through a *different* upstream (see the `us` example above):
+    # - to: us
+    #   domains: [netflix.com, hulu.com]
+    #   cidrs: [203.0.113.0/24]
+    #   rule_sets:
+    #     - url: https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-netflix.srs
+
+dns:
+  # port: 53  # bind port on the wg0 gateway address(es); the IP is taken from server.wg
+  upstreams:
+    - https://base.dns.mullvad.net/dns-query
+    - https://dns10.quad9.net/dns-query
+    - https://cloudflare-dns.com/dns-query
+
+# ui:
+#   listen: 0.0.0.0:51821   # management API + embedded web UI bind address (this is the default)
+
+# Kernel performance/tuning. All optional. Correctness-critical sysctls (IP forwarding,
+# reverse-path filtering for the asymmetric split-routing) and any throughput knobs are set
+# out-of-band by Docker's compose `sysctls:` block, NOT here — this block only carries the
+# tuning the daemon itself applies.
+# performance:
+#   mss_clamp: true          # clamp forwarded TCP MSS to path MTU (default true; fixes
+#                            # PMTU black-holes through the double-WireGuard path)
+# Per-interface MTU can also be set under server.wg.mtu and each upstream's mtu:. Leave
+# unset to keep the kernel WireGuard default (1420); the MSS clamp above is the primary,
+# self-tuning fix for TCP, so MTU is only needed to also right-size UDP/QUIC.
+
+# state_dir: /var/lib/vpngw   # mutable state (peer DB, generated keys); this is the default

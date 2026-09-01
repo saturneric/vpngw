@@ -1,0 +1,12 @@
+[Interface]
+PrivateKey = {{ private }}
+Address = {{ addrs }}
+DNS = {{ dns }}
+
+[Peer]
+PublicKey = {{ server_pub }}
+{% if let Some(psk) = preshared_key %}PresharedKey = {{ psk }}
+{% endif %}AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = {{ endpoint }}:{{ port }}
+PersistentKeepalive = 25
+

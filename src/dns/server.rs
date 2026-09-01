@@ -1,0 +1,560 @@
+//! DNS server: route-tag -> DoH forward.
+//!
+//! For each query it: (1) forwards over DoH, and (2) for `direct_domains`, feeds the
+//! answer IPs into the nftables `direct` sets so those flows egress directly instead of
+//! via the VPN.
+
+use std::net::{IpAddr, ToSocketAddrs};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use hickory_proto::op::{Header, MessageType, ResponseCode};
+use hickory_proto::rr::{RData, Record};
+use hickory_resolver::config::{NameServerConfig, NameServerConfigGroup, ResolverConfig};
+use hickory_resolver::name_server::TokioConnectionProvider;
+use hickory_resolver::Resolver;
+use hickory_server::authority::MessageResponseBuilder;
+use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
+use hickory_server::ServerFuture;
+use tracing::{debug, info, warn};
+
+use crate::config::{Config, EgressTarget};
+use crate::trace::Tracker;
+
+type Res = Resolver<TokioConnectionProvider>;
+
+/// How a [`Route`] matches a query name. The name is lowercased once before matching, so
+/// every matcher works case-insensitively (matching sing-box, which lowercases too).
+enum Matcher {
+    /// Exact name, or a dot-boundary subdomain of the suffix (`domain`/`domain_suffix`).
+    Suffix(String),
+    /// A substring appearing anywhere in the name (`domain_keyword`).
+    Keyword(String),
+    /// A regex over the whole name (`domain_regex`).
+    Regex(regex::Regex),
+}
+
+impl Matcher {
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            Matcher::Suffix(s) => suffix_matches(name, s),
+            Matcher::Keyword(k) => name.contains(k.as_str()),
+            Matcher::Regex(re) => re.is_match(name),
+        }
+    }
+}
+
+/// One domain-steering entry: how to match a query name, and where matches egress.
+pub struct Route {
+    matcher: Matcher,
+    target: EgressTarget,
+}
+
+/// The domain → egress steering table, first-match-wins by list order.
+pub type Routes = Vec<Route>;
+
+/// A hot-swappable handle to the steering table. The DNS handler reads it per query; the
+/// rule-set refresh task swaps in a freshly-built table without a restart. Cheap: a read
+/// takes an uncontended lock and clones an `Arc`.
+pub type RouteHandle = Arc<RwLock<Arc<Routes>>>;
+
+/// The request handler holding shared resolver + routing state.
+#[derive(Clone)]
+pub struct Handler {
+    resolver: Arc<Res>,
+    /// Domain-suffix → egress steering. Built from the `direct` rules' domains first, then
+    /// the upstream rules', so a domain listed under both resolves to direct. Swappable so
+    /// rule-set refreshes take effect live.
+    routes: RouteHandle,
+    /// Live traffic-attribution store: every resolved query is recorded here against the
+    /// requesting device, and its answer IPs are cached for labelling connection flows.
+    tracker: Arc<Tracker>,
+    /// Floor lifetime for a domain-steered IP in the dynamic nftables set (`routing.
+    /// steer_ttl_secs`). Decoupled from the DNS record TTL so a short-TTL CDN answer still
+    /// keeps new connections on the right egress; see [`Handler::mark_route`].
+    steer_ttl: Duration,
+}
+
+/// Build the domain→egress steering table from config: all of the `direct` rules' matchers
+/// first (so they win ties), then each upstream's, in upstream declaration order. Each
+/// target contributes its suffixes, then keywords, then regexes. Invalid regexes are logged
+/// and skipped rather than dropping the whole table.
+pub fn build_routes(cfg: &Config) -> Routes {
+    let mut routes: Routes = Vec::new();
+    push_routes(&mut routes, cfg, EgressTarget::Direct);
+    for up in &cfg.upstreams {
+        push_routes(&mut routes, cfg, EgressTarget::Upstream(up.name.clone()));
+    }
+    routes
+}
+
+fn push_routes(routes: &mut Routes, cfg: &Config, target: EgressTarget) {
+    for d in cfg.routing.domains_to(target.clone()) {
+        routes.push(Route { matcher: Matcher::Suffix(normalize_suffix(d)), target: target.clone() });
+    }
+    for k in cfg.routing.keywords_to(target.clone()) {
+        let k = k.trim().to_ascii_lowercase();
+        if !k.is_empty() {
+            routes.push(Route { matcher: Matcher::Keyword(k), target: target.clone() });
+        }
+    }
+    for r in cfg.routing.regexes_to(target.clone()) {
+        match regex::Regex::new(r) {
+            Ok(re) => routes.push(Route { matcher: Matcher::Regex(re), target: target.clone() }),
+            Err(e) => warn!(regex = %r, error = %e, "skipping invalid domain_regex"),
+        }
+    }
+}
+
+/// Build the resolver + handler and start the DNS server on the configured address
+/// (UDP + TCP). Returns a [`RouteHandle`] so the caller can hot-swap the steering table
+/// when rule-sets refresh.
+pub async fn spawn(cfg: &Config, tracker: Arc<Tracker>) -> Result<RouteHandle> {
+    let resolver = Arc::new(build_resolver(&cfg.dns.upstreams).context("building DNS resolver")?);
+
+    let routes: RouteHandle = Arc::new(RwLock::new(Arc::new(build_routes(cfg))));
+
+    let handler = Handler {
+        resolver,
+        routes: routes.clone(),
+        tracker,
+        steer_ttl: Duration::from_secs(cfg.routing.steer_ttl_secs.max(1) as u64),
+    };
+
+    let mut server = ServerFuture::new(handler);
+    let listen = cfg.dns_listen();
+    let udp = tokio::net::UdpSocket::bind(listen)
+        .await
+        .with_context(|| format!("binding DNS UDP {listen}"))?;
+    server.register_socket(udp);
+    let tcp = tokio::net::TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("binding DNS TCP {listen}"))?;
+    server.register_listener(tcp, Duration::from_secs(5));
+
+    // Also serve the gateway's IPv6 address (same port), so v6 client queries the firewall
+    // redirects to the resolver reach it. Without this, redirected v6 DNS would be refused.
+    if let Some(listen6) = cfg.dns_listen6() {
+        let udp6 = tokio::net::UdpSocket::bind(listen6)
+            .await
+            .with_context(|| format!("binding DNS UDP {listen6}"))?;
+        server.register_socket(udp6);
+        let tcp6 = tokio::net::TcpListener::bind(listen6)
+            .await
+            .with_context(|| format!("binding DNS TCP {listen6}"))?;
+        server.register_listener(tcp6, Duration::from_secs(5));
+        info!(listen = %listen6, "resolver also serving IPv6");
+    }
+
+    tokio::spawn(async move {
+        if let Err(e) = server.block_until_done().await {
+            warn!(error = %e, "DNS server exited");
+        }
+    });
+    info!(listen = %listen, "resolver plane up");
+    Ok(routes)
+}
+
+#[async_trait::async_trait]
+impl RequestHandler for Handler {
+    async fn handle_request<R: ResponseHandler>(
+        &self,
+        request: &Request,
+        response_handle: R,
+    ) -> ResponseInfo {
+        match self.respond(request, response_handle).await {
+            Ok(info) => info,
+            Err(_) => {
+                // Fall back to a SERVFAIL header on any internal error.
+                let mut header = Header::response_from_request(request.header());
+                header.set_response_code(ResponseCode::ServFail);
+                header.into()
+            }
+        }
+    }
+}
+
+impl Handler {
+    async fn respond<R: ResponseHandler>(
+        &self,
+        request: &Request,
+        mut response_handle: R,
+    ) -> Result<ResponseInfo> {
+        let info = request.request_info()?;
+        let src_ip = info.src.ip();
+        let name = info.query.name().to_string();
+        let qtype = info.query.query_type();
+        let fqdn = name.trim_end_matches('.').to_string();
+
+        // 1. Forward over DoH.
+        let lookup = self.resolver.lookup(fqdn.clone(), qtype).await;
+        let records: Vec<Record> = match &lookup {
+            Ok(l) => l.records().to_vec(),
+            Err(e) => {
+                debug!(name = %fqdn, error = %e, "upstream lookup failed");
+                let builder = MessageResponseBuilder::from_message_request(request);
+                let msg = builder.error_msg(request.header(), ResponseCode::NXDomain);
+                return Ok(response_handle.send_response(msg).await?);
+            }
+        };
+
+        // 2. Attribution: record the query against the requesting device and cache its
+        //    answer IPs so live connection flows to them can be labelled with the host.
+        self.record_trace(src_ip, &fqdn, &qtype.to_string(), &records);
+
+        // 3. Steering: mark answer IPs into the egress set for this domain, if any.
+        if let Some(target) = self.route_for(&fqdn) {
+            self.mark_route(target, &records);
+        }
+
+        let mut header = Header::response_from_request(request.header());
+        header.set_message_type(MessageType::Response);
+        header.set_recursion_available(true);
+        let empty: Vec<Record> = Vec::new();
+        let builder = MessageResponseBuilder::from_message_request(request);
+        let msg = builder.build(header, &records, &empty, &empty, &empty);
+        Ok(response_handle.send_response(msg).await?)
+    }
+
+    /// The egress a domain is steered to, if any (first suffix match wins). Reads the
+    /// current steering table through the swappable handle and returns an owned target.
+    fn route_for(&self, fqdn: &str) -> Option<EgressTarget> {
+        let routes = self.routes.read().expect("routes lock poisoned").clone();
+        match_route(&routes, fqdn).cloned()
+    }
+
+    /// Record this query in the live traffic tracker: attribute it to the requesting
+    /// device and cache its answer IPs (with the record's TTL) for flow labelling.
+    fn record_trace(&self, src_ip: IpAddr, fqdn: &str, qtype: &str, records: &[Record]) {
+        let mut ips: Vec<IpAddr> = Vec::new();
+        let mut min_ttl = u32::MAX;
+        for r in records {
+            match r.data() {
+                RData::A(a) => ips.push(IpAddr::V4(a.0)),
+                RData::AAAA(a) => ips.push(IpAddr::V6(a.0)),
+                _ => continue,
+            }
+            min_ttl = min_ttl.min(r.ttl());
+        }
+        let ttl = Duration::from_secs(if min_ttl == u32::MAX { 0 } else { min_ttl as u64 });
+        self.tracker.record_query(src_ip, fqdn, qtype, &ips, ttl);
+    }
+
+    /// Push the A/AAAA answer IPs into the nftables dynamic set for `target` (best-effort).
+    fn mark_route(&self, target: EgressTarget, records: &[Record]) {
+        let mut ips: Vec<IpAddr> = Vec::new();
+        let mut max_ttl = 0u32;
+        for r in records {
+            match r.data() {
+                RData::A(a) => ips.push(IpAddr::V4(a.0)),
+                RData::AAAA(a) => ips.push(IpAddr::V6(a.0)),
+                _ => continue,
+            }
+            max_ttl = max_ttl.max(r.ttl());
+        }
+        if ips.is_empty() {
+            return;
+        }
+        // The set element pins this IP to its egress. Keep it alive at least `steer_ttl` — a
+        // *floor*, not a cap — because the IP→`direct`/upstream mapping outlives the short DNS
+        // TTL a CDN hands out, and a client that cached the answer keeps connecting to it. A
+        // longer record TTL is honored (`max`). Established flows are already conntrack-pinned;
+        // this only affects fresh connections to a client-cached IP.
+        let ttl = self.steer_ttl.max(Duration::from_secs(max_ttl as u64));
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = crate::net::firewall::add_domain_ips(&target, &ips, ttl) {
+                warn!(error = %e, "failed to add steered IPs to nftables");
+            }
+        });
+    }
+}
+
+/// Core steering: the first [`Route`] whose matcher accepts `fqdn` wins (suffix, keyword, or
+/// regex). Pure, so it's unit-tested and benchmarked directly.
+pub fn match_route<'a>(routes: &'a [Route], fqdn: &str) -> Option<&'a EgressTarget> {
+    let name = fqdn.to_ascii_lowercase();
+    routes.iter().find_map(|r| r.matcher.matches(&name).then_some(&r.target))
+}
+
+/// Exact match, or a dot-boundary suffix match — `github.com` matches `github.com` and
+/// `api.github.com`, but not `notgithub.com` or `kit.edu.evil.com`. `name` is already
+/// lowercased and `suf` is normalized; allocation-free (runs on every steered DNS answer).
+fn suffix_matches(name: &str, suf: &str) -> bool {
+    if name == suf {
+        return true;
+    }
+    name.len() > suf.len()
+        && name.ends_with(suf)
+        && name.as_bytes()[name.len() - suf.len() - 1] == b'.'
+}
+
+/// Lowercase a domain suffix and strip a trailing dot for consistent matching.
+fn normalize_suffix(suffix: &str) -> String {
+    suffix.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Build a forwarding resolver from a list of upstreams. Each entry is either a
+/// `https://host/dns-query` DoH URL or a plain `host[:port]` Do53 target (e.g. a local
+/// AdGuard Home / Pi-hole at `127.0.0.1:5353`). Every host is bootstrap-resolved to IPs
+/// via the system resolver at startup.
+fn build_resolver(upstreams: &[String]) -> Result<Res> {
+    let mut servers: Vec<NameServerConfig> = Vec::new();
+    for url in upstreams {
+        if url.starts_with("https://") {
+            let host = doh_host(url)?;
+            let ips = bootstrap_ips(&host)
+                .with_context(|| format!("bootstrap-resolving DoH host {host}"))?;
+            let group = NameServerConfigGroup::from_ips_https(&ips, 443, host.clone(), true);
+            servers.extend(group.iter().cloned());
+            info!(host, ips = ips.len(), "configured DoH upstream");
+        } else {
+            let (host, port) = plain_hostport(url)?;
+            let ips = bootstrap_ips(&host)
+                .with_context(|| format!("resolving DNS upstream host {host}"))?;
+            let group = NameServerConfigGroup::from_ips_clear(&ips, port, true);
+            servers.extend(group.iter().cloned());
+            info!(host, port, ips = ips.len(), "configured plain DNS (Do53) upstream");
+        }
+    }
+    if servers.is_empty() {
+        anyhow::bail!("no usable DNS upstreams");
+    }
+    let group = NameServerConfigGroup::from(servers);
+    let config = ResolverConfig::from_parts(None, vec![], group);
+    let resolver = Resolver::builder_with_config(config, TokioConnectionProvider::default()).build();
+    Ok(resolver)
+}
+
+/// Extract the host from a `https://host[/path]` DoH URL.
+fn doh_host(url: &str) -> Result<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| anyhow::anyhow!("DoH upstream must start with https:// : {url}"))?;
+    let host = rest.split('/').next().unwrap_or(rest);
+    let host = host.split(':').next().unwrap_or(host); // strip any :port
+    if host.is_empty() {
+        anyhow::bail!("could not parse host from DoH url {url}");
+    }
+    Ok(host.to_string())
+}
+
+/// Parse a plain Do53 upstream `host[:port]` (default port 53). Supports bracketed IPv6
+/// literals (`[fd00::1]:53` / `[fd00::1]`) and bare hosts; a scheme-less bare IPv6 literal
+/// (multiple `:`) is taken as a host with the default port. Any explicit `scheme://` other
+/// than the DoH `https://` (handled by the caller) is rejected — no silent mishandling.
+fn plain_hostport(s: &str) -> Result<(String, u16)> {
+    if s.contains("://") {
+        anyhow::bail!(
+            "unsupported DNS upstream {s:?} (use https://<host>/dns-query for DoH, or <host>[:port] for plain DNS)"
+        );
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        // Bracketed IPv6 literal: [addr] or [addr]:port.
+        let (addr, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| anyhow::anyhow!("unterminated IPv6 literal in DNS upstream {s:?}"))?;
+        if addr.is_empty() {
+            anyhow::bail!("empty host in DNS upstream {s:?}");
+        }
+        let port = match tail.strip_prefix(':') {
+            Some(p) => p.parse().with_context(|| format!("invalid port in DNS upstream {s:?}"))?,
+            None if tail.is_empty() => 53,
+            None => anyhow::bail!("trailing junk after IPv6 literal in DNS upstream {s:?}"),
+        };
+        return Ok((addr.to_string(), port));
+    }
+    // Non-bracketed: only treat a lone `:` as a host/port split, so a bare IPv6 literal
+    // (which has several colons) is preserved as a host and defaults to port 53.
+    match s.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && !h.contains(':') => {
+            let port = p.parse().with_context(|| format!("invalid port in DNS upstream {s:?}"))?;
+            Ok((h.to_string(), port))
+        }
+        _ if s.is_empty() => anyhow::bail!("empty DNS upstream"),
+        _ => Ok((s.to_string(), 53)),
+    }
+}
+
+/// Resolve a hostname to IPs using the system resolver (used once, at startup).
+fn bootstrap_ips(host: &str) -> Result<Vec<IpAddr>> {
+    let addrs: Vec<IpAddr> = (host, 443u16)
+        .to_socket_addrs()
+        .with_context(|| format!("resolving {host}"))?
+        .map(|s| s.ip())
+        .collect();
+    if addrs.is_empty() {
+        anyhow::bail!("{host} resolved to no addresses");
+    }
+    Ok(addrs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn routes(pairs: &[(&str, EgressTarget)]) -> Vec<Route> {
+        pairs
+            .iter()
+            .map(|(s, t)| Route { matcher: Matcher::Suffix(normalize_suffix(s)), target: t.clone() })
+            .collect()
+    }
+
+    fn keyword_route(keyword: &str, target: EgressTarget) -> Route {
+        Route { matcher: Matcher::Keyword(keyword.to_ascii_lowercase()), target }
+    }
+
+    fn regex_route(pattern: &str, target: EgressTarget) -> Route {
+        Route { matcher: Matcher::Regex(regex::Regex::new(pattern).unwrap()), target }
+    }
+
+    #[test]
+    fn normalize_suffix_lowercases_and_strips_dot() {
+        assert_eq!(normalize_suffix("Example.COM."), "example.com");
+        assert_eq!(normalize_suffix("kit.edu"), "kit.edu");
+    }
+
+    #[test]
+    fn match_route_exact_and_subdomain() {
+        let r = routes(&[("github.com", EgressTarget::Direct)]);
+        assert_eq!(match_route(&r, "github.com"), Some(&EgressTarget::Direct));
+        assert_eq!(match_route(&r, "api.github.com"), Some(&EgressTarget::Direct));
+        assert_eq!(match_route(&r, "a.b.github.com"), Some(&EgressTarget::Direct));
+    }
+
+    #[test]
+    fn match_route_is_case_insensitive() {
+        let r = routes(&[("github.com", EgressTarget::Direct)]);
+        assert_eq!(match_route(&r, "API.GitHub.COM"), Some(&EgressTarget::Direct));
+    }
+
+    #[test]
+    fn match_route_requires_dot_boundary() {
+        let r = routes(&[("kit.edu", EgressTarget::Direct)]);
+        // "notkit.edu" must NOT match "kit.edu" (no dot boundary).
+        assert_eq!(match_route(&r, "notkit.edu"), None);
+        // A domain that merely contains the suffix mid-string doesn't match either.
+        assert_eq!(match_route(&r, "kit.edu.evil.com"), None);
+    }
+
+    #[test]
+    fn match_route_no_match_returns_none() {
+        let r = routes(&[("github.com", EgressTarget::Direct)]);
+        assert_eq!(match_route(&r, "example.org"), None);
+    }
+
+    #[test]
+    fn match_route_first_match_wins() {
+        // Handler builds direct entries first so a domain listed under both wins to direct.
+        let r = routes(&[
+            ("stream.example", EgressTarget::Direct),
+            ("stream.example", EgressTarget::Upstream("us".into())),
+        ]);
+        assert_eq!(match_route(&r, "cdn.stream.example"), Some(&EgressTarget::Direct));
+    }
+
+    #[test]
+    fn match_route_picks_upstream_when_only_upstream_listed() {
+        let r = routes(&[("netflix.com", EgressTarget::Upstream("us".into()))]);
+        assert_eq!(match_route(&r, "www.netflix.com"), Some(&EgressTarget::Upstream("us".into())));
+    }
+
+    // --- keyword + regex matchers -------------------------------------------
+
+    #[test]
+    fn match_route_keyword_is_substring_and_case_insensitive() {
+        let r = vec![keyword_route("openai", EgressTarget::Direct)];
+        assert_eq!(match_route(&r, "api.openai.com"), Some(&EgressTarget::Direct));
+        assert_eq!(match_route(&r, "chat.OpenAI.example"), Some(&EgressTarget::Direct)); // query cased
+        assert_eq!(match_route(&r, "myopenairplane.net"), Some(&EgressTarget::Direct)); // substring anywhere
+        assert_eq!(match_route(&r, "example.com"), None);
+    }
+
+    #[test]
+    fn match_route_regex_matches_name() {
+        let r = vec![regex_route(r"^.*\.cdn[0-9]+\.example$", EgressTarget::Upstream("us".into()))];
+        assert_eq!(match_route(&r, "a.cdn7.example"), Some(&EgressTarget::Upstream("us".into())));
+        assert_eq!(match_route(&r, "a.cdn.example"), None);
+    }
+
+    #[test]
+    fn match_route_first_matcher_wins_across_kinds() {
+        // A suffix (direct) precedes a keyword (upstream); direct is emitted first so it wins.
+        let r = vec![
+            Route { matcher: Matcher::Suffix("openai.com".into()), target: EgressTarget::Direct },
+            keyword_route("openai", EgressTarget::Upstream("us".into())),
+        ];
+        assert_eq!(match_route(&r, "api.openai.com"), Some(&EgressTarget::Direct));
+        // A name only the keyword catches still routes to the upstream.
+        assert_eq!(match_route(&r, "openai.dev"), Some(&EgressTarget::Upstream("us".into())));
+    }
+
+    #[test]
+    fn build_routes_orders_direct_first_and_skips_bad_regex() {
+        use crate::config::Rule;
+        let mut cfg = Config::load(std::path::Path::new("config.example.yaml")).unwrap();
+        cfg.routing.rules.push(Rule {
+            to: EgressTarget::Direct,
+            cidrs: vec![],
+            domains: vec![],
+            domain_keywords: vec!["openai".into()],
+            domain_regexes: vec![r"^good\.example$".into(), "(unclosed".into()], // second is invalid
+            rule_sets: vec![],
+        });
+        let routes = build_routes(&cfg);
+        // The keyword and the one valid regex made it in; the invalid regex was dropped.
+        assert_eq!(match_route(&routes, "x.openai.dev"), Some(&EgressTarget::Direct));
+        assert_eq!(match_route(&routes, "good.example"), Some(&EgressTarget::Direct));
+    }
+
+    // --- DoH URL parsing ----------------------------------------------------
+
+    #[test]
+    fn doh_host_extracts_hostname() {
+        assert_eq!(doh_host("https://cloudflare-dns.com/dns-query").unwrap(), "cloudflare-dns.com");
+        assert_eq!(doh_host("https://dns10.quad9.net/dns-query").unwrap(), "dns10.quad9.net");
+    }
+
+    #[test]
+    fn doh_host_strips_port_and_bare_host() {
+        assert_eq!(doh_host("https://dns.example:8443/dns-query").unwrap(), "dns.example");
+        assert_eq!(doh_host("https://dns.example").unwrap(), "dns.example");
+    }
+
+    #[test]
+    fn doh_host_rejects_non_https() {
+        assert!(doh_host("http://dns.example/dns-query").is_err());
+        assert!(doh_host("tls://dns.example").is_err());
+    }
+
+    #[test]
+    fn doh_host_rejects_empty_host() {
+        assert!(doh_host("https:///dns-query").is_err());
+    }
+
+    // --- plain Do53 upstream parsing ----------------------------------------
+
+    #[test]
+    fn plain_hostport_defaults_and_explicit_port() {
+        assert_eq!(plain_hostport("127.0.0.1:5353").unwrap(), ("127.0.0.1".into(), 5353));
+        assert_eq!(plain_hostport("adguard").unwrap(), ("adguard".into(), 53));
+        assert_eq!(plain_hostport("dns.example:5300").unwrap(), ("dns.example".into(), 5300));
+    }
+
+    #[test]
+    fn plain_hostport_ipv6_bracketed_and_bare() {
+        // Bracketed with and without a port.
+        assert_eq!(plain_hostport("[fd00::1]:53").unwrap(), ("fd00::1".into(), 53));
+        assert_eq!(plain_hostport("[fd00::1]").unwrap(), ("fd00::1".into(), 53));
+        // A bare IPv6 literal keeps all its colons and takes the default port.
+        assert_eq!(plain_hostport("fd00::1").unwrap(), ("fd00::1".into(), 53));
+    }
+
+    #[test]
+    fn plain_hostport_rejects_other_schemes_and_bad_ports() {
+        assert!(plain_hostport("tls://dns.example").is_err());
+        assert!(plain_hostport("udp://1.2.3.4:53").is_err());
+        assert!(plain_hostport("host:notaport").is_err());
+        assert!(plain_hostport("").is_err());
+    }
+}

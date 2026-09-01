@@ -1,0 +1,387 @@
+import { useMemo, useRef, useState } from "react";
+import {
+  Badge,
+  Card,
+  Group,
+  Pagination,
+  Skeleton,
+  Table,
+  Text,
+  TextInput,
+  Title,
+  UnstyledButton,
+} from "@mantine/core";
+import {
+  IconArrowDown,
+  IconArrowUp,
+  IconSearch,
+  IconSelector,
+} from "@tabler/icons-react";
+import { useConnections } from "../lib/hooks";
+import type { Connection } from "../lib/api";
+import { bytes, rate } from "../lib/format";
+
+const PAGE_SIZE = 25;
+
+/** A connection augmented with a client-computed live throughput (bytes/sec). */
+type ConnWithRate = Connection & { up_bps: number; down_bps: number };
+
+function destination(c: Connection): string {
+  const target = c.host ?? c.dst_ip;
+  return `${target}:${c.dst_port}`;
+}
+
+function deviceLabel(c: Connection): string {
+  return c.device?.name ?? c.src_ip;
+}
+
+/** Stable-ish identity for a flow, used to diff byte counters across polls. */
+function connKey(c: Connection): string {
+  return `${c.proto}-${c.src_ip}-${c.src_port}-${c.dst_ip}-${c.dst_port}`;
+}
+
+/** Sortable columns and how to extract a comparable value from a connection. */
+type SortKey =
+  | "device"
+  | "source"
+  | "destination"
+  | "egress"
+  | "proto"
+  | "state"
+  | "up"
+  | "down"
+  | "up_rate"
+  | "down_rate";
+
+const ACCESSORS: Record<SortKey, (c: ConnWithRate) => string | number> = {
+  device: (c) => deviceLabel(c).toLowerCase(),
+  source: (c) => c.src_ip,
+  destination: (c) => destination(c).toLowerCase(),
+  egress: (c) => c.egress ?? "",
+  proto: (c) => c.proto,
+  state: (c) => c.state ?? "",
+  up: (c) => c.up_bytes,
+  down: (c) => c.down_bytes,
+  up_rate: (c) => c.up_bps,
+  down_rate: (c) => c.down_bps,
+};
+
+/** Byte columns default to descending (biggest first); text columns ascending. */
+const DESC_BY_DEFAULT: Set<SortKey> = new Set([
+  "up",
+  "down",
+  "up_rate",
+  "down_rate",
+]);
+
+/** Per-connection egress badge. Direct (no VPN) is visually distinct from a tunnel. */
+function EgressBadge({ egress }: { egress: string | null }) {
+  if (!egress) {
+    return (
+      <Text size="xs" c="dimmed">
+        —
+      </Text>
+    );
+  }
+  const direct = egress === "direct";
+  return (
+    <Badge variant="light" color={direct ? "orange" : "teal"} size="sm">
+      {egress}
+    </Badge>
+  );
+}
+
+/** Clickable header cell that toggles/indicates sort for its column. */
+function Th({
+  label,
+  sortKey,
+  active,
+  desc,
+  onSort,
+  align = "left",
+  ...rest
+}: {
+  label: string;
+  sortKey: SortKey;
+  active: boolean;
+  desc: boolean;
+  onSort: (key: SortKey) => void;
+  align?: "left" | "right";
+} & React.ComponentProps<typeof Table.Th>) {
+  const Icon = !active ? IconSelector : desc ? IconArrowDown : IconArrowUp;
+  return (
+    <Table.Th {...rest}>
+      <UnstyledButton
+        onClick={() => onSort(sortKey)}
+        w="100%"
+        style={{ cursor: "pointer" }}
+      >
+        <Group
+          gap={4}
+          wrap="nowrap"
+          justify={align === "right" ? "flex-end" : "flex-start"}
+        >
+          <Text size="sm" fw={600} c={active ? undefined : "dimmed"}>
+            {label}
+          </Text>
+          <Icon size={14} opacity={active ? 1 : 0.5} />
+        </Group>
+      </UnstyledButton>
+    </Table.Th>
+  );
+}
+
+export function Activity() {
+  const { data, isLoading, dataUpdatedAt } = useConnections();
+  const [sortKey, setSortKey] = useState<SortKey>("up_rate");
+  const [desc, setDesc] = useState(true);
+  const [page, setPage] = useState(1);
+  const [query, setQuery] = useState("");
+
+  // Previous poll's byte counters, keyed by flow, so we can derive a live rate.
+  const prevRef = useRef<{
+    ts: number;
+    map: Map<string, { up: number; down: number }>;
+  } | null>(null);
+
+  const onSort = (key: SortKey) => {
+    if (key === sortKey) {
+      setDesc((d) => !d);
+    } else {
+      setSortKey(key);
+      setDesc(DESC_BY_DEFAULT.has(key));
+    }
+    setPage(1);
+  };
+
+  // Augment each connection with a throughput derived from the byte-counter
+  // delta since the last fetch. The backend only reports cumulative totals, so
+  // the "live" rate is computed here against the previous poll.
+  const withRates = useMemo<ConnWithRate[]>(() => {
+    const list = data ?? [];
+    const prev = prevRef.current;
+    const dt = prev ? (dataUpdatedAt - prev.ts) / 1000 : 0;
+    const nextMap = new Map<string, { up: number; down: number }>();
+    const out = list.map((c) => {
+      const key = connKey(c);
+      nextMap.set(key, { up: c.up_bytes, down: c.down_bytes });
+      const p = prev?.map.get(key);
+      let up_bps = 0;
+      let down_bps = 0;
+      if (p && dt > 0) {
+        up_bps = Math.max(0, (c.up_bytes - p.up) / dt);
+        down_bps = Math.max(0, (c.down_bytes - p.down) / dt);
+      }
+      return { ...c, up_bps, down_bps };
+    });
+    prevRef.current = { ts: dataUpdatedAt, map: nextMap };
+    return out;
+  }, [data, dataUpdatedAt]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return withRates;
+    return withRates.filter(
+      (c) =>
+        deviceLabel(c).toLowerCase().includes(q) ||
+        c.src_ip.toLowerCase().includes(q) ||
+        destination(c).toLowerCase().includes(q) ||
+        (c.egress ?? "").toLowerCase().includes(q) ||
+        c.proto.toLowerCase().includes(q) ||
+        (c.state ?? "").toLowerCase().includes(q),
+    );
+  }, [withRates, query]);
+
+  const rows = useMemo(() => {
+    const accessor = ACCESSORS[sortKey];
+    return [...filtered].sort((a, b) => {
+      const av = accessor(a);
+      const bv = accessor(b);
+      let cmp: number;
+      if (typeof av === "number" && typeof bv === "number") {
+        cmp = av - bv;
+      } else {
+        cmp = String(av).localeCompare(String(bv));
+      }
+      return desc ? -cmp : cmp;
+    });
+  }, [filtered, sortKey, desc]);
+
+  const totalPages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const start = (safePage - 1) * PAGE_SIZE;
+  const pageRows = rows.slice(start, start + PAGE_SIZE);
+
+  const thProps = (key: SortKey) => ({
+    sortKey: key,
+    active: sortKey === key,
+    desc,
+    onSort,
+  });
+
+  return (
+    <Card withBorder padding="lg" radius="md">
+      <Group justify="space-between" mb="md">
+        <Title order={2} size="h4">
+          Live connections
+        </Title>
+        {data && (
+          <Badge variant="light" color="gray">
+            {query.trim() ? `${rows.length} / ${data.length}` : data.length}{" "}
+            active
+          </Badge>
+        )}
+      </Group>
+
+      <TextInput
+        placeholder="Filter by device, IP, host, egress, proto, state…"
+        leftSection={<IconSearch size={16} />}
+        value={query}
+        onChange={(e) => {
+          setQuery(e.currentTarget.value);
+          setPage(1);
+        }}
+        mb="md"
+      />
+
+      {isLoading ? (
+        <Skeleton height={120} />
+      ) : rows.length === 0 ? (
+        <Text c="dimmed" ta="center" py="xl">
+          {query.trim()
+            ? "No connections match your filter."
+            : "No active connections right now."}
+        </Text>
+      ) : (
+        <Table.ScrollContainer minWidth={940} maxHeight={460}>
+          <Table
+            verticalSpacing="xs"
+            fz="sm"
+            stickyHeader
+            highlightOnHover
+            styles={{
+              th: { whiteSpace: "nowrap" },
+              td: { whiteSpace: "nowrap" },
+            }}
+          >
+            <Table.Thead>
+              <Table.Tr>
+                <Th label="Device" {...thProps("device")} />
+                <Th label="Source" {...thProps("source")} />
+                <Th label="Destination" {...thProps("destination")} />
+                <Th label="Egress" {...thProps("egress")} />
+                <Th label="Proto" {...thProps("proto")} />
+                <Th label="State" {...thProps("state")} />
+                <Th label="↑ Rate" align="right" ta="right" {...thProps("up_rate")} />
+                <Th
+                  label="↓ Rate"
+                  align="right"
+                  ta="right"
+                  {...thProps("down_rate")}
+                />
+                <Th label="Up" align="right" ta="right" {...thProps("up")} />
+                <Th label="Down" align="right" ta="right" {...thProps("down")} />
+              </Table.Tr>
+            </Table.Thead>
+            <Table.Tbody>
+              {pageRows.map((c, i) => (
+                <Table.Tr key={`${c.src_ip}-${c.dst_ip}-${c.dst_port}-${i}`}>
+                  <Table.Td>
+                    <Text size="sm">{deviceLabel(c)}</Text>
+                  </Table.Td>
+                  <Table.Td>
+                    <Text size="xs" c="dimmed" ff="monospace">
+                      {c.src_ip}
+                    </Text>
+                  </Table.Td>
+                  <Table.Td>
+                    <Text size="sm" ff="monospace">
+                      {destination(c)}
+                    </Text>
+                  </Table.Td>
+                  <Table.Td>
+                    <EgressBadge egress={c.egress} />
+                  </Table.Td>
+                  <Table.Td>
+                    <Text size="xs" c="dimmed" tt="uppercase">
+                      {c.proto}
+                    </Text>
+                  </Table.Td>
+                  <Table.Td>
+                    <Text size="xs" c="dimmed">
+                      {c.state ?? "—"}
+                    </Text>
+                  </Table.Td>
+                  <Table.Td ta="right">
+                    <Text
+                      size="xs"
+                      ff="monospace"
+                      fw={c.up_bps > 0 ? 600 : undefined}
+                      c={
+                        c.up_bps > 0
+                          ? "var(--mantine-color-teal-6)"
+                          : "dimmed"
+                      }
+                    >
+                      {c.up_bps > 0 ? rate(c.up_bps) : "—"}
+                    </Text>
+                  </Table.Td>
+                  <Table.Td ta="right">
+                    <Text
+                      size="xs"
+                      ff="monospace"
+                      fw={c.down_bps > 0 ? 600 : undefined}
+                      c={
+                        c.down_bps > 0
+                          ? "var(--mantine-color-blue-6)"
+                          : "dimmed"
+                      }
+                    >
+                      {c.down_bps > 0 ? rate(c.down_bps) : "—"}
+                    </Text>
+                  </Table.Td>
+                  <Table.Td ta="right">
+                    <Group gap={3} justify="flex-end" wrap="nowrap">
+                      <IconArrowUp
+                        size={12}
+                        color="var(--mantine-color-teal-5)"
+                      />
+                      <Text size="xs" ff="monospace">
+                        {bytes(c.up_bytes)}
+                      </Text>
+                    </Group>
+                  </Table.Td>
+                  <Table.Td ta="right">
+                    <Group gap={3} justify="flex-end" wrap="nowrap">
+                      <IconArrowDown
+                        size={12}
+                        color="var(--mantine-color-blue-5)"
+                      />
+                      <Text size="xs" ff="monospace">
+                        {bytes(c.down_bytes)}
+                      </Text>
+                    </Group>
+                  </Table.Td>
+                </Table.Tr>
+              ))}
+            </Table.Tbody>
+          </Table>
+        </Table.ScrollContainer>
+      )}
+
+      {rows.length > PAGE_SIZE && (
+        <Group justify="space-between" mt="md">
+          <Text size="xs" c="dimmed">
+            Showing {start + 1}–{start + pageRows.length} of {rows.length}
+          </Text>
+          <Pagination
+            size="sm"
+            total={totalPages}
+            value={safePage}
+            onChange={setPage}
+          />
+        </Group>
+      )}
+    </Card>
+  );
+}

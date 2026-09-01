@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <!-- Brand mark: filled shield (Mantine blue-5) with a white keyhole/lock, matching the
+       IconShieldLock in the app header. Reads clearly at 16px in light and dark tab bars. -->
+  <path d="M12 2.5a12.5 12.5 0 0 0 8.85 3.12a12.5 12.5 0 0 1 -8.85 15.63a12.5 12.5 0 0 1 -8.85 -15.63a12.5 12.5 0 0 0 8.85 -3.12" fill="#4dabf7"/>
+  <circle cx="12" cy="10.8" r="1.75" fill="#fff"/>
+  <path d="M12 11.6v3" stroke="#fff" stroke-width="2" stroke-linecap="round"/>
+</svg>
