@@ -72,6 +72,19 @@ impl Tables {
         Ok(Tables { by_upstream: assigned })
     }
 
+    /// Read the already-allocated table ids straight from the store, without touching
+    /// netlink and without allocating anything new. See [`crate::net::marks::Marks::from_store`].
+    pub fn from_store(cfg: &Config, store: &Store) -> Result<Tables> {
+        let mut by_upstream = HashMap::new();
+        for up in &cfg.upstreams {
+            let table = store.get_table(&up.name)?.ok_or_else(|| {
+                anyhow::anyhow!("no persisted routing table for upstream {:?}", up.name)
+            })?;
+            by_upstream.insert(up.name.clone(), table);
+        }
+        Ok(Tables { by_upstream })
+    }
+
     /// Deterministic ids for side-effect-free previews (tests): no store and no kernel
     /// scan, so the numbers are placeholders — only their structure matters.
     pub fn preview(cfg: &Config) -> Tables {
@@ -86,15 +99,15 @@ impl Tables {
 
     /// The table id for the upstream named `name` (falls back to `main`, which never
     /// happens for a validated config where every upstream is resolved).
-    pub fn upstream(&self, name: &str) -> u32 {
-        self.by_upstream.get(name).copied().unwrap_or(TABLE_MAIN)
+    pub fn upstream(&self, name: &str) -> Option<u32> {
+        self.by_upstream.get(name).copied()
     }
 
     /// The table holding an egress target's default route: `main` for direct, else the
     /// upstream's allocated id.
-    pub fn table_for(&self, target: &EgressTarget) -> u32 {
+    pub fn table_for(&self, target: &EgressTarget) -> Option<u32> {
         match target {
-            EgressTarget::Direct => TABLE_MAIN,
+            EgressTarget::Direct => Some(TABLE_MAIN),
             EgressTarget::Upstream(name) => self.upstream(name),
         }
     }
@@ -124,10 +137,10 @@ mod tests {
     fn preview_is_deterministic_and_structured() {
         let cfg = cfg();
         let t = Tables::preview(&cfg);
-        assert_eq!(t.upstream("airvpn"), TABLE_MIN);
+        assert_eq!(t.upstream("airvpn"), Some(TABLE_MIN));
         // Direct always resolves to main, never an allocated id.
-        assert_eq!(t.table_for(&EgressTarget::Direct), TABLE_MAIN);
-        assert_eq!(t.table_for(&EgressTarget::Upstream("airvpn".into())), TABLE_MIN);
+        assert_eq!(t.table_for(&EgressTarget::Direct), Some(TABLE_MAIN));
+        assert_eq!(t.table_for(&EgressTarget::Upstream("airvpn".into())), Some(TABLE_MIN));
     }
 
     #[test]
@@ -138,15 +151,18 @@ mod tests {
         second.interface = "wgvpn1".into();
         cfg.upstreams.push(second);
         let t = Tables::preview(&cfg);
-        assert_eq!(t.upstream("airvpn"), TABLE_MIN);
-        assert_eq!(t.upstream("us"), TABLE_MIN + 1);
+        assert_eq!(t.upstream("airvpn"), Some(TABLE_MIN));
+        assert_eq!(t.upstream("us"), Some(TABLE_MIN + 1));
         assert_ne!(t.upstream("airvpn"), t.upstream("us"));
     }
 
     #[test]
-    fn unknown_upstream_falls_back_to_main() {
+    fn unknown_upstream_is_none_not_main() {
+        // Must not silently resolve to `main`: that would send this upstream's traffic out
+        // the host's ordinary default route instead of its tunnel.
         let t = Tables::preview(&cfg());
-        assert_eq!(t.upstream("does-not-exist"), TABLE_MAIN);
+        assert_eq!(t.upstream("does-not-exist"), None);
+        assert_eq!(t.table_for(&EgressTarget::Upstream("does-not-exist".into())), None);
     }
 
     #[test]

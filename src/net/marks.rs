@@ -24,7 +24,7 @@ use crate::config::Config;
 use crate::state::Store;
 
 /// Slot key for the direct-egress mark (upstreams use their `name` as the slot).
-const DIRECT_SLOT: &str = "direct";
+pub const DIRECT_SLOT: &str = "direct";
 
 /// Random marks are drawn from this range: a high bit (0x1000_0000) that neither the
 /// kernel's small table ids, wg-quick's table-numbered marks, nor Tailscale's
@@ -83,6 +83,26 @@ impl Marks {
         Ok(Marks { direct, by_upstream })
     }
 
+    /// Read the already-allocated marks straight from the store, without touching netlink
+    /// and without allocating anything new.
+    ///
+    /// For read-only consumers — the health check, the traffic tracer — that need the marks
+    /// the running daemon actually installed. Errors if a slot has no persisted mark, since
+    /// guessing one would misattribute (or mis-route) traffic.
+    pub fn from_store(cfg: &Config, store: &Store) -> Result<Marks> {
+        let direct = store
+            .get_fwmark(DIRECT_SLOT)?
+            .ok_or_else(|| anyhow::anyhow!("no persisted fwmark for the direct egress"))?;
+        let mut by_upstream = HashMap::new();
+        for up in &cfg.upstreams {
+            let mark = store
+                .get_fwmark(&up.name)?
+                .ok_or_else(|| anyhow::anyhow!("no persisted fwmark for upstream {:?}", up.name))?;
+            by_upstream.insert(up.name.clone(), mark);
+        }
+        Ok(Marks { direct, by_upstream })
+    }
+
     /// Deterministic marks for side-effect-free previews (`--dump-nft`, tests): no store
     /// and no kernel scan, so the numbers are placeholders — only their structure matters.
     pub fn preview(cfg: &Config) -> Marks {
@@ -100,10 +120,15 @@ impl Marks {
         self.direct
     }
 
-    /// The fwmark for the upstream named `name` (falls back to the direct mark, which
-    /// never happens for a validated config where every upstream is resolved).
-    pub fn upstream(&self, name: &str) -> u32 {
-        self.by_upstream.get(name).copied().unwrap_or(self.direct)
+    /// The fwmark for the upstream named `name`, or `None` if no mark was resolved for it.
+    ///
+    /// Deliberately *not* defaulted. This used to fall back to the direct mark, which meant
+    /// a name that failed to resolve routed that upstream's traffic out the uplink stamped
+    /// as direct — indistinguishable, to the kill-switch, from genuinely-direct traffic. A
+    /// silent VPN bypass is the one failure this daemon must never have, so callers are
+    /// forced to handle the missing case.
+    pub fn upstream(&self, name: &str) -> Option<u32> {
+        self.by_upstream.get(name).copied()
     }
 }
 
@@ -133,11 +158,11 @@ mod tests {
         let m = Marks::preview(&cfg);
         // Direct gets the base value; each upstream a distinct value above it.
         assert_eq!(m.direct(), MARK_MIN);
-        assert_eq!(m.upstream("airvpn"), MARK_MIN + 1);
+        assert_eq!(m.upstream("airvpn"), Some(MARK_MIN + 1));
         // All marks distinct and inside the safe range.
         let mut all = vec![m.direct()];
         for up in &cfg.upstreams {
-            all.push(m.upstream(&up.name));
+            all.push(m.upstream(&up.name).expect("every configured upstream gets a mark"));
         }
         for &mark in &all {
             assert!((MARK_MIN..=MARK_MAX).contains(&mark), "mark {mark:#x} out of range");
@@ -155,15 +180,17 @@ mod tests {
         second.interface = "wgvpn1".into();
         cfg.upstreams.push(second);
         let m = Marks::preview(&cfg);
-        assert_eq!(m.upstream("airvpn"), MARK_MIN + 1);
-        assert_eq!(m.upstream("us"), MARK_MIN + 2);
+        assert_eq!(m.upstream("airvpn"), Some(MARK_MIN + 1));
+        assert_eq!(m.upstream("us"), Some(MARK_MIN + 2));
         assert_ne!(m.upstream("airvpn"), m.upstream("us"));
     }
 
     #[test]
-    fn unknown_upstream_falls_back_to_direct() {
+    fn unknown_upstream_is_none_not_direct() {
+        // Must not silently resolve to the direct mark: that would route this upstream's
+        // traffic out the uplink wearing the direct mark, which the kill-switch permits.
         let m = Marks::preview(&cfg());
-        assert_eq!(m.upstream("does-not-exist"), m.direct());
+        assert_eq!(m.upstream("does-not-exist"), None);
     }
 
     #[test]

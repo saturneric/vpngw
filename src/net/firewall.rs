@@ -10,14 +10,13 @@
 //!   * sets `via_<u>4/6` (interval)       — static CIDRs steered to upstream `u`.
 //!   * sets `dom_<u>4/6` (timeout)        — IPs the resolver steers to upstream `u`.
 //!   * chain `premark` (prerouting/mangle) — flows to a steered set get that upstream's
-//!                                          fwmark; flows to a direct set get the direct
-//!                                          mark (evaluated last, so direct wins).
+//!     fwmark; flows to a direct set get the direct mark (evaluated last, so direct wins).
 //!   * chain `postnat` (postrouting/srcnat) — masquerade out each `wgvpnN` and the uplink.
 //!   * chain `dnsnat` (prerouting/dstnat) — redirect every client udp/tcp port-53 query to
-//!                                          the local resolver, so a device that hard-codes
-//!                                          8.8.8.8 still hits our filtering/steering plane.
-//!   * chain `killswitch` (forward)      — drop client->uplink traffic that isn't
-//!                                          to a direct destination (no VPN leak).
+//!     the local resolver, so a device that hard-codes 8.8.8.8 still hits our filtering and
+//!     steering plane.
+//!   * chain `killswitch` (forward) — drop client->uplink traffic that isn't headed for a
+//!     direct destination (no VPN leak).
 //!
 //! The daemon runs in its container's own network namespace (Docker bridge mode): it
 //! creates `wg0`/`wgvpn`, programs this table, and forwards every client packet entirely
@@ -35,19 +34,19 @@ use std::time::Duration;
 use anyhow::Result;
 use nftables::expr::{
     Elem, Expression, Meta, MetaKey, NamedExpression, Payload, PayloadField, Prefix, RTKey,
-    TcpOption, CT, RT,
+    SetItem, TcpOption, CT, RT,
 };
 use nftables::helper;
 use nftables::schema::{
-    Chain, Element, NfCmd, NfListObject, NfObject, Nftables, Rule, Set, SetFlag, SetType,
-    SetTypeValue, Table,
+    Chain, Element, FlushObject, NfCmd, NfListObject, NfObject, Nftables, Rule, Set, SetFlag,
+    SetType, SetTypeValue, Table,
 };
 use nftables::stmt::{Mangle, Match, Operator, Statement, NAT};
 use nftables::types::{NfChainPolicy, NfChainType, NfFamily, NfHook};
 use tracing::info;
 
-use crate::config::{Config, EgressTarget};
-use crate::net::marks::Marks;
+use crate::config::EgressTarget;
+use crate::net::plan::{FirewallSpec, SetKind, SetSpec};
 
 const FAMILY: NfFamily = NfFamily::INet;
 const TABLE: &str = "vpngw";
@@ -58,10 +57,15 @@ const PRIO_DSTNAT: i32 = -100;
 const PRIO_SRCNAT: i32 = 100;
 const PRIO_FILTER: i32 = 0;
 
-/// Render the ruleset as nft JSON (for `--dump-nft` and tests). Pure — no `nft` call.
-pub fn ruleset(cfg: &Config, uplink: &str, marks: &Marks) -> String {
-    let nft = core_ruleset(cfg, uplink, marks);
-    match serde_json::to_string_pretty(&nft) {
+/// Render the ruleset as nft JSON (for `--dump-nft`). Pure — no `nft` call.
+pub fn ruleset(fw: &FirewallSpec) -> String {
+    render(&ruleset_objects(fw))
+}
+
+/// Serialize a ruleset for display. A serialize failure can't happen for well-formed input
+/// but is reported inline rather than panicking, since this feeds a CLI flag.
+pub fn render(nft: &Nftables<'_>) -> String {
+    match serde_json::to_string_pretty(nft) {
         Ok(mut s) => {
             s.push('\n');
             s
@@ -70,11 +74,27 @@ pub fn ruleset(cfg: &Config, uplink: &str, marks: &Marks) -> String {
     }
 }
 
-/// Render and apply the full ruleset, replacing any previous `inet vpngw` table.
-pub fn apply(cfg: &Config, uplink: &str, marks: &Marks) -> Result<()> {
-    let nft = core_ruleset(cfg, uplink, marks);
+/// Apply the full ruleset, replacing any previous `inet vpngw` table.
+///
+/// This resets the table, so every resolver-learned set element is lost. The controller uses
+/// it only when the table is missing entirely; a policy change goes through
+/// [`apply_static_update`] instead.
+pub fn apply(fw: &FirewallSpec) -> Result<()> {
+    let nft = ruleset_objects(fw);
     helper::apply_ruleset(&nft).map_err(|e| anyhow::anyhow!("applying nftables ruleset: {e}"))?;
-    info!(uplink = uplink, "nftables ruleset applied");
+    info!(uplink = %fw.uplink, "nftables ruleset applied");
+    Ok(())
+}
+
+/// Apply a policy-only update, preserving resolver-learned set contents. See [`static_update`].
+///
+/// `observed_sets` names the sets currently in the table, so ones we own but no longer want
+/// can be removed; pass an empty slice to skip that.
+pub fn apply_static_update(fw: &FirewallSpec, observed_sets: &[String]) -> Result<()> {
+    let nft = static_update(fw, observed_sets);
+    helper::apply_ruleset(&nft)
+        .map_err(|e| anyhow::anyhow!("applying nftables policy update: {e}"))?;
+    info!(uplink = %fw.uplink, "nftables static policy updated (dynamic sets preserved)");
     Ok(())
 }
 
@@ -88,6 +108,9 @@ pub fn apply(cfg: &Config, uplink: &str, marks: &Marks) -> Result<()> {
 pub fn add_domain_ips(target: &EgressTarget, ips: &[IpAddr], ttl: Duration) -> Result<()> {
     let (set4, set6) = domain_set_names(target);
     let secs = ttl.as_secs().max(1) as u32;
+    // Normalise here too, not just at the resolver: a mapped address in the v6 set is dead
+    // weight, since the packet it should match is forwarded as IPv4.
+    let ips: Vec<IpAddr> = ips.iter().map(|ip| crate::dns::server::normalize(*ip)).collect();
     let (v4, v6): (Vec<&IpAddr>, Vec<&IpAddr>) = ips.iter().partition(|ip| ip.is_ipv4());
     let mut objs: Vec<NfObject> = Vec::new();
     if !v4.is_empty() {
@@ -112,7 +135,7 @@ fn domain_set_names(target: &EgressTarget) -> (String, String) {
 }
 
 /// Remove our `inet vpngw` table (best-effort teardown).
-pub fn teardown(_cfg: &Config) -> Result<()> {
+pub fn teardown() -> Result<()> {
     // `add` then `delete` so the delete never errors on an absent table.
     let objs = vec![
         add(NfListObject::Table(table())),
@@ -122,67 +145,17 @@ pub fn teardown(_cfg: &Config) -> Result<()> {
     helper::apply_ruleset(&nft).map_err(|e| anyhow::anyhow!("deleting nftables table: {e}"))
 }
 
-/// Whether our `inet vpngw` table is currently installed in the kernel. Best-effort:
-/// if the ruleset can't be read (no privileges, `nft` missing) this reports `false`.
-/// Used by the health check to assert the firewall plane is up.
-pub fn is_present() -> bool {
-    match helper::get_current_ruleset() {
-        Ok(rs) => rs.objects.iter().any(|o| {
-            matches!(
-                o,
-                NfObject::ListObject(NfListObject::Table(t))
-                    if t.family == FAMILY && t.name == TABLE
-            )
-        }),
-        Err(_) => false,
-    }
-}
-
-/// Steering aggregated for one upstream: its fwmark, static CIDRs (split v4/v6), and
-/// whether any rule contributed domains (so the resolver-populated sets exist).
-struct Steer<'a> {
-    name: &'a str,
-    mark: u32,
-    cidr4: Vec<&'a String>,
-    cidr6: Vec<&'a String>,
-    domains: bool,
-}
-
-/// Aggregate the `routing.rules` steered to each upstream, in upstream declaration order.
-/// Upstreams with no rule steered to them are omitted.
-fn steers<'a>(cfg: &'a Config, marks: &Marks) -> Vec<Steer<'a>> {
-    let mut out = Vec::new();
-    for up in &cfg.upstreams {
-        let target = EgressTarget::Upstream(up.name.clone());
-        let (mut cidr4, mut cidr6) = (Vec::new(), Vec::new());
-        for c in cfg.routing.cidrs_to(target.clone()) {
-            if c.contains(':') { cidr6.push(c) } else { cidr4.push(c) }
-        }
-        // Any resolver-driven matcher (suffix, keyword, or regex) feeds this upstream's
-        // dynamic `dom_<u>` sets at query time, so the sets must exist if any are present.
-        let domains = cfg.routing.domains_to(target.clone()).next().is_some()
-            || cfg.routing.keywords_to(target.clone()).next().is_some()
-            || cfg.routing.regexes_to(target).next().is_some();
-        if cidr4.is_empty() && cidr6.is_empty() && !domains {
-            continue;
-        }
-        out.push(Steer { name: &up.name, mark: marks.upstream(&up.name), cidr4, cidr6, domains });
-    }
-    out
-}
-
-/// Build the complete `inet vpngw` ruleset (idempotent reset + sets + chains + rules).
-fn core_ruleset(cfg: &Config, uplink: &str, marks: &Marks) -> Nftables<'static> {
-    let wg = cfg.server.wg.interface.clone();
-    let uplink = uplink.to_string();
-    let direct_mark = marks.direct();
-    let steers = steers(cfg, marks);
-
-    let (cidr4, cidr6): (Vec<&String>, Vec<&String>) = cfg
-        .routing
-        .cidrs_to(EgressTarget::Direct)
-        .partition(|c| !c.contains(':'));
-
+/// Render the complete `inet vpngw` table from the desired firewall state.
+///
+/// Pure. The single source of truth for the packet-steering policy: the JSON renderer, the
+/// kernel apply path, and the egress oracle in [`crate::net::sim`] all read the same
+/// [`FirewallSpec`], so a policy change cannot reach the kernel without also moving what the
+/// oracle predicts.
+///
+/// This is the *full* render — it begins by resetting the table, which cascades away the
+/// resolver-populated sets. Use [`static_update`] for a policy refresh that must preserve
+/// them.
+pub fn ruleset_objects(fw: &FirewallSpec) -> Nftables<'static> {
     let mut objs: Vec<NfObject> = Vec::new();
 
     // Idempotent reset: ensure-exists, delete (cascades chains/sets/rules), recreate.
@@ -190,172 +163,221 @@ fn core_ruleset(cfg: &Config, uplink: &str, marks: &Marks) -> Nftables<'static> 
     objs.push(del(NfListObject::Table(table())));
     objs.push(add(NfListObject::Table(table())));
 
-    // Static direct CIDR sets + dynamic per-domain (resolver-populated) timeout sets.
-    objs.push(add_set(make_set("direct4", SetType::Ipv4Addr, SetFlag::Interval, cidr_elems(&cidr4))));
-    objs.push(add_set(make_set("direct6", SetType::Ipv6Addr, SetFlag::Interval, cidr_elems(&cidr6))));
-    objs.push(add_set(make_set("ddns4", SetType::Ipv4Addr, SetFlag::Timeout, vec![])));
-    objs.push(add_set(make_set("ddns6", SetType::Ipv6Addr, SetFlag::Timeout, vec![])));
+    for set in &fw.sets {
+        objs.push(add_set(make_set_from_spec(set)));
+    }
+    objs.extend(chain_objects(fw));
+    objs.extend(rule_objects(fw));
 
-    // Per-upstream steering sets: static CIDRs (interval) + dynamic domains (timeout).
-    for s in &steers {
-        if !s.cidr4.is_empty() {
-            objs.push(add_set(make_set(format!("via_{}4", s.name), SetType::Ipv4Addr, SetFlag::Interval, cidr_elems(&s.cidr4))));
+    Nftables { objects: Cow::Owned(objs) }
+}
+
+/// Render a *policy-only* update: bring the table's static objects in line with the desired
+/// state without disturbing anything the resolver has learned.
+///
+/// A full re-render starts `add table / delete table / add table`, and the delete cascades
+/// away `ddns*` and `dom_*` — every IP the resolver has steered since boot. Established flows
+/// survive on their conntrack mark, but a *new* connection to an address the client still has
+/// cached would silently revert to the default egress until the client happens to re-resolve.
+/// For a `direct` carve-out like a bank or a campus range that is a user-visible break.
+///
+/// So this transaction only ever: ensures the table and every desired set exist (creating
+/// sets a refresh newly needs), rewrites the contents of **static** sets, drops sets the plan
+/// no longer has, and rebuilds the rule chains. Dynamic set contents are never touched.
+/// `nft` applies the whole thing atomically, so there is no instant where the table exists
+/// without its kill-switch.
+pub fn static_update(fw: &FirewallSpec, observed_sets: &[String]) -> Nftables<'static> {
+    let mut objs: Vec<NfObject> = Vec::new();
+
+    // Ensure-exists rather than reset.
+    objs.push(add(NfListObject::Table(table())));
+
+    // Chains are declared idempotently, then flushed so their rules can be rebuilt cleanly.
+    // A chain that should no longer exist (kill-switch disarmed, MSS clamp turned off) is
+    // deleted after being flushed — nft refuses to delete a non-empty chain.
+    let want_chains = chain_specs(fw);
+    for (name, ty, hook, prio, policy) in &want_chains {
+        objs.push(add(NfListObject::Chain(base_chain(name, *ty, *hook, *prio, *policy))));
+        objs.push(flush(FlushObject::Chain(base_chain(name, *ty, *hook, *prio, *policy))));
+    }
+    for (name, ty, hook, prio, policy) in ALL_CHAINS {
+        if want_chains.iter().any(|(n, ..)| *n == name) {
+            continue;
         }
-        if !s.cidr6.is_empty() {
-            objs.push(add_set(make_set(format!("via_{}6", s.name), SetType::Ipv6Addr, SetFlag::Interval, cidr_elems(&s.cidr6))));
-        }
-        if s.domains {
-            objs.push(add_set(make_set(format!("dom_{}4", s.name), SetType::Ipv4Addr, SetFlag::Timeout, vec![])));
-            objs.push(add_set(make_set(format!("dom_{}6", s.name), SetType::Ipv6Addr, SetFlag::Timeout, vec![])));
-        }
+        objs.push(add(NfListObject::Chain(base_chain(name, ty, hook, prio, policy))));
+        objs.push(flush(FlushObject::Chain(base_chain(name, ty, hook, prio, policy))));
+        objs.push(del(NfListObject::Chain(base_chain(name, ty, hook, prio, policy))));
     }
 
-    // Chains.
-    objs.push(add(NfListObject::Chain(base_chain(
-        "premark",
-        NfChainType::Filter,
-        NfHook::Prerouting,
-        PRIO_MANGLE,
-        NfChainPolicy::Accept,
-    ))));
-    objs.push(add(NfListObject::Chain(base_chain(
-        "postnat",
-        NfChainType::NAT,
-        NfHook::Postrouting,
-        PRIO_SRCNAT,
-        NfChainPolicy::Accept,
-    ))));
-    objs.push(add(NfListObject::Chain(base_chain(
-        "dnsnat",
-        NfChainType::NAT,
-        NfHook::Prerouting,
-        PRIO_DSTNAT,
-        NfChainPolicy::Accept,
-    ))));
-    if cfg.killswitch_armed() {
-        objs.push(add(NfListObject::Chain(base_chain(
-            "killswitch",
-            NfChainType::Filter,
-            NfHook::Forward,
-            PRIO_FILTER,
-            NfChainPolicy::Accept,
-        ))));
-    }
-    // MSS clamp lives at the forward hook too, at mangle priority (-150) so it runs before
-    // the killswitch (filter, 0): a dropped packet is never pointlessly mangled, and the
-    // two concerns stay independent.
-    if cfg.performance.mss_clamp {
-        objs.push(add(NfListObject::Chain(base_chain(
-            "mssclamp",
-            NfChainType::Filter,
-            NfHook::Forward,
-            PRIO_MANGLE,
-            NfChainPolicy::Accept,
-        ))));
-    }
-
-    // Mark chain, part 0: conntrack flow pinning. Egress is decided once, on a flow's first
-    // packet (ct mark 0), by the steering/direct rules below. Every later packet carries a
-    // non-zero ct mark, so we restore it onto the packet's meta mark and `return` — skipping
-    // re-classification entirely. This keeps an established flow on its original egress even
-    // after the DNS-steered set element that first classified it has expired, so long-lived
-    // connections no longer flip between direct and the VPN mid-stream. A base chain `return`
-    // applies the chain's Accept policy, so the packet continues (carrying the restored mark)
-    // through the rest of prerouting.
-    objs.push(add(NfListObject::Rule(rule(
-        "premark",
-        vec![iif(&wg), ct_mark_match(0, Operator::NEQ), restore_mark_from_ct(), Statement::Return(None)],
-    ))));
-
-    // Mark chain, part 1: per-upstream steering. Emitted BEFORE the direct rules so a
-    // destination that is both steered and direct still ends up direct (last write wins).
-    for s in &steers {
-        for (proto, set, present) in [
-            ("ip", format!("via_{}4", s.name), !s.cidr4.is_empty()),
-            ("ip6", format!("via_{}6", s.name), !s.cidr6.is_empty()),
-            ("ip", format!("dom_{}4", s.name), s.domains),
-            ("ip6", format!("dom_{}6", s.name), s.domains),
-        ] {
-            if present {
-                objs.push(add(NfListObject::Rule(rule(
-                    "premark",
-                    vec![iif(&wg), daddr_set(proto, &set, Operator::EQ), set_mark(s.mark)],
-                ))));
+    // Sets: create every desired one (idempotent for those already present), and rewrite the
+    // contents of the static ones only.
+    for set in &fw.sets {
+        objs.push(add_set(make_set_from_spec(set)));
+        if let SetKind::Static(nets) = &set.kind {
+            objs.push(flush(FlushObject::Set(Box::new(make_set_from_spec(set)))));
+            if !nets.is_empty() {
+                objs.push(add(NfListObject::Element(net_element(&set.name, nets))));
             }
         }
     }
 
-    // Mark chain, part 2: client flows destined to any direct set get the direct mark.
-    for (proto, set) in [("ip", "direct4"), ("ip", "ddns4"), ("ip6", "direct6"), ("ip6", "ddns6")] {
+    // Drop sets we own that the plan no longer has. Only names the plan's naming scheme could
+    // have produced are considered ours, so an operator's own set in our table is left alone.
+    for name in observed_sets {
+        if fw.sets.iter().any(|s| &s.name == name) || !is_our_set_name(name) {
+            continue;
+        }
+        objs.push(del(NfListObject::Set(Box::new(bare_set(name)))));
+    }
+
+    objs.extend(rule_objects(fw));
+    Nftables { objects: Cow::Owned(objs) }
+}
+
+/// Every chain this module can create, with its hook parameters. Used to remove a chain that
+/// the desired state has turned off.
+const ALL_CHAINS: [(&str, NfChainType, NfHook, i32, NfChainPolicy); 5] = [
+    ("premark", NfChainType::Filter, NfHook::Prerouting, PRIO_MANGLE, NfChainPolicy::Accept),
+    ("postnat", NfChainType::NAT, NfHook::Postrouting, PRIO_SRCNAT, NfChainPolicy::Accept),
+    ("dnsnat", NfChainType::NAT, NfHook::Prerouting, PRIO_DSTNAT, NfChainPolicy::Accept),
+    ("killswitch", NfChainType::Filter, NfHook::Forward, PRIO_FILTER, NfChainPolicy::Accept),
+    ("mssclamp", NfChainType::Filter, NfHook::Forward, PRIO_MANGLE, NfChainPolicy::Accept),
+];
+
+/// The chains the desired state calls for.
+fn chain_specs(fw: &FirewallSpec) -> Vec<(&'static str, NfChainType, NfHook, i32, NfChainPolicy)> {
+    ALL_CHAINS
+        .iter()
+        .copied()
+        .filter(|(name, ..)| match *name {
+            "killswitch" => fw.killswitch,
+            // MSS clamp lives at the forward hook at mangle priority (-150) so it runs before
+            // the kill-switch (filter, 0): a dropped packet is never pointlessly mangled, and
+            // the two concerns stay independent.
+            "mssclamp" => fw.mss_clamp,
+            _ => true,
+        })
+        .collect()
+}
+
+fn chain_objects(fw: &FirewallSpec) -> Vec<NfObject<'static>> {
+    chain_specs(fw)
+        .into_iter()
+        .map(|(name, ty, hook, prio, policy)| {
+            add(NfListObject::Chain(base_chain(name, ty, hook, prio, policy)))
+        })
+        .collect()
+}
+
+/// Every rule in every chain, in emission order. Order *is* the policy, so this is the one
+/// place it is decided.
+fn rule_objects(fw: &FirewallSpec) -> Vec<NfObject<'static>> {
+    let wg = &fw.wg;
+    let mut objs = Vec::new();
+
+    // premark, part 0 — conntrack flow pinning. Egress is decided once, on a flow's first
+    // packet, by the steering rules below. A later packet carrying a mark we recognise has
+    // that mark restored onto the packet and `return`s, skipping re-classification: this is
+    // what keeps an established flow on its original egress after the DNS-steered element
+    // that first classified it has expired, so long-lived connections never flip mid-stream.
+    //
+    // Matching `ct mark { known marks }` rather than `ct mark != 0` matters: a flow pinned to
+    // an upstream that a rule-set refresh has since removed carries a mark with no routing
+    // table behind it. Restoring it would black-hole the flow; re-classifying sends it to the
+    // current default. A base chain `return` applies the chain's Accept policy, so the packet
+    // continues through the rest of prerouting carrying the restored mark.
+    if !fw.known_marks.is_empty() {
         objs.push(add(NfListObject::Rule(rule(
             "premark",
-            vec![iif(&wg), daddr_set(proto, set, Operator::EQ), set_mark(direct_mark)],
+            vec![
+                iif(wg),
+                ct_mark_in(&fw.known_marks),
+                restore_mark_from_ct(),
+                Statement::Return(None),
+            ],
         ))));
     }
 
-    // Mark chain, part 3: persist whichever fwmark the flow ended up with onto its ct
-    // mark, so the conntrack table exposes the per-connection egress. Emitted last, after
-    // both steering and direct rules have settled the packet mark. Unmatched (default-
-    // egress) client flows keep mark 0 here, which the tracer reads back as the default.
-    objs.push(add(NfListObject::Rule(rule(
-        "premark",
-        vec![iif(&wg), save_mark_to_ct()],
-    ))));
+    // premark, parts 1 and 2 — classification, in `steer_order`: upstream sets first, direct
+    // sets last. Every matching rule fires and the last write wins, which is precisely how
+    // "a destination in both a direct and an upstream carve-out egresses direct" is
+    // implemented. Empty static sets are still matched against (harmlessly) so the rule set
+    // stays a pure function of `steer_order`.
+    for name in &fw.steer_order {
+        let Some(set) = fw.sets.iter().find(|s| &s.name == name) else { continue };
+        objs.push(add(NfListObject::Rule(rule(
+            "premark",
+            vec![
+                iif(wg),
+                daddr_set(set.family.nft_proto(), &set.name, Operator::EQ),
+                set_mark(set.mark),
+            ],
+        ))));
+    }
 
-    // NAT chain: masquerade out each upstream tunnel and the uplink.
-    for up in &cfg.upstreams {
+    // premark, part 3 — persist whichever fwmark the flow ended up with onto its ct mark, so
+    // conntrack exposes the per-connection egress (the tracer reads it back) and so the
+    // pinning rule above has something to restore. Emitted last, after classification has
+    // settled. An unmatched flow keeps mark 0, which the tracer reads as the default egress.
+    objs.push(add(NfListObject::Rule(rule("premark", vec![iif(wg), save_mark_to_ct()]))));
+
+    // NAT — masquerade out each upstream tunnel and the uplink.
+    for oifname in &fw.masquerade {
         objs.push(add(NfListObject::Rule(rule(
             "postnat",
-            vec![oif(&up.interface), Statement::Masquerade(None)],
+            vec![oif(oifname), Statement::Masquerade(None)],
         ))));
     }
-    objs.push(add(NfListObject::Rule(rule(
-        "postnat",
-        vec![oif(&uplink), Statement::Masquerade(None)],
-    ))));
 
-    // DNS interception: force every client DNS query onto our resolver regardless of the
-    // server the device is configured with. `redirect` is a DNAT-to-local — it rewrites the
-    // destination to the gateway's own address on the incoming interface, so it lands on the
-    // v4 resolver (10.8.0.1) for v4 queries and the v6 resolver ([fd00:8::1]) for v6 queries
-    // automatically, both on the resolver's port. Redirected packets go to local input, so
-    // they never reach the forward hook and the kill-switch/steering never see them.
-    let dns_port = cfg.dns.port;
+    // DNS interception — force every client DNS query onto our resolver regardless of the
+    // server the device is configured with. `redirect` is a DNAT-to-local: it rewrites the
+    // destination to the gateway's own address on the incoming interface, keeping the family,
+    // so v4 queries land on the v4 resolver and v6 on the v6 one automatically. Redirected
+    // packets go to local input, so they never reach the forward hook and the kill-switch and
+    // steering never see them.
     for proto in ["udp", "tcp"] {
         objs.push(add(NfListObject::Rule(rule(
             "dnsnat",
-            vec![iif(&wg), l4proto(proto), dport(proto, 53), redirect(dns_port)],
+            vec![iif(wg), l4proto(proto), dport(proto, 53), redirect(fw.dns_port)],
         ))));
     }
 
-    // MSS clamp: rewrite the TCP maxseg option on forwarded SYNs down to the path MTU
-    // (`rt mtu`). Self-tuning — no hardcoded size — and covers both handshake directions
-    // (the SYN flag is set on SYN and SYN-ACK alike), so it fixes PMTU black-holes through
-    // the double-WireGuard path regardless of which side is picky about ICMP.
-    if cfg.performance.mss_clamp {
+    // MSS clamp — rewrite the TCP maxseg option on forwarded SYNs down to the path MTU
+    // (`rt mtu`). Self-tuning, and it covers both handshake directions (the SYN flag is set on
+    // SYN and SYN-ACK alike), so it fixes PMTU black-holes through the double-WireGuard path
+    // regardless of which side is picky about ICMP.
+    if fw.mss_clamp {
         objs.push(add(NfListObject::Rule(rule("mssclamp", clamp_mss()))));
     }
 
-    // Kill-switch: client traffic must never reach the uplink unless it's direct. Matched on
-    // the packet mark, not destination-set membership: premark (prio -150) has already run and
-    // settled/restored `meta mark` before this forward hook (prio 0), so a pinned-direct flow
-    // carries `direct_mark` even after its `ddns` element expires — a set-membership check
-    // would wrongly drop it. Fail-closed holds: an undecided/default flow has mark 0 (or an
-    // upstream mark) != direct_mark and, if it somehow reaches the uplink, is dropped. Family-
-    // agnostic (meta mark is L3-independent), so one rule covers v4 and v6.
-    if cfg.killswitch_armed() {
+    // Kill-switch — client traffic must never reach the uplink unless it is direct. Matched on
+    // the packet mark, not destination-set membership: premark (prio -150) has already settled
+    // or restored `meta mark` before this forward hook (prio 0), so a pinned-direct flow
+    // carries the direct mark even after its `ddns` element expires; a set-membership check
+    // would wrongly drop it. Fail-closed holds either way: an undecided or upstream-marked
+    // flow that somehow reaches the uplink is dropped. Family-agnostic, since `meta mark` is
+    // L3-independent, so one rule covers v4 and v6.
+    if fw.killswitch {
         objs.push(add(NfListObject::Rule(rule(
             "killswitch",
             vec![
-                iif(&wg),
-                oif(&uplink),
-                mark_match(direct_mark, Operator::NEQ),
+                iif(wg),
+                oif(&fw.uplink),
+                mark_match(fw.direct_mark, Operator::NEQ),
                 Statement::Drop(None),
             ],
         ))));
     }
 
-    Nftables { objects: Cow::Owned(objs) }
+    objs
+}
+
+/// Whether a set name follows this module's naming scheme, i.e. whether we created it.
+/// Used so a policy update only ever deletes sets it owns.
+pub fn is_our_set_name(name: &str) -> bool {
+    matches!(name, "direct4" | "direct6" | "ddns4" | "ddns6")
+        || ((name.starts_with("via_") || name.starts_with("dom_"))
+            && (name.ends_with('4') || name.ends_with('6')))
 }
 
 // --- object builders ---------------------------------------------------------
@@ -370,6 +392,10 @@ fn add(obj: NfListObject<'static>) -> NfObject<'static> {
 
 fn del(obj: NfListObject<'static>) -> NfObject<'static> {
     NfObject::CmdObject(NfCmd::Delete(obj))
+}
+
+fn flush(obj: FlushObject<'static>) -> NfObject<'static> {
+    NfObject::CmdObject(NfCmd::Flush(obj))
 }
 
 fn add_set(set: Set<'static>) -> NfObject<'static> {
@@ -393,21 +419,71 @@ fn make_set(
     }
 }
 
-fn cidr_elems(cidrs: &[&String]) -> Vec<Expression<'static>> {
-    cidrs.iter().map(|c| prefix_expr(c)).collect()
+/// Build the nft set object for a [`SetSpec`].
+///
+/// Static sets carry the `interval` flag (they hold prefixes); dynamic sets carry `timeout`
+/// (their elements expire, and re-adding one slides its expiry forward).
+fn make_set_from_spec(spec: &SetSpec) -> Set<'static> {
+    let ty = match spec.family {
+        crate::net::plan::Family::V4 => SetType::Ipv4Addr,
+        crate::net::plan::Family::V6 => SetType::Ipv6Addr,
+    };
+    match &spec.kind {
+        SetKind::Static(nets) => {
+            let elems: Vec<Expression> = nets.iter().map(net_expr).collect();
+            make_set(spec.name.clone(), ty, SetFlag::Interval, elems)
+        }
+        SetKind::Dynamic => make_set(spec.name.clone(), ty, SetFlag::Timeout, vec![]),
+    }
 }
 
-/// A CIDR like `10.0.0.0/8` becomes a `prefix` expression; a bare address a plain one.
-fn prefix_expr(cidr: &str) -> Expression<'static> {
-    if let Some((addr, len)) = cidr.split_once('/') {
-        if let Ok(len) = len.parse::<u32>() {
-            return Expression::Named(NamedExpression::Prefix(Prefix {
-                addr: Box::new(Expression::String(addr.to_string().into())),
-                len,
-            }));
-        }
+/// A set object identified by name only — enough for `delete set` / `flush set`, which key
+/// off the family/table/name triple.
+fn bare_set(name: &str) -> Set<'static> {
+    Set {
+        family: FAMILY,
+        table: TABLE.into(),
+        name: name.to_string().into(),
+        ..Set::default()
     }
-    Expression::String(cidr.to_string().into())
+}
+
+/// An `add element` object holding CIDR prefixes (no timeout — static sets don't expire).
+fn net_element(set: &str, nets: &[ipnet::IpNet]) -> Element<'static> {
+    Element {
+        family: FAMILY,
+        table: TABLE.into(),
+        name: set.to_string().into(),
+        elem: Cow::Owned(nets.iter().map(net_expr).collect()),
+    }
+}
+
+/// A prefix as an nft expression. A host route (`/32`, `/128`) becomes a plain address, which
+/// is what an interval set expects for a single host.
+fn net_expr(net: &ipnet::IpNet) -> Expression<'static> {
+    if net.prefix_len() == net.max_prefix_len() {
+        Expression::String(net.addr().to_string().into())
+    } else {
+        Expression::Named(NamedExpression::Prefix(Prefix {
+            addr: Box::new(Expression::String(net.addr().to_string().into())),
+            len: net.prefix_len() as u32,
+        }))
+    }
+}
+
+/// `ct mark { a, b, c }` — match a connection mark against the set of marks this plan owns.
+fn ct_mark_in(marks: &[u32]) -> Statement<'static> {
+    Statement::Match(Match {
+        left: Expression::Named(NamedExpression::CT(CT {
+            key: "mark".into(),
+            family: None,
+            dir: None,
+        })),
+        right: Expression::Named(NamedExpression::Set(
+            marks.iter().map(|m| SetItem::Element(Expression::Number(*m))).collect(),
+        )),
+        op: Operator::EQ,
+    })
 }
 
 fn base_chain(
@@ -555,20 +631,6 @@ fn restore_mark_from_ct() -> Statement<'static> {
     })
 }
 
-/// Match on the connection's `ct mark`, e.g. `ct mark != 0` to select flows whose egress has
-/// already been decided and persisted (vs. brand-new flows still carrying ct mark 0).
-fn ct_mark_match(val: u32, op: Operator) -> Statement<'static> {
-    Statement::Match(Match {
-        left: Expression::Named(NamedExpression::CT(CT {
-            key: "mark".into(),
-            family: None,
-            dir: None,
-        })),
-        right: Expression::Number(val),
-        op,
-    })
-}
-
 /// Match on the packet's `meta mark`, e.g. `meta mark != <direct>`. The numeric analogue of
 /// [`meta_match`] (which compares string-valued meta keys like `iifname`).
 fn mark_match(mark: u32, op: Operator) -> Statement<'static> {
@@ -606,42 +668,80 @@ fn clamp_mss() -> Vec<Statement<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Rule;
+    use crate::config::Config;
+    use crate::net::marks::Marks;
+    use crate::net::plan::PolicyPlan;
+    use crate::net::tables::Tables;
+
+    fn plan(cfg: &Config) -> PolicyPlan {
+        PolicyPlan::from_config(
+            cfg,
+            "eth0",
+            &Marks::preview(cfg),
+            &Tables::preview(cfg),
+            "KEY",
+            &[],
+            1,
+        )
+        .expect("example config must produce a plan")
+    }
 
     fn example() -> Config {
         Config::load(std::path::Path::new("config.example.yaml")).unwrap()
     }
 
-    /// Build a two-upstream config with a mix of direct/upstream cidr+domain rules for
-    /// exercising the steering aggregation and ruleset branches.
+    /// Two upstreams with a mix of direct and upstream CIDR + domain rules, for exercising the
+    /// per-upstream steering sets and their ordering.
     fn two_upstream() -> Config {
+        use crate::config::Rule;
         let mut cfg = example();
         let mut us = cfg.upstreams[0].clone();
         us.name = "us".into();
         us.interface = "wgvpn1".into();
         cfg.upstreams.push(us);
         cfg.routing.rules = vec![
-            Rule { to: EgressTarget::Direct, cidrs: vec!["10.0.0.0/8".into(), "fc00::/7".into()], domains: vec!["lan.example".into()], domain_keywords: vec![], domain_regexes: vec![], rule_sets: vec![] },
-            Rule { to: EgressTarget::Upstream("us".into()), cidrs: vec!["203.0.113.0/24".into(), "2001:db8::/32".into()], domains: vec!["netflix.com".into()], domain_keywords: vec![], domain_regexes: vec![], rule_sets: vec![] },
+            Rule {
+                to: EgressTarget::Direct,
+                cidrs: vec!["10.0.0.0/8".into(), "fc00::/7".into()],
+                domains: vec!["lan.example".into()],
+                domain_keywords: vec![],
+                domain_regexes: vec![],
+                rule_sets: vec![],
+            },
+            Rule {
+                to: EgressTarget::Upstream("us".into()),
+                cidrs: vec!["203.0.113.0/24".into(), "2001:db8::/32".into()],
+                domains: vec!["netflix.com".into()],
+                domain_keywords: vec![],
+                domain_regexes: vec![],
+                rule_sets: vec![],
+            },
         ];
         cfg
     }
 
     #[test]
-    fn ruleset_contains_key_objects() {
-        let cfg = example();
-        let json = ruleset(&cfg, "eth0", &Marks::preview(&cfg));
-        // table, sets, NAT and kill-switch all present in the JSON.
+    fn ruleset_is_valid_json_with_the_expected_shape() {
+        let json = ruleset(&plan(&example()).firewall);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json).expect("ruleset must be valid JSON");
+        assert!(parsed.get("nftables").is_some(), "top-level nftables array expected");
         assert!(json.contains("\"vpngw\""));
         assert!(json.contains("\"direct4\""));
-        assert!(json.contains("masquerade"));
-        assert!(json.contains("\"drop\""));
-        // a static university CIDR made it into the v4 set as a prefix
-        assert!(json.contains("129.13.0.0"));
-        // and an IPv6 CIDR into the v6 set
-        assert!(json.contains("2a00:1398"));
-        // set references appear in rules
         assert!(json.contains("@direct4"));
+        assert!(json.contains("masquerade"));
+    }
+
+    #[test]
+    fn every_configured_direct_cidr_reaches_the_ruleset() {
+        // Derived from the config rather than hardcoded, so this tracks `config.example.yaml`
+        // instead of rotting against it.
+        let cfg = example();
+        let json = ruleset(&plan(&cfg).firewall);
+        for cidr in cfg.routing.cidrs_to(EgressTarget::Direct) {
+            let addr = cidr.split('/').next().unwrap();
+            assert!(json.contains(addr), "direct CIDR {cidr} missing from ruleset");
+        }
     }
 
     #[test]
@@ -654,129 +754,113 @@ mod tests {
     }
 
     #[test]
-    fn prefix_expr_shapes() {
-        // A CIDR becomes a prefix expression with the right length.
-        match prefix_expr("10.0.0.0/8") {
+    fn net_expr_shapes() {
+        // A prefix becomes a `prefix` expression carrying its length.
+        match net_expr(&"10.0.0.0/8".parse().unwrap()) {
             Expression::Named(NamedExpression::Prefix(p)) => assert_eq!(p.len, 8),
             other => panic!("expected prefix, got {other:?}"),
         }
-        // A bare address stays a plain string.
-        assert!(matches!(prefix_expr("1.2.3.4"), Expression::String(_)));
-        // A non-numeric prefix length degrades to a plain string, not a panic.
-        assert!(matches!(prefix_expr("1.2.3.4/notnum"), Expression::String(_)));
+        // A host route is a plain address — an interval set wants a bare value for a single
+        // host, not a /32 prefix.
+        assert!(matches!(net_expr(&"1.2.3.4/32".parse().unwrap()), Expression::String(_)));
+        assert!(matches!(net_expr(&"2001:db8::1/128".parse().unwrap()), Expression::String(_)));
     }
 
     #[test]
-    fn steers_aggregates_and_splits_by_family() {
+    fn steering_rules_follow_steer_order_with_direct_last() {
+        // Order *is* the policy: every matching rule fires and the last write wins, so the
+        // direct sets must be emitted after the upstream ones for "direct beats steering".
         let cfg = two_upstream();
-        let marks = Marks::preview(&cfg);
-        let steers = steers(&cfg, &marks);
-        // Only the `us` upstream has rules steered to it; airvpn (default) has none.
-        assert_eq!(steers.len(), 1);
-        let s = &steers[0];
-        assert_eq!(s.name, "us");
-        assert_eq!(s.cidr4, [&"203.0.113.0/24".to_string()]);
-        assert_eq!(s.cidr6, [&"2001:db8::/32".to_string()]);
-        assert!(s.domains);
-        assert_eq!(s.mark, marks.upstream("us"));
+        let json = ruleset(&plan(&cfg).firewall);
+        let via = json.find("@via_us4").expect("upstream steering rule present");
+        let direct = json.find("@direct4").expect("direct rule present");
+        assert!(via < direct, "steering rules must precede direct rules");
     }
 
     #[test]
-    fn steers_omits_upstreams_without_rules() {
-        // Example config steers nothing to airvpn → no steer entries at all.
-        let cfg = example();
-        let marks = Marks::preview(&cfg);
-        assert!(steers(&cfg, &marks).is_empty());
-    }
-
-    #[test]
-    fn ruleset_emits_upstream_steering_sets_and_marks() {
+    fn per_upstream_sets_are_emitted_for_both_families() {
         let cfg = two_upstream();
-        let json = ruleset(&cfg, "eth0", &Marks::preview(&cfg));
-        // Per-upstream static + dynamic sets exist.
-        assert!(json.contains("via_us4"));
-        assert!(json.contains("via_us6"));
-        assert!(json.contains("dom_us4"));
-        assert!(json.contains("dom_us6"));
+        let json = ruleset(&plan(&cfg).firewall);
+        for name in ["via_us4", "via_us6", "dom_us4", "dom_us6"] {
+            assert!(json.contains(name), "{name} missing");
+        }
         assert!(json.contains("203.0.113.0"));
-        // Masquerade appears for both tunnels and the uplink.
+        // One masquerade per tunnel plus one for the uplink.
         assert_eq!(json.matches("masquerade").count(), cfg.upstreams.len() + 1);
     }
 
     #[test]
-    fn direct_mark_rules_come_after_steering_rules() {
-        // "direct wins": the direct-mark rules must be emitted after the via/dom rules so
-        // a destination in both sets ends up with the direct mark (last write wins).
-        let cfg = two_upstream();
-        let json = ruleset(&cfg, "eth0", &Marks::preview(&cfg));
-        let first_via = json.find("@via_us4").expect("via rule present");
-        let first_direct = json.find("@direct4").expect("direct rule present");
-        assert!(first_via < first_direct, "steering rules must precede direct rules");
+    fn upstreams_with_no_rules_get_no_steering_sets() {
+        // The example steers nothing to `airvpn`, so it needs no `via_`/`dom_` sets at all.
+        let json = ruleset(&plan(&example()).firewall);
+        assert!(!json.contains("via_airvpn"));
+        assert!(!json.contains("dom_airvpn"));
     }
 
     #[test]
-    fn ct_mark_save_rule_present_and_last() {
-        // The egress fwmark must be persisted onto ct mark so conntrack (the tracer)
-        // can report per-connection egress — and it must come after every rule that
-        // sets the packet mark, so the settled value is what gets saved.
+    fn conntrack_pinning_precedes_classification_and_trusts_only_known_marks() {
+        // The premark chain restores an established flow's mark and returns before any
+        // re-classification, so a live connection never flips egress mid-stream. It matches a
+        // *set* of known marks, not `!= 0`: a mark left by an upstream a refresh removed has
+        // no table behind it, so it must be re-classified rather than restored.
         let cfg = two_upstream();
-        let json = ruleset(&cfg, "eth0", &Marks::preview(&cfg));
-        // `ct` now appears twice at the top of premark too (the pinning restore rule reads
-        // ct mark), so the *last* occurrence marks the save rule. It must follow the mark-
-        // setting rules so the settled fwmark is what gets saved; the first steering rule
-        // (`@via_us4`) anchors the start of that block.
-        let ct_save = json.rfind("\"ct\"").expect("ct mark save present");
-        let first_via = json.find("@via_us4").expect("steering rule present");
-        assert!(first_via < ct_save, "ct-mark save must follow the mark-setting rules");
-    }
-
-    #[test]
-    fn premark_pins_flow_via_ct_mark_before_classification() {
-        // Conntrack flow pinning: the premark chain must begin by restoring an established
-        // flow's ct mark and returning, so re-classification (the @via_us4/@direct4 rules)
-        // only runs for new flows. Assert the pinning rule's ct-mark read + `return` precede
-        // the first steering rule.
-        let cfg = two_upstream();
-        let json = ruleset(&cfg, "eth0", &Marks::preview(&cfg));
-        let ct_restore = json.find("\"ct\"").expect("ct-mark restore present");
+        let p = plan(&cfg);
+        let json = ruleset(&p.firewall);
+        let restore = json.find("\"ct\"").expect("ct-mark restore present");
         let ret = json.find("\"return\"").expect("pinning return present");
-        let first_via = json.find("@via_us4").expect("steering rule present");
-        assert!(ct_restore < first_via, "flow pinning must precede classification");
-        assert!(ret < first_via, "pinning `return` must precede classification");
+        let first_steer = json.find("@via_us4").expect("steering rule present");
+        assert!(restore < first_steer, "flow pinning must precede classification");
+        assert!(ret < first_steer, "the pinning return must precede classification");
+        for mark in &p.firewall.known_marks {
+            assert!(json.contains(&mark.to_string()), "known mark {mark} must be trusted");
+        }
+    }
+
+    #[test]
+    fn ct_mark_save_comes_after_classification() {
+        // The settled fwmark is persisted onto ct mark so conntrack exposes the per-connection
+        // egress — and it must come after every rule that sets the packet mark.
+        let json = ruleset(&plan(&two_upstream()).firewall);
+        let save = json.rfind("\"ct\"").expect("ct-mark save present");
+        let first_steer = json.find("@via_us4").expect("steering rule present");
+        assert!(first_steer < save, "the ct-mark save must follow the mark-setting rules");
     }
 
     #[test]
     fn killswitch_is_mark_based_not_set_based() {
-        // The kill-switch drops uplink-bound client traffic by packet mark (so conntrack-
-        // pinned direct flows survive their ddns element expiring), not by destination-set
-        // membership. The drop rule must not reference the direct/ddns sets.
+        // Dropping on the mark rather than destination-set membership is what lets a
+        // conntrack-pinned direct flow survive its steering element expiring.
         let cfg = example();
-        let json = ruleset(&cfg, "eth0", &Marks::preview(&cfg));
-        // `killswitch` appears first as the chain declaration (which precedes premark's
-        // @ddns4 rules); the *last* occurrence is the drop rule's `chain` reference. Anchor
-        // on that so the slice covers only the killswitch rule, not the premark set rules.
+        let p = plan(&cfg);
+        let json = ruleset(&p.firewall);
         let ks = json.rfind("killswitch").expect("killswitch rule present");
         let tail = &json[ks..];
-        assert!(!tail.contains("@ddns4"), "killswitch must not match the ddns set");
-        assert!(!tail.contains("@direct4"), "killswitch must not match the direct set");
-        // It still drops, gated on the direct mark.
+        assert!(!tail.contains("@ddns4"), "the kill-switch must not match the ddns set");
+        assert!(!tail.contains("@direct4"), "the kill-switch must not match the direct set");
         assert!(tail.contains("\"drop\""));
-        let direct_mark = Marks::preview(&cfg).direct();
-        assert!(tail.contains(&format!("{direct_mark}")), "killswitch must match the direct mark");
+        assert!(tail.contains(&p.firewall.direct_mark.to_string()));
+    }
+
+    #[test]
+    fn killswitch_present_only_when_armed() {
+        let armed = ruleset(&plan(&example()).firewall);
+        assert!(armed.contains("killswitch"));
+        assert!(armed.contains("\"drop\""));
+
+        let mut cfg = example();
+        cfg.routing.default = Some(EgressTarget::Direct);
+        let disarmed = ruleset(&plan(&cfg).firewall);
+        assert!(!disarmed.contains("killswitch"));
+        assert!(!disarmed.contains("\"drop\""));
     }
 
     #[test]
     fn dns_redirect_present_for_both_protocols() {
-        // Every client DNS query is force-redirected to the local resolver, so a device
-        // that hard-codes 8.8.8.8 still hits our filtering plane.
         let cfg = example();
-        let json = ruleset(&cfg, "eth0", &Marks::preview(&cfg));
+        let json = ruleset(&plan(&cfg).firewall);
         assert!(json.contains("\"dnsnat\""));
         assert!(json.contains("\"redirect\""));
-        // Redirect targets the resolver's listen port (53 in the example config).
-        let port = cfg.dns.port;
-        assert!(json.contains(&format!("\"port\": {port}")));
-        // Both transports are intercepted, each anchored by an l4proto match.
+        assert!(json.contains(&format!("\"port\": {}", cfg.dns.port)));
         assert!(json.contains("\"l4proto\""));
         for proto in ["udp", "tcp"] {
             assert!(json.contains(&format!("\"protocol\": \"{proto}\"")));
@@ -784,57 +868,78 @@ mod tests {
     }
 
     #[test]
-    fn killswitch_present_only_when_armed() {
-        // Default egress is an upstream → armed → killswitch chain + drops present.
-        let armed = ruleset(&example(), "eth0", &Marks::preview(&example()));
-        assert!(armed.contains("killswitch"));
-        assert!(armed.contains("\"drop\""));
-
-        // Default egress direct → disarmed → no killswitch chain, no drops.
-        let mut cfg = example();
-        cfg.routing.default = Some(EgressTarget::Direct);
-        let disarmed = ruleset(&cfg, "eth0", &Marks::preview(&cfg));
-        assert!(!disarmed.contains("killswitch"));
-        assert!(!disarmed.contains("\"drop\""));
-    }
-
-    #[test]
     fn mss_clamp_present_by_default_absent_when_off() {
-        // Default config → mss_clamp on → chain + maxseg/rt-mtu mangle present.
-        let on = ruleset(&example(), "eth0", &Marks::preview(&example()));
+        let on = ruleset(&plan(&example()).firewall);
         assert!(on.contains("mssclamp"));
         assert!(on.contains("maxseg"));
         assert!(on.contains("\"rt\""));
 
-        // Explicitly disabled → no chain, no maxseg rewrite.
         let mut cfg = example();
         cfg.performance.mss_clamp = false;
-        let off = ruleset(&cfg, "eth0", &Marks::preview(&cfg));
+        let off = ruleset(&plan(&cfg).firewall);
         assert!(!off.contains("mssclamp"));
         assert!(!off.contains("maxseg"));
     }
 
     #[test]
-    fn ruleset_resets_table_idempotently() {
-        // The ruleset begins add/delete/add of the table so re-applies are clean.
-        let cfg = example();
-        let nft = core_ruleset(&cfg, "eth0", &Marks::preview(&cfg));
-        // First three objects: add table, delete table, add table.
-        let first_three: Vec<_> = nft.objects.iter().take(3).collect();
-        assert_eq!(first_three.len(), 3);
+    fn full_render_resets_the_table_but_static_update_does_not() {
+        // The distinction that keeps resolver-learned addresses alive across a policy refresh:
+        // a full render deletes the table (cascading the dynamic sets away), an update never
+        // does.
+        let fw = plan(&example()).firewall;
+        let full = render(&ruleset_objects(&fw));
+        assert!(full.contains("\"delete\""), "a full render resets the table");
+
+        let update = render(&static_update(&fw, &[]));
+        let deletes_table = update
+            .split("\"delete\"")
+            .skip(1)
+            .any(|after| after[..after.len().min(120)].contains("\"table\""));
+        assert!(!deletes_table, "a policy update must never delete the table");
+        // It flushes and rewrites the static sets instead.
+        assert!(update.contains("\"flush\""));
+        assert!(update.contains("direct4"));
+    }
+
+    #[test]
+    fn static_update_never_flushes_a_dynamic_set() {
+        // Flushing `ddns4`/`dom_*` would discard every address the resolver has steered.
+        let fw = plan(&two_upstream()).firewall;
+        let nft = static_update(&fw, &[]);
+        for obj in nft.objects.iter() {
+            if let NfObject::CmdObject(NfCmd::Flush(FlushObject::Set(set))) = obj {
+                let spec = fw.sets.iter().find(|s| s.name == set.name).expect("known set");
+                assert!(!spec.is_dynamic(), "flushed dynamic set {}", set.name);
+            }
+        }
+    }
+
+    #[test]
+    fn static_update_drops_only_sets_we_own() {
+        // An operator's own set inside our table must survive; a leftover `via_*` from a
+        // removed upstream must not.
+        let fw = plan(&example()).firewall;
+        let observed =
+            vec!["via_gone4".to_string(), "operator_debug".to_string(), "direct4".to_string()];
+        let update = render(&static_update(&fw, &observed));
+        assert!(update.contains("via_gone4"), "our stale set should be removed");
+        assert!(!update.contains("operator_debug"), "a foreign set must be left alone");
+    }
+
+    #[test]
+    fn is_our_set_name_recognises_only_our_naming_scheme() {
+        for ours in ["direct4", "direct6", "ddns4", "ddns6", "via_us4", "dom_us6"] {
+            assert!(is_our_set_name(ours), "{ours} should be ours");
+        }
+        for theirs in ["operator_debug", "blocklist", "via_us", "dom_us"] {
+            assert!(!is_our_set_name(theirs), "{theirs} should not be ours");
+        }
     }
 
     #[test]
     fn add_domain_ips_empty_is_noop() {
-        // No IPs → nothing applied, and (crucially) no nft call, so this succeeds without a kernel.
+        // No IPs → nothing applied, and crucially no `nft` call, so this passes without a
+        // kernel.
         assert!(add_domain_ips(&EgressTarget::Direct, &[], Duration::from_secs(60)).is_ok());
-    }
-
-    #[test]
-    fn ruleset_is_valid_json() {
-        let cfg = two_upstream();
-        let json = ruleset(&cfg, "eth0", &Marks::preview(&cfg));
-        let parsed: serde_json::Value = serde_json::from_str(&json).expect("ruleset must be valid JSON");
-        assert!(parsed.get("nftables").is_some(), "top-level nftables array expected");
     }
 }
