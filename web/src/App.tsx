@@ -22,6 +22,8 @@ import {
   IconSun,
 } from "@tabler/icons-react";
 import { useStatus, useTraffic } from "./lib/hooks";
+import { UnauthorizedError } from "./lib/api";
+import { TokenGate } from "./components/TokenGate";
 import { rate } from "./lib/format";
 import { Overview } from "./components/Overview";
 import { Devices } from "./components/Devices";
@@ -69,6 +71,9 @@ function ThroughputPill() {
 
 export default function App() {
   const status = useStatus();
+  // A 401 means the token is missing or wrong — ask for it rather than rendering an app
+  // whose every panel would fail to load.
+  if (status.error instanceof UnauthorizedError) return <TokenGate />;
   const reachable = !status.isError;
 
   return (

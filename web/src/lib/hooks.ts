@@ -7,7 +7,14 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { notifications } from "@mantine/notifications";
-import { api } from "./api";
+import { api, UnauthorizedError } from "./api";
+
+/**
+ * Retry policy shared by every query: never retry a 401. The token is wrong or missing, so
+ * retrying just delays showing the prompt that can actually fix it.
+ */
+const retry = (count: number, error: unknown) =>
+  !(error instanceof UnauthorizedError) && count < 3;
 
 export const keys = {
   status: ["status"] as const,
@@ -20,7 +27,12 @@ export const keys = {
 };
 
 export const useStatus = () =>
-  useQuery({ queryKey: keys.status, queryFn: api.status, refetchInterval: 5000 });
+  useQuery({
+    queryKey: keys.status,
+    queryFn: api.status,
+    refetchInterval: 5000,
+    retry,
+  });
 
 export const usePeers = () =>
   useQuery({ queryKey: keys.peers, queryFn: api.peers, refetchInterval: 5000 });

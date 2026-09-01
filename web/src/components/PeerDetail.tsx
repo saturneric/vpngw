@@ -24,6 +24,34 @@ import { api, type Peer } from "../lib/api";
 import { usePeerDns } from "../lib/hooks";
 import { clock } from "../lib/format";
 
+/**
+ * The peer's config QR, fetched with the API client so the request carries the bearer
+ * token. Only fetched while the modal is open, so closing it doesn't keep the key material
+ * in the query cache longer than needed.
+ */
+function QrImage({ peer, enabled }: { peer: Peer; enabled: boolean }) {
+  const { data, isLoading, isError } = useQuery({
+    queryKey: ["peerQr", peer.public_key],
+    queryFn: () => api.peerQr(peer.public_key),
+    enabled,
+  });
+
+  if (isLoading && enabled) return <Loader size="sm" />;
+  if (isError || !data) return <Text c="dimmed">Could not load the QR code.</Text>;
+
+  return (
+    <Image
+      src={`data:image/svg+xml;utf8,${encodeURIComponent(data)}`}
+      alt="WireGuard config QR code"
+      w={240}
+      h={240}
+      bg="white"
+      p="sm"
+      radius="md"
+    />
+  );
+}
+
 function ConfigTab({ peer }: { peer: Peer }) {
   const { data, isLoading, isError } = useQuery({
     queryKey: ["peerConfig", peer.public_key],
@@ -165,15 +193,7 @@ export function PeerDetail({
             Scan with the WireGuard app to add this device.
           </Text>
           <Center>
-            <Image
-              src={opened ? api.peerQrUrl(peer.public_key) : undefined}
-              alt="WireGuard config QR code"
-              w={240}
-              h={240}
-              bg="white"
-              p="sm"
-              radius="md"
-            />
+            <QrImage peer={peer} enabled={opened} />
           </Center>
         </Tabs.Panel>
 

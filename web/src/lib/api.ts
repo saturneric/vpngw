@@ -31,6 +31,12 @@ export interface Peer {
   address6?: string | null;
   enabled: boolean;
   created_at: number;
+  /**
+   * Whether the gateway holds this peer's private key, i.e. whether a client config can be
+   * rendered for it. The listing never carries the key itself — fetch /config or /qr for
+   * one device when the user asks.
+   */
+  has_private_key?: boolean;
 }
 
 /** Live WireGuard transfer/handshake stats for one peer. */
@@ -112,8 +118,53 @@ export interface QueryRecord {
   answers: string[];
 }
 
+/**
+ * The API bearer token, kept in localStorage.
+ *
+ * The daemon generates one on first boot and logs it; the user pastes it in once. Held per
+ * browser rather than served to the page, since handing it out would defeat the point.
+ */
+const TOKEN_KEY = "vpngw.token";
+
+export const auth = {
+  get: (): string => {
+    try {
+      return localStorage.getItem(TOKEN_KEY) ?? "";
+    } catch {
+      return ""; // private mode / storage blocked
+    }
+  },
+  set: (token: string) => {
+    try {
+      localStorage.setItem(TOKEN_KEY, token.trim());
+    } catch {
+      /* nothing we can do; requests will just 401 */
+    }
+  },
+  clear: () => {
+    try {
+      localStorage.removeItem(TOKEN_KEY);
+    } catch {
+      /* ignore */
+    }
+  },
+};
+
+/** Thrown on a 401 so the UI can ask for the token instead of showing a generic error. */
+export class UnauthorizedError extends Error {
+  constructor() {
+    super("unauthorized");
+    this.name = "UnauthorizedError";
+  }
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const token = auth.get();
+  const headers = new Headers(init?.headers);
+  if (token) headers.set("authorization", `Bearer ${token}`);
+
+  const res = await fetch(url, { ...init, headers });
+  if (res.status === 401) throw new UnauthorizedError();
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
     throw new Error(detail || `${res.status} ${res.statusText}`);
@@ -145,5 +196,9 @@ export const api = {
     req<void>(`/api/peers/${encodeURIComponent(pk)}/enabled`, json({ enabled })),
   peerConfig: (pk: string) =>
     req<string>(`/api/peers/${encodeURIComponent(pk)}/config`),
-  peerQrUrl: (pk: string) => `/api/peers/${encodeURIComponent(pk)}/qr`,
+  /**
+   * The QR as an SVG string. Fetched rather than used as an `<img src>` so the request
+   * carries the bearer token — a bare URL in `src` cannot, and would just 401.
+   */
+  peerQr: (pk: string) => req<string>(`/api/peers/${encodeURIComponent(pk)}/qr`),
 };
