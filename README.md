@@ -5,7 +5,7 @@ programs the Linux kernel to move the packets — no glued-together third-party 
 no config generation.
 
 - **Device plane** — a WireGuard server for your devices (peer management, QR/config export, stats).
-- **Resolver plane** — a filtering DNS server (adblock blocklists, per-device query log, DoH
+- **Resolver plane** — a DNS server (per-device query log, DoH
   upstreams). Client port-53 traffic is force-redirected here by nftables, so a device that
   hard-codes `8.8.8.8` can't bypass filtering or per-domain steering.
 - **Traffic plane** — one or more WireGuard clients to your VPN provider(s) (e.g. AirVPN) with
@@ -58,6 +58,16 @@ Manage devices at the web UI on `ui.listen` (default `:51821`): add a device, sc
 the WireGuard app, done. Live throughput, active connections, per-device DNS log, and gateway
 status are on the same page.
 
+The API and UI require an access token. One is generated on first boot and logged once:
+
+```
+docker compose logs vpngw | grep "API bearer token"
+```
+
+Paste it into the UI when prompted; it is kept in that browser. Pin your own with `ui.token`
+instead. Compose publishes the UI on the host's loopback only, so reach it over an SSH tunnel
+(`ssh -L 51821:localhost:51821 gateway`) or through the VPN itself.
+
 ## Upgrading safely
 
 Your whole network routes through this gateway, so upgrades use a health-gated,
@@ -100,9 +110,14 @@ One file, `config.yaml` (see `config.example.yaml` for a fully-commented templat
   of `cidrs`, `domains` (suffix), `domain_keywords` (substring), `domain_regexes`, and
   `rule_sets` (sing-box `.srs`). A destination matching both a `direct` rule and an upstream
   rule egresses direct.
-- `dns` — DoH `upstreams` and ad/tracker `blocklists`.
+- `dns` — DoH/Do53 `upstreams` and the resolver `port`.
 - `performance` — optional kernel tuning (`mss_clamp`, per-interface `mtu`).
-- `ui.listen` — where the management UI/API listens (default `0.0.0.0:51821`).
+- `ui.listen` — where the management UI/API listens (default `0.0.0.0:51821`; compose publishes
+  it on the host's `127.0.0.1` only).
+- `ui.token` — bearer token required on `/api/*`. `auto` (default) generates and persists one,
+  logged once at startup; `{ literal: … }` / `{ file: … }` pin a known value. `{ literal: "" }`
+  disables authentication, which is only reasonable when the listen address is unreachable from
+  anywhere untrusted.
 - `state_dir` — mutable state directory (default `/var/lib/vpngw`).
 
 Device state (peers, generated keys, allocated fwmarks/table ids) is **not** in this file —
@@ -116,6 +131,9 @@ vpngw --check              # validate config and exit (offline, no rule-set fetc
 vpngw --health-check       # probe the running daemon's /api/health; exit 0 if healthy
 vpngw --version            # print version + the git sha it was built from
 vpngw --dump-nft           # print the nftables ruleset that would be applied
+vpngw --explain-route IP   # report which egress a destination takes, and why, stage by stage
+                           # (add --port N to see DNS interception, --pinned-mark M for an
+                           #  already-established flow)
 vpngw --no-kernel          # run DNS + API only, skip kernel programming (local dev)
 vpngw --dns-only           # run just the resolver (local dev)
 vpngw --teardown-on-exit   # remove the nftables table on any exit (default: keep it across
@@ -130,13 +148,21 @@ verbose logging.
 
 Served by the axum API on `ui.listen`:
 
-- `GET /api/health` — 200 when all planes are up, else 503, with per-plane detail + build id.
+All routes except `/api/health` require `Authorization: Bearer <ui.token>`. Health is exempt so
+the container HEALTHCHECK can reach it; it exposes only liveness booleans and the build id.
+
+- `GET /api/health` — 200 when the controller has converged and every plane is up, else 503,
+  with per-plane detail, convergence phase and build id. **Unauthenticated.**
+- `GET /api/controller` — the full controller status: desired vs observed generation,
+  convergence phase, outstanding drift, failed actions, per-upstream evidence.
 - `GET /api/version` — version + git sha.
 - `GET /api/status` — gateway summary (interfaces, upstreams, default egress, uplink, DNS,
   rule/peer counts).
 - `GET /api/rules` — the resolved routing rules, default egress, and uplink.
-- `GET /api/peers`, `POST /api/peers {name}`, `DELETE /api/peers/{pubkey}`,
-  `POST /api/peers/{pubkey}/enabled {enabled}`.
+- `GET /api/peers` (metadata only — never key material), `POST /api/peers {name}` (the one
+  response that returns the new device's key), `DELETE /api/peers/{pubkey}`,
+  `POST /api/peers/{pubkey}/enabled {enabled}`. A mutation answers 2xx only once the change has
+  reached the kernel; 503 means "recorded, still converging".
 - `GET /api/peers/{pubkey}/config` (WireGuard `.conf`), `GET /api/peers/{pubkey}/qr` (SVG).
 - `GET /api/peers/{pubkey}/dns` — recent DNS lookups made by that device.
 - `GET /api/wg/stats` — live per-peer WireGuard handshake/transfer stats.
