@@ -4,8 +4,10 @@
 //! integration tests (`tests/`), and benchmarks (`benches/`). The `vpngw` binary
 //! (`src/main.rs`) is a thin CLI wrapper over these modules.
 
+pub mod actors;
 pub mod api;
 pub mod config;
+pub mod controller;
 pub mod dns;
 pub mod health;
 pub mod net;
