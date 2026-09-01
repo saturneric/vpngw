@@ -24,6 +24,32 @@ use crate::trace::Tracker;
 
 type Res = Resolver<TokioConnectionProvider>;
 
+/// Where a steered answer's IPs are published.
+///
+/// In production this is the kernel: the resolver pushes each answer's A/AAAA records into
+/// the nftables set for that egress, which is how a `domains:` rule turns into actual packet
+/// steering. Behind a trait so that path is observable in tests without a kernel — it is the
+/// hinge between the resolver and traffic planes, and was previously only reachable by
+/// running a real DNS query against a real `nft`.
+pub trait EgressSink: Send + Sync + 'static {
+    fn steer(&self, target: &EgressTarget, ips: &[IpAddr], ttl: Duration);
+}
+
+/// The production sink: add the IPs to the egress's nftables set.
+pub struct NftSink;
+
+impl EgressSink for NftSink {
+    fn steer(&self, target: &EgressTarget, ips: &[IpAddr], ttl: Duration) {
+        let (target, ips) = (target.clone(), ips.to_vec());
+        // `nft` is a blocking subprocess; keep it off the resolver's runtime threads.
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = crate::net::firewall::add_domain_ips(&target, &ips, ttl) {
+                warn!(error = %e, "failed to add steered IPs to nftables");
+            }
+        });
+    }
+}
+
 /// How a [`Route`] matches a query name. The name is lowercased once before matching, so
 /// every matcher works case-insensitively (matching sing-box, which lowercases too).
 enum Matcher {
@@ -74,6 +100,8 @@ pub struct Handler {
     /// steer_ttl_secs`). Decoupled from the DNS record TTL so a short-TTL CDN answer still
     /// keeps new connections on the right egress; see [`Handler::mark_route`].
     steer_ttl: Duration,
+    /// Where steered answer IPs are published (the kernel in production).
+    sink: Arc<dyn EgressSink>,
 }
 
 /// Build the domain→egress steering table from config: all of the `direct` rules' matchers
@@ -111,6 +139,16 @@ fn push_routes(routes: &mut Routes, cfg: &Config, target: EgressTarget) {
 /// (UDP + TCP). Returns a [`RouteHandle`] so the caller can hot-swap the steering table
 /// when rule-sets refresh.
 pub async fn spawn(cfg: &Config, tracker: Arc<Tracker>) -> Result<RouteHandle> {
+    spawn_with_sink(cfg, tracker, Arc::new(NftSink)).await
+}
+
+/// As [`spawn`], but with an explicit [`EgressSink`]. Lets tests observe exactly which IPs
+/// the resolver steers, and where, without a kernel.
+pub async fn spawn_with_sink(
+    cfg: &Config,
+    tracker: Arc<Tracker>,
+    sink: Arc<dyn EgressSink>,
+) -> Result<RouteHandle> {
     let resolver = Arc::new(build_resolver(&cfg.dns.upstreams).context("building DNS resolver")?);
 
     let routes: RouteHandle = Arc::new(RwLock::new(Arc::new(build_routes(cfg))));
@@ -120,6 +158,7 @@ pub async fn spawn(cfg: &Config, tracker: Arc<Tracker>) -> Result<RouteHandle> {
         routes: routes.clone(),
         tracker,
         steer_ttl: Duration::from_secs(cfg.routing.steer_ttl_secs.max(1) as u64),
+        sink,
     };
 
     let mut server = ServerFuture::new(handler);
@@ -220,7 +259,14 @@ impl Handler {
     /// The egress a domain is steered to, if any (first suffix match wins). Reads the
     /// current steering table through the swappable handle and returns an owned target.
     fn route_for(&self, fqdn: &str) -> Option<EgressTarget> {
-        let routes = self.routes.read().expect("routes lock poisoned").clone();
+        // Never panic here: this runs on every query, so a poisoned lock would take the whole
+        // resolver plane down permanently rather than degrade one lookup. Recover the guard
+        // and carry on — the table behind it is an immutable `Arc` that a panicking writer
+        // cannot have left half-updated. (The refresh task already handles poisoning too.)
+        let routes = match self.routes.read() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
         match_route(&routes, fqdn).cloned()
     }
 
@@ -241,32 +287,54 @@ impl Handler {
         self.tracker.record_query(src_ip, fqdn, qtype, &ips, ttl);
     }
 
-    /// Push the A/AAAA answer IPs into the nftables dynamic set for `target` (best-effort).
+    /// Publish the A/AAAA answer IPs to the egress set for `target` (best-effort).
     fn mark_route(&self, target: EgressTarget, records: &[Record]) {
-        let mut ips: Vec<IpAddr> = Vec::new();
-        let mut max_ttl = 0u32;
-        for r in records {
-            match r.data() {
-                RData::A(a) => ips.push(IpAddr::V4(a.0)),
-                RData::AAAA(a) => ips.push(IpAddr::V6(a.0)),
-                _ => continue,
-            }
-            max_ttl = max_ttl.max(r.ttl());
+        if let Some((ips, ttl)) = steer_plan(records, self.steer_ttl) {
+            self.sink.steer(&target, &ips, ttl);
         }
-        if ips.is_empty() {
-            return;
+    }
+}
+
+/// The A/AAAA addresses in an answer and how long they should stay pinned to their egress —
+/// `None` when there is nothing to steer. Pure, so the TTL policy is directly testable.
+///
+/// The lifetime is `max(steer_ttl, longest record TTL)`: `steer_ttl` is a *floor*, not a cap.
+/// The IP→egress mapping outlives the short TTL a CDN hands out, and a client that cached the
+/// answer keeps connecting to that IP, so a longer element lifetime keeps *new* connections
+/// landing on the right egress. A longer record TTL is honored as-is. Established flows are
+/// already conntrack-pinned, so this only governs fresh connections to a cached IP.
+pub fn steer_plan(records: &[Record], steer_ttl: Duration) -> Option<(Vec<IpAddr>, Duration)> {
+    let mut ips: Vec<IpAddr> = Vec::new();
+    let mut max_ttl = 0u32;
+    for r in records {
+        match r.data() {
+            RData::A(a) => ips.push(IpAddr::V4(a.0)),
+            RData::AAAA(a) => ips.push(normalize(IpAddr::V6(a.0))),
+            // CNAMEs and everything else carry no address to steer. The resolver returns the
+            // whole chain, so the A/AAAA at the end of a CNAME is still picked up here.
+            _ => continue,
         }
-        // The set element pins this IP to its egress. Keep it alive at least `steer_ttl` — a
-        // *floor*, not a cap — because the IP→`direct`/upstream mapping outlives the short DNS
-        // TTL a CDN hands out, and a client that cached the answer keeps connecting to it. A
-        // longer record TTL is honored (`max`). Established flows are already conntrack-pinned;
-        // this only affects fresh connections to a client-cached IP.
-        let ttl = self.steer_ttl.max(Duration::from_secs(max_ttl as u64));
-        tokio::task::spawn_blocking(move || {
-            if let Err(e) = crate::net::firewall::add_domain_ips(&target, &ips, ttl) {
-                warn!(error = %e, "failed to add steered IPs to nftables");
-            }
-        });
+        max_ttl = max_ttl.max(r.ttl());
+    }
+    if ips.is_empty() {
+        return None;
+    }
+    Some((ips, steer_ttl.max(Duration::from_secs(max_ttl as u64))))
+}
+
+/// Collapse an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) to its IPv4 form.
+///
+/// An AAAA answer can legitimately carry a mapped address. Steered as-is it would go into the
+/// *v6* nftables set, while the packet the client actually sends is IPv4 and is matched against
+/// the *v4* set — so the steering silently never fires. Normalising on ingest puts it in the
+/// set that will actually be consulted.
+pub fn normalize(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => ip,
+        },
+        v4 => v4,
     }
 }
 
