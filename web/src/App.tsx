@@ -19,6 +19,7 @@ import {
   IconMoon,
   IconRoute,
   IconServerCog,
+  IconSettings,
   IconShieldLock,
   IconSun,
 } from "@tabler/icons-react";
@@ -31,6 +32,7 @@ import { Devices } from "./components/Devices";
 import { Activity } from "./components/Activity";
 import { Rules } from "./components/Rules";
 import { System } from "./components/System";
+import { ConfigTab } from "./components/ConfigTab";
 
 function ColorSchemeToggle() {
   const { setColorScheme } = useMantineColorScheme();
@@ -155,6 +157,9 @@ export default function App() {
               <Tabs.Tab value="system" leftSection={<IconServerCog size={16} />}>
                 System
               </Tabs.Tab>
+              <Tabs.Tab value="config" leftSection={<IconSettings size={16} />}>
+                Config
+              </Tabs.Tab>
             </Tabs.List>
 
             <Tabs.Panel value="dashboard">
@@ -171,6 +176,10 @@ export default function App() {
 
             <Tabs.Panel value="system">
               <System />
+            </Tabs.Panel>
+
+            <Tabs.Panel value="config">
+              <ConfigTab />
             </Tabs.Panel>
           </Tabs>
         </Container>

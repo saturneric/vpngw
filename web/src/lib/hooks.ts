@@ -30,6 +30,7 @@ export const keys = {
   version: ["version"] as const,
   lookup: ["lookup"] as const,
   plan: ["plan"] as const,
+  config: ["config"] as const,
   peerDns: (pk: string) => ["peerDns", pk] as const,
 };
 
@@ -68,6 +69,15 @@ export const useLookup = (target: { domain?: string; ip?: string }, enabled: boo
     queryKey: [...keys.lookup, target] as const,
     queryFn: () => api.lookup(target),
     enabled,
+    retry,
+  });
+
+/// The configuration on disk. Slow-moving, and re-fetched after an apply rather than polled.
+export const useConfig = () =>
+  useQuery({
+    queryKey: keys.config,
+    queryFn: api.config,
+    refetchInterval: false,
     retry,
   });
 

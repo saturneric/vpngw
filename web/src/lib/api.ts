@@ -186,6 +186,31 @@ export function originLabel(o: RuleOrigin): string {
   return (o.url.split("/").pop() ?? o.url).replace(/\.srs$/i, "");
 }
 
+// --- configuration -----------------------------------------------------------
+
+export interface ConfigView {
+  /** The file inside the daemon's filesystem — under Docker, not a path on the host. */
+  path: string;
+  writable: boolean;
+  readonly_reason?: string;
+  /** The configuration with every secret rendered as `<redacted>`.
+   *
+   *  Send it back with the sentinel in place and the existing secret is kept; replace it and the
+   *  replacement is used. */
+  yaml: string;
+  generation: number;
+}
+
+export interface ConfigOutcome {
+  ok: boolean;
+  applied: boolean;
+  restart_required: string[];
+  generation?: number;
+  /** Null when there was nothing to converge — no kernel, or a resolver-only change. */
+  converged?: boolean | null;
+  detail: string;
+}
+
 /** An external sing-box `.srs` rule-set pulled into a routing rule. */
 export interface RuleSetRef {
   url: string;
@@ -440,6 +465,10 @@ export const api = {
     return req<Lookup>(`/api/rules/lookup?${p.toString()}`);
   },
   plan: () => req<PlanView>("/api/plan"),
+  config: () => req<ConfigView>("/api/config"),
+  configValidate: (yaml: string) =>
+    req<ConfigOutcome>("/api/config/validate", json({ yaml })),
+  configApply: (yaml: string) => req<ConfigOutcome>("/api/config/apply", json({ yaml })),
   peers: () => req<Peer[]>("/api/peers"),
   wgStats: () => req<PeerStat[]>("/api/wg/stats"),
   connections: () => req<Connection[]>("/api/connections"),
