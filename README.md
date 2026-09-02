@@ -192,6 +192,24 @@ cd web && npm install && npm run dev                 # Vite on :5173, proxies /a
 present; set `VPNGW_SKIP_WEB_BUILD=1` to skip it (embeds a placeholder). Point the dev
 proxy elsewhere with `VITE_API=http://host:port`.
 
+Four tabs: **Dashboard**, **Rules**, **System** and **Config**.
+
+The dashboard leads with whether the policy is actually in force, because nothing else on it can
+tell you. Throughput keeps climbing through a gateway whose firewall is stale, whose upstream
+tunnel authenticates nobody, or that has drift no pass is repairing — the traffic counters look
+identical either way. So the first figure is the controller's own verdict and its two
+generations, the default egress carries the tunnel's real handshake state beside its name, and
+anything the daemon can prove is wrong is stated in full above them: which actors have drifted,
+which upstreams have stopped returning traffic, how many passes have ended without converging,
+and whether the recorder has degraded — that last one saying explicitly that the gateway itself
+is unaffected. When there is nothing to report it renders nothing, so a notice appearing means
+something. The detail behind each one is on the System tab, one click away.
+
+The figures come from the generation actually in force rather than the one the process started
+with: `/api/status` reads the same `EffectiveRules` snapshot the Rules tab does, so applying a
+config change moves the dashboard with it instead of leaving it describing the old routing until
+a restart.
+
 ## Verification
 
 The gateway can record what it wanted, what it saw, what it decided and what it changed, as a
