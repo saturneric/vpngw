@@ -357,10 +357,18 @@ digest agrees, and asserts the exact non-pass outcome it must produce.
 `tests/sensitivity_controller.rs` does the same from the other end, with observers that fabricate
 their answers from the plan and actors that keep authority they were handed.
 
-Sequences get their own suite. `tests/scenarios_fake.rs` drives the real controller through
-ordered events — a fault that recovers and returns, several subsystems broken at once, a new
-policy arriving mid-repair — because those are the situations a gateway is actually in and none
-of them is reachable from a single startup pass.
+Sequences get their own tier. **E3** (`tests/e3_scenarios.rs`, and `tests/e3_scenarios_real.rs`
+against a real kernel) drives the real controller through ordered events — a fault that recovers
+and returns, several subsystems broken at once, a new policy arriving mid-repair, the reconciler
+stopped and restarted over a live data plane — because those are the situations a gateway is
+actually in and none of them is reachable from a single startup pass.
+
+One scenario definition runs on both backends. Two things keep that honest: applicability is
+decided *before* anything runs, so a step a backend cannot perform makes the scenario declare
+itself not-applicable rather than skip silently mid-run; and a probe that claims to exercise a
+fault must pass an independent readback showing the damage is still there, so a scenario whose
+fault the controller already repaired fails as an unmet precondition instead of testing a healthy
+gateway and passing.
 
 The evidence tiers differ in what they are *able* to prove, and the difference is deliberate:
 
@@ -369,7 +377,7 @@ The evidence tiers differ in what they are *able* to prove, and the difference i
 | **E0** | in-memory | the state machine — generations, the diff→action→write chain, authority, failures at every point a pass can fail. A fake's observation and its readback are two views of one model, so their agreement is self-consistency, never fidelity |
 | **E1** | real namespaces, nftables, packets | where a packet actually went, in both address families, and whether the kill-switch is what stopped it |
 | **E2** | real WireGuard | the deployment shape: devices, peers, keys and endpoints, read back with `wg` rather than with the controller's own observation |
-| **E3** | either | ordered sequences — faults that recur, several subsystems broken at once, a policy arriving mid-repair |
+| **E3** | either | ordered sequences — faults that recur, several subsystems broken at once, a policy arriving mid-repair, a controller restarted over live state. The fake backend proves the control-plane timeline; the real one adds packets, and declares what it cannot run |
 | **lifecycle** | real, real binary | the program rather than the loop: a SIGTERM leaves the data plane up for the incoming process, an explicit stop takes it down client-interface first, and a restart over a correct gateway plans nothing |
 | **replay** | none | that a frozen bundle still draws the verdict it was frozen with |
 
