@@ -46,7 +46,18 @@ impl Marks {
     /// Newly allocated marks are persisted so they stay stable across restarts.
     pub async fn resolve(cfg: &Config, store: &Store) -> Result<Marks> {
         let handle = crate::netlink::connect()?;
-        let mut used = crate::netlink::used_fwmarks(&handle).await?;
+        let used = crate::netlink::used_fwmarks(&handle).await?;
+        Marks::allocate(cfg, store, used)
+    }
+
+    /// The allocation half, with the kernel already asked which marks are taken.
+    ///
+    /// Split out because the store is not `Sync` — it holds a rusqlite connection — so a guard
+    /// on it cannot be held across an `.await` in a future that has to be `Send`. An API handler
+    /// is exactly that, so it reads the kernel first and then does all of the store work without
+    /// yielding.
+    pub fn allocate(cfg: &Config, store: &Store, used: HashSet<u32>) -> Result<Marks> {
+        let mut used = used;
 
         // Every slot needing a mark: the direct path plus one per upstream.
         let slots: Vec<String> = std::iter::once(DIRECT_SLOT.to_string())

@@ -20,6 +20,7 @@ use crate::config::Config;
 use crate::state::Store;
 use crate::trace::{EgressMap, Meter, Tracker};
 
+pub mod config;
 pub mod rules;
 
 #[derive(Clone)]
@@ -39,6 +40,9 @@ pub struct AppState {
     rules: crate::net::effective::RulesHandle,
     /// What the resolver has steered, so a lookup answers the way a real packet would be routed.
     steer: Arc<crate::dns::steer::SteerRegistry>,
+    /// The file the daemon was started from, and the unmerged configuration it holds.
+    config_path: Arc<std::path::PathBuf>,
+    base: crate::config::ConfigHandle,
     /// Bearer token required on `/api/*`, or `None` when auth is explicitly disabled.
     token: Option<Arc<str>>,
 }
@@ -57,15 +61,42 @@ pub struct Services {
     pub events: Arc<crate::controller::events::EventRing>,
     pub rules: crate::net::effective::RulesHandle,
     pub steer: Arc<crate::dns::steer::SteerRegistry>,
+    pub config_path: Arc<std::path::PathBuf>,
+    pub base: crate::config::ConfigHandle,
 }
 
 impl AppState {
     /// Assemble the shared state, reading the API token from the store (generating and
     /// persisting an `auto` one on first boot).
     pub async fn new(svc: Services) -> anyhow::Result<AppState> {
-        let Services { cfg, store, tracker, meter, ctrl, evidence, events, rules, steer } = svc;
+        let Services {
+            cfg,
+            store,
+            tracker,
+            meter,
+            ctrl,
+            evidence,
+            events,
+            rules,
+            steer,
+            config_path,
+            base,
+        } = svc;
         let token = store.lock().await.api_token(&cfg)?.map(Arc::from);
-        Ok(AppState { cfg, store, tracker, meter, ctrl, evidence, events, rules, steer, token })
+        Ok(AppState {
+            cfg,
+            store,
+            tracker,
+            meter,
+            ctrl,
+            evidence,
+            events,
+            rules,
+            steer,
+            config_path,
+            base,
+            token,
+        })
     }
 }
 
@@ -175,6 +206,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/rules", get(rules))
         .route("/api/rules/lookup", get(rules_lookup))
         .route("/api/plan", get(effective_plan))
+        .route("/api/config", get(config_view))
+        .route("/api/config/validate", post(config_validate))
+        .route("/api/config/apply", post(config_apply))
         .route("/api/peers", get(list_peers).post(create_peer))
         .route("/api/peers/{pubkey}", axum::routing::delete(delete_peer))
         .route("/api/peers/{pubkey}/enabled", post(set_enabled))
@@ -334,6 +368,57 @@ async fn controller_status(State(st): State<AppState>) -> ApiResult<Json<serde_j
             "phase": "disabled",
             "detail": "running with --no-kernel; no kernel state is managed",
         }))),
+    }
+}
+
+/// The configuration as it is on disk, with every secret redacted.
+///
+/// The *unmerged* one: what `config.yaml` actually contains, before rule-sets are folded in.
+/// Serving the merged form would hand an operator tens of thousands of generated CIDRs and, if
+/// they saved it, freeze a snapshot of a remote rule-set into their own file.
+async fn config_view(State(st): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    let generation = st.rules.current().generation;
+    let view = config::view(&st.config_path, &st.base.current(), generation)?;
+    Ok(Json(serde_json::to_value(view)?))
+}
+
+/// Check a configuration without changing anything.
+///
+/// Runs every step `apply` does short of writing: parse, restore secrets, validate, merge
+/// rule-sets and compile a plan. So "valid" here means the controller could actually converge on
+/// it, not merely that it parsed.
+async fn config_validate(
+    State(st): State<AppState>,
+    Json(body): Json<config::Submission>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let outcome = config::apply(apply_ctx(&st, false), &body.yaml)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    Ok(Json(serde_json::to_value(outcome)?))
+}
+
+/// Put a configuration into force.
+///
+/// The file is written only after the plan builds, because the next start reads that file and a
+/// daemon that refuses to boot is worse than a change that was rejected.
+async fn config_apply(
+    State(st): State<AppState>,
+    Json(body): Json<config::Submission>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let outcome = config::apply(apply_ctx(&st, true), &body.yaml)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    Ok(Json(serde_json::to_value(outcome)?))
+}
+
+fn apply_ctx(st: &AppState, commit: bool) -> config::ApplyCtx<'_> {
+    config::ApplyCtx {
+        path: &st.config_path,
+        base: &st.base,
+        rules: &st.rules,
+        store: &st.store,
+        ctrl: st.ctrl.as_ref(),
+        commit,
     }
 }
 

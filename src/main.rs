@@ -176,6 +176,10 @@ async fn main() -> Result<()> {
     // on a cold cache behind a throttling CDN it can run for minutes. Left on the runtime it
     // would block every worker before the kernel is programmed at all.
     let base_cfg = Arc::new(cfg.clone());
+    // The file's own contents, shared and replaceable: `/api/config` serves this, the rule-set
+    // refresh re-merges from it, and an applied change swaps it. One source, so an edit cannot
+    // leave the refresh loop merging the configuration it replaced.
+    let base = config::ConfigHandle::new(base_cfg.clone());
     let (cfg, provenance) = tokio::task::spawn_blocking(move || {
         let prov = ruleset::resolve_into_tracked(&mut cfg);
         (cfg, prov)
@@ -252,7 +256,7 @@ async fn main() -> Result<()> {
 
     if cli.dns_only {
         let routes = dns::spawn(&cfg, tracker.clone(), evidence.clone(), steer.clone()).await?;
-        spawn_ruleset_refresh(base_cfg.clone(), cfg.clone(), routes, rules.clone(), None, None);
+        spawn_ruleset_refresh(base.clone(), cfg.clone(), routes, rules.clone(), None, None);
         info!("resolver-only mode; Ctrl-C or SIGTERM to exit");
         // SIGTERM as well as SIGINT: under Docker this mode was killed ungracefully, since
         // only `ctrl_c` was awaited.
@@ -374,7 +378,7 @@ async fn main() -> Result<()> {
     // Periodically re-fetch rule-sets, hot-swap the DNS steering table, and hand the
     // controller a new desired state when the resulting policy actually differs.
     spawn_ruleset_refresh(
-        base_cfg.clone(),
+        base.clone(),
         cfg.clone(),
         routes,
         rules.clone(),
@@ -397,6 +401,8 @@ async fn main() -> Result<()> {
             events: events.clone(),
             rules: rules.clone(),
             steer: steer.clone(),
+            config_path: Arc::new(cli.config.clone()),
+            base: base.clone(),
         })
         .await?;
 
@@ -449,15 +455,18 @@ async fn main() -> Result<()> {
 /// and with the same fail-closed ordering — as everything else. It also means a refresh that
 /// changes no CIDRs and no domains costs nothing: the controller compares plan fingerprints.
 fn spawn_ruleset_refresh(
-    base: Arc<Config>,
+    base: config::ConfigHandle,
     initial: Arc<Config>,
     routes: dns::RouteHandle,
     rules: net::effective::RulesHandle,
     ctrl: Option<controller::Handle>,
     store: Option<Arc<tokio::sync::Mutex<state::Store>>>,
 ) {
-    let Some(interval) = ruleset::min_refresh(&base) else {
-        return; // no rule-sets → nothing to refresh
+    let Some(interval) = ruleset::min_refresh(&base.current()) else {
+        // No rule-sets at startup, so nothing to refresh. Adding some through `/api/config`
+        // fetches them once as part of applying, but the periodic loop only starts at the next
+        // restart — it has no ticker to change.
+        return;
     };
     let _ = initial;
     tokio::spawn(async move {
@@ -466,7 +475,9 @@ fn spawn_ruleset_refresh(
         loop {
             ticker.tick().await;
             // Re-merge on a blocking thread: the fetch and decode are synchronous I/O.
-            let base2 = base.clone();
+            // Re-read every tick: an applied configuration change replaces this, and merging
+            // the old one would quietly undo the edit at the next refresh.
+            let base2 = base.current();
             let (merged, provenance) = match tokio::task::spawn_blocking(move || {
                 let mut c = (*base2).clone();
                 let prov = ruleset::resolve_into_tracked(&mut c);

@@ -23,6 +23,21 @@ use vpngw::config::Config;
 use vpngw::state::Store;
 use vpngw::trace::{meter, Tracker};
 
+/// The configuration as it exists on disk, with real secrets rather than their redaction.
+fn disk_config(cfg: &Config) -> String {
+    let mut doc: serde_yaml::Value =
+        serde_yaml::from_str(&serde_yaml::to_string(cfg).unwrap()).unwrap();
+    doc["server"]["wg"]["private_key"] = "cHJpdmF0ZUtleVNlbnRpbmVsMDAwMDAwMDAwMDAwMDA=".into();
+    doc["ui"]["token"] = "a-real-looking-token".into();
+    if let Some(list) = doc["upstreams"].as_sequence_mut() {
+        for up in list.iter_mut() {
+            up["private_key"] = "dXBzdHJlYW1LZXkwMDAwMDAwMDAwMDAwMDAwMDAwMDA=".into();
+            up["preshared_key"] = serde_yaml::Value::Null;
+        }
+    }
+    serde_yaml::to_string(&doc).unwrap()
+}
+
 /// A router over a temporary store, plus the token it requires.
 async fn app(cfg: Config) -> (axum::Router, String, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
@@ -30,6 +45,13 @@ async fn app(cfg: Config) -> (axum::Router, String, tempfile::TempDir) {
     cfg.state_dir = dir.path().to_path_buf();
     let cfg = Arc::new(cfg);
     let cfg2 = cfg.clone();
+
+    // A realistic file: the one on disk holds real key material, which is precisely what
+    // `serde_yaml::to_string(&cfg)` cannot produce — `Key` and `Secret` redact themselves.
+    // Writing the redacted rendering here would make the config tests pass against a file that
+    // never occurs in production.
+    let config_file = dir.path().join("config.yaml");
+    std::fs::write(&config_file, disk_config(&cfg)).unwrap();
 
     let store = Arc::new(tokio::sync::Mutex::new(Store::open(&cfg.state_dir).unwrap()));
     let token = store.lock().await.api_token(&cfg).unwrap().expect("auto token");
@@ -63,6 +85,10 @@ async fn app(cfg: Config) -> (axum::Router, String, tempfile::TempDir) {
             config: cfg2.clone(),
         }),
         steer: std::sync::Arc::new(vpngw::dns::steer::SteerRegistry::new()),
+        // A real file in the temp dir, so the config endpoints exercise the writability check
+        // rather than always taking the "missing" branch.
+        config_path: std::sync::Arc::new(config_file.clone()),
+        base: vpngw::config::ConfigHandle::new(cfg2.clone()),
     })
     .await
     .unwrap();
@@ -108,6 +134,7 @@ const READ_ENDPOINTS: &[&str] = &[
     "/api/plan",
     // With a destination: the bare form is a 400 by design, and this list asserts success.
     "/api/rules/lookup?dst=example.com",
+    "/api/config",
 ];
 
 // --- authentication -----------------------------------------------------------
@@ -144,6 +171,127 @@ async fn the_right_token_is_accepted_everywhere() {
         let res = app.clone().oneshot(get(uri, Some(&token))).await.unwrap();
         assert!(res.status().is_success(), "{uri} returned {}", res.status());
     }
+}
+
+// --- configuration ------------------------------------------------------------
+
+#[tokio::test]
+async fn the_config_endpoint_redacts_every_secret() {
+    let (app, token, _dir) = app(example()).await;
+    let res = app.oneshot(get("/api/config", Some(&token))).await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
+    let yaml = body["yaml"].as_str().expect("the document");
+
+    assert!(yaml.contains("<redacted>"), "secrets are replaced, not omitted: {yaml}");
+    assert!(body["path"].as_str().is_some_and(|p| p.ends_with("config.yaml")));
+    assert!(body["writable"].as_bool().is_some());
+}
+
+/// The hazard this whole feature turns on: `Key` reads the redaction sentinel back as a
+/// *literal key*, so a document that has been to a client and back would replace the server's
+/// private key with the string `<redacted>` and break the next handshake.
+#[tokio::test]
+async fn applying_an_unedited_config_keeps_the_secrets_it_never_showed() {
+    let (app, token, dir) = app(example()).await;
+
+    let res = app.clone().oneshot(get("/api/config", Some(&token))).await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
+    let yaml = body["yaml"].as_str().expect("the document").to_string();
+    assert!(yaml.contains("<redacted>"));
+
+    let submission = serde_json::json!({ "yaml": yaml }).to_string();
+    let res = app
+        .clone()
+        .oneshot(post("/api/config/apply", &token, &submission))
+        .await
+        .unwrap();
+    let out: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
+    assert_eq!(out["applied"], true, "{out}");
+
+    // The file on disk must still hold the real key, not the sentinel.
+    let written = std::fs::read_to_string(dir.path().join("config.yaml")).expect("written");
+    assert!(
+        !written.contains("<redacted>"),
+        "the sentinel was written through as a literal key: {written}"
+    );
+    // And it must still load.
+    let reloaded = vpngw::config::Config::load(&dir.path().join("config.yaml"));
+    assert!(reloaded.is_ok(), "the written config must still parse: {reloaded:?}");
+}
+
+/// A dry run checks everything and writes nothing.
+#[tokio::test]
+async fn validating_a_config_changes_nothing_on_disk() {
+    let (app, token, dir) = app(example()).await;
+    let path = dir.path().join("config.yaml");
+    let before = std::fs::read_to_string(&path).expect("config");
+
+    let res = app.clone().oneshot(get("/api/config", Some(&token))).await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
+    let yaml = body["yaml"].as_str().expect("the document").to_string();
+
+    let submission = serde_json::json!({ "yaml": yaml }).to_string();
+    let res = app
+        .oneshot(post("/api/config/validate", &token, &submission))
+        .await
+        .unwrap();
+    let out: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["applied"], false, "a dry run must not write");
+    assert_eq!(std::fs::read_to_string(&path).expect("config"), before);
+}
+
+/// A configuration that does not parse or does not validate is refused, and the file is left
+/// exactly as it was — the next start reads that file, so a bad write is a refusal to boot.
+#[tokio::test]
+async fn a_broken_config_is_refused_and_nothing_is_written() {
+    let (app, token, dir) = app(example()).await;
+    let path = dir.path().join("config.yaml");
+    let before = std::fs::read_to_string(&path).expect("config");
+
+    for bad in [
+        "this: is: not: yaml:",
+        "server:\n  wg:\n    interface: wg0\n",       // missing required fields
+        "made_up_key: 1\n",                             // deny_unknown_fields
+    ] {
+        let submission = serde_json::json!({ "yaml": bad }).to_string();
+        let res = app
+            .clone()
+            .oneshot(post("/api/config/apply", &token, &submission))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad:?} should be refused");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("config"),
+            before,
+            "{bad:?} must leave the file untouched"
+        );
+    }
+}
+
+/// Changes the running process cannot adopt are reported rather than silently claimed.
+#[tokio::test]
+async fn a_change_needing_a_restart_says_so() {
+    let (app, token, _dir) = app(example()).await;
+    let res = app.clone().oneshot(get("/api/config", Some(&token))).await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
+    let yaml = body["yaml"].as_str().expect("the document").to_string();
+
+    let mut cfg: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+    cfg["dns"]["port"] = serde_yaml::Value::from(5354u32);
+
+    let submission =
+        serde_json::json!({ "yaml": serde_yaml::to_string(&cfg).unwrap() }).to_string();
+    let res = app
+        .oneshot(post("/api/config/validate", &token, &submission))
+        .await
+        .unwrap();
+    let out: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
+    let need = out["restart_required"].as_array().expect("a list");
+    assert!(
+        need.iter().any(|v| v == "dns.port"),
+        "the resolver's port cannot move under a running process: {out}"
+    );
 }
 
 // --- secrets never leak -------------------------------------------------------

@@ -367,6 +367,145 @@ impl From<String> for Secret {
     }
 }
 
+/// Put back every secret the caller was never shown, in the document rather than the value.
+///
+/// This has to work on YAML rather than on a parsed [`Config`], and the reason is worth stating
+/// because it is not obvious: `Key` and `Secret` serialize as `"<redacted>"` *by construction*,
+/// so a `Config` cannot write its own secrets back out. Re-serializing a parsed value would put
+/// the sentinel on disk just as surely as writing the submitted document verbatim would. The
+/// only representation that can hold both the operator's edit and the real key material is the
+/// document itself.
+///
+/// The rule: a field still holding the sentinel means "unchanged, I was never shown it", so it
+/// is taken from `current`. Anything else is taken at face value — that is how a key gets
+/// rotated, and how a pre-shared key gets removed by setting it to null.
+///
+/// Upstreams are matched by name, never by position, so reordering them cannot hand one provider
+/// another's key.
+pub fn merge_secrets(submitted: &str, current: &str) -> anyhow::Result<String> {
+    use serde_yaml::Value;
+
+    let mut next: Value = serde_yaml::from_str(submitted)
+        .map_err(|e| anyhow::anyhow!("this is not a valid configuration document: {e}"))?;
+    let prev: Value = serde_yaml::from_str(current)
+        .map_err(|e| anyhow::anyhow!("the configuration on disk does not parse: {e}"))?;
+
+    fn at<'v>(v: &'v Value, path: &[&str]) -> Option<&'v Value> {
+        path.iter().try_fold(v, |acc, k| acc.get(k))
+    }
+
+    /// Replace a redacted field from `from`, or explain why it cannot be.
+    fn restore(
+        target: &mut Value,
+        path: &[&str],
+        from: Option<&Value>,
+        what: &str,
+    ) -> anyhow::Result<()> {
+        let Some(slot) = path.iter().try_fold(target, |acc, k| acc.get_mut(k)) else {
+            return Ok(()); // the field is simply absent, which is a legitimate edit
+        };
+        if slot.as_str() != Some(REDACTED) {
+            return Ok(());
+        }
+        match from {
+            // A previous document that itself holds the sentinel is not a source of truth: it
+            // is the fingerprint of an earlier broken round trip. Copying it forward would keep
+            // a gateway that already cannot handshake in exactly that state, and silently.
+            Some(existing) if existing.as_str() == Some(REDACTED) => anyhow::bail!(
+                "{what} is {REDACTED:?} in the configuration on disk as well, so there is no \
+                 real value to keep — supply the key, or `auto` to have one generated"
+            ),
+            Some(existing) => {
+                *slot = existing.clone();
+                Ok(())
+            }
+            // Writing the sentinel through as a literal key is the exact failure this exists to
+            // prevent — the gateway would come up and fail every handshake — so refuse instead.
+            None => anyhow::bail!(
+                "{what} is still {REDACTED:?} but there is no existing value to keep — supply \
+                 the key, or `auto` to have one generated"
+            ),
+        }
+    }
+
+    restore(
+        &mut next,
+        &["server", "wg", "private_key"],
+        at(&prev, &["server", "wg", "private_key"]),
+        "server.wg.private_key",
+    )?;
+    restore(&mut next, &["ui", "token"], at(&prev, &["ui", "token"]), "ui.token")?;
+
+    // Upstreams are a sequence, so they need the name-keyed pass the paths above do not.
+    let previous_upstreams: Vec<Value> = prev
+        .get("upstreams")
+        .and_then(|u| u.as_sequence())
+        .cloned()
+        .unwrap_or_default();
+    let find = |name: &str| -> Option<&Value> {
+        previous_upstreams.iter().find(|u| u.get("name").and_then(|n| n.as_str()) == Some(name))
+    };
+
+    if let Some(list) = next.get_mut("upstreams").and_then(|u| u.as_sequence_mut()) {
+        for up in list.iter_mut() {
+            let name = up
+                .get("name")
+                .and_then(|n| n.as_str())
+                .ok_or_else(|| anyhow::anyhow!("every upstream needs a `name`"))?
+                .to_string();
+            let existing = find(&name).cloned();
+            restore(
+                up,
+                &["private_key"],
+                existing.as_ref().and_then(|e| e.get("private_key")),
+                &format!("upstreams[{name}].private_key"),
+            )?;
+            restore(
+                up,
+                &["preshared_key"],
+                existing.as_ref().and_then(|e| e.get("preshared_key")),
+                &format!("upstreams[{name}].preshared_key"),
+            )?;
+        }
+    }
+
+    serde_yaml::to_string(&next).map_err(|e| anyhow::anyhow!("re-serializing the configuration: {e}"))
+}
+
+/// The configuration the daemon was started from, as it appears on disk.
+///
+/// Deliberately the *unmerged* config: what `config.yaml` contains, before `ruleset::resolve_into`
+/// folds in every `.srs` rule-set. That is what an operator edits and what gets written back —
+/// serving the merged form would hand them tens of thousands of generated CIDRs to scroll past
+/// and, if they saved it, bake a snapshot of a remote rule-set into their own file.
+///
+/// `RwLock<Arc<_>>` for the same reason `RulesHandle` is: a reader clones an `Arc` and lets go,
+/// so applying a change never blocks a request for longer than a pointer copy.
+#[derive(Clone)]
+pub struct ConfigHandle(std::sync::Arc<std::sync::RwLock<std::sync::Arc<Config>>>);
+
+impl ConfigHandle {
+    pub fn new(initial: std::sync::Arc<Config>) -> ConfigHandle {
+        ConfigHandle(std::sync::Arc::new(std::sync::RwLock::new(initial)))
+    }
+
+    pub fn current(&self) -> std::sync::Arc<Config> {
+        // A poisoned lock is recovered rather than propagated: what it guards is an immutable
+        // `Arc` that a panicking reader cannot have left half-written.
+        match self.0.read() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+
+    pub fn publish(&self, next: std::sync::Arc<Config>) {
+        match self.0.write() {
+            Ok(mut g) => *g = next,
+            Err(p) => *p.into_inner() = next,
+        }
+    }
+}
+
 /// What a redacted secret serializes to. Tests assert no response body contains real key
 /// material; this is what they see instead.
 pub const REDACTED: &str = "<redacted>";
@@ -449,6 +588,43 @@ impl Config {
             .map_err(|e| anyhow::anyhow!("parsing config {}: {e}", path.display()))?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Fields a running process cannot adopt, and which of them this change touches.
+    ///
+    /// The controller converges the *kernel* on a new desired state, which covers routing,
+    /// upstreams, the firewall and the client device. It has no way to move a listening socket
+    /// or reopen the state store, so those changes are written to disk and take effect at the
+    /// next start. Saying so is the whole point: an operator who edits `ui.listen` and sees
+    /// "applied" would reasonably conclude the port had moved.
+    pub fn restart_required(&self, next: &Config) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.state_dir != next.state_dir {
+            out.push("state_dir");
+        }
+        if self.ui.listen != next.ui.listen {
+            out.push("ui.listen");
+        }
+        // Compared through their redacted form: this runs before secrets are restored in the
+        // dry-run path, and comparing key material here would be pointless anyway.
+        if serde_yaml::to_string(&self.ui.token).ok() != serde_yaml::to_string(&next.ui.token).ok()
+        {
+            out.push("ui.token");
+        }
+        if self.dns.port != next.dns.port {
+            out.push("dns.port");
+        }
+        if self.dns.upstreams != next.dns.upstreams {
+            // The resolver builds its upstream pool once at spawn; there is no hot-swap for it,
+            // unlike the domain steering table.
+            out.push("dns.upstreams");
+        }
+        if self.server.wg.interface != next.server.wg.interface {
+            // Reconciliation never deletes the client device — `ActionKind::allows` refuses
+            // `LinkDel` outright — so a renamed interface would leave the old one up.
+            out.push("server.wg.interface");
+        }
+        out
     }
 
     /// Look up an upstream by its `name`.
@@ -661,6 +837,188 @@ dns:
         cfg.server.wg.address6 = None;
         assert_eq!(cfg.gateway6(), None);
         assert_eq!(cfg.dns_listen6(), None);
+    }
+
+    #[test]
+    /// The failure this guards against is not subtle: `Key`'s deserializer reads the redaction
+    /// sentinel as a *literal key*, so a document that has been out to a client and back would
+    /// replace the server's private key with the string `<redacted>`.
+    #[test]
+    fn a_redacted_round_trip_keeps_every_secret() {
+        let mut cfg = base();
+        cfg.server.wg.private_key = Key::Literal("SERVERKEY".into());
+        cfg.ui.token = Key::Literal("UITOKEN".into());
+        cfg.upstreams[0].private_key = Key::Literal("UPKEY".into());
+        cfg.upstreams[0].preshared_key = Some(Secret::from("UPPSK".to_string()));
+
+        // What is actually on disk still holds the keys; what the client is shown does not.
+        let on_disk = disk_document(&cfg);
+        let shown = serde_yaml::to_string(&cfg).expect("serializes");
+        assert!(shown.contains(REDACTED), "the client is shown the sentinel");
+        assert!(!shown.contains("SERVERKEY"));
+
+        // Returned untouched, it must come back holding the real keys — and, crucially, the
+        // merged *document* must too, because that is what gets written.
+        let merged = merge_secrets(&shown, &on_disk).expect("merges");
+        assert!(!merged.contains(REDACTED), "no sentinel may reach the file: {merged}");
+        let back: Config = serde_yaml::from_str(&merged).expect("parses");
+        assert!(matches!(&back.server.wg.private_key, Key::Literal(k) if k == "SERVERKEY"));
+        assert!(matches!(&back.ui.token, Key::Literal(k) if k == "UITOKEN"));
+        assert!(matches!(&back.upstreams[0].private_key, Key::Literal(k) if k == "UPKEY"));
+        assert_eq!(back.upstreams[0].preshared_key.as_ref().map(|s| s.as_str()), Some("UPPSK"));
+    }
+
+    /// Restoring must not stand in the way of actually rotating a key.
+    #[test]
+    fn a_supplied_secret_replaces_the_old_one() {
+        let mut cfg = base();
+        cfg.server.wg.private_key = Key::Literal("OLD".into());
+        let on_disk = disk_document(&cfg);
+
+        let mut edited: serde_yaml::Value = serde_yaml::from_str(&on_disk).expect("parses");
+        edited["server"]["wg"]["private_key"] = "NEW".into();
+        let merged =
+            merge_secrets(&serde_yaml::to_string(&edited).unwrap(), &on_disk).expect("merges");
+        let back: Config = serde_yaml::from_str(&merged).expect("parses");
+        assert!(matches!(&back.server.wg.private_key, Key::Literal(k) if k == "NEW"));
+
+        // `auto` is a real choice too, not a missing value.
+        edited["server"]["wg"]["private_key"] = "auto".into();
+        let merged =
+            merge_secrets(&serde_yaml::to_string(&edited).unwrap(), &on_disk).expect("merges");
+        let back: Config = serde_yaml::from_str(&merged).expect("parses");
+        assert!(matches!(back.server.wg.private_key, Key::Auto));
+    }
+
+    /// Removing a pre-shared key must mean removing it.
+    #[test]
+    fn a_cleared_preshared_key_is_not_resurrected() {
+        let mut cfg = base();
+        cfg.upstreams[0].preshared_key = Some(Secret::from("PSK".to_string()));
+        let on_disk = disk_document(&cfg);
+
+        let mut edited: serde_yaml::Value = serde_yaml::from_str(&on_disk).expect("parses");
+        edited["upstreams"][0]["preshared_key"] = serde_yaml::Value::Null;
+        let merged =
+            merge_secrets(&serde_yaml::to_string(&edited).unwrap(), &on_disk).expect("merges");
+        let back: Config = serde_yaml::from_str(&merged).expect("parses");
+        assert!(back.upstreams[0].preshared_key.is_none());
+    }
+
+    /// A new upstream has nothing to restore from, so the sentinel must be refused rather than
+    /// written through as a literal key that would never complete a handshake.
+    #[test]
+    fn a_sentinel_with_nothing_behind_it_is_refused() {
+        let cfg = base();
+        let on_disk = disk_document(&cfg);
+
+        let mut edited: serde_yaml::Value = serde_yaml::from_str(&on_disk).expect("parses");
+        let mut added = edited["upstreams"][0].clone();
+        added["name"] = "brand-new".into();
+        added["interface"] = "wgvpn9".into();
+        added["private_key"] = REDACTED.into();
+        edited["upstreams"].as_sequence_mut().unwrap().push(added);
+
+        let err = merge_secrets(&serde_yaml::to_string(&edited).unwrap(), &on_disk)
+            .expect_err("must refuse");
+        let msg = format!("{err}");
+        assert!(msg.contains("brand-new"), "{msg}");
+        assert!(msg.contains("no existing value"), "{msg}");
+    }
+
+    /// A file that already holds the sentinel is the fingerprint of an earlier broken round
+    /// trip, not a source of truth. Copying it forward would keep a gateway that cannot
+    /// handshake in exactly that state, silently and indefinitely.
+    #[test]
+    fn a_sentinel_already_on_disk_is_not_a_secret_to_keep() {
+        let cfg = base();
+        let damaged = serde_yaml::to_string(&cfg).expect("serializes"); // redacted throughout
+        let err = merge_secrets(&damaged, &damaged).expect_err("must refuse");
+        let msg = format!("{err}");
+        assert!(msg.contains("on disk as well"), "{msg}");
+    }
+
+    /// Upstreams are matched by name, so reordering them cannot hand one provider another's key.
+    #[test]
+    fn reordering_upstreams_does_not_cross_their_keys_over() {
+        let mut cfg = base();
+        let mut second = cfg.upstreams[0].clone();
+        second.name = "second".into();
+        second.interface = "wgvpn1".into();
+        second.private_key = Key::Literal("SECOND".into());
+        cfg.upstreams[0].private_key = Key::Literal("FIRST".into());
+        cfg.upstreams.push(second);
+        let on_disk = disk_document(&cfg);
+
+        let shown = serde_yaml::to_string(&cfg).expect("serializes");
+        let mut edited: serde_yaml::Value = serde_yaml::from_str(&shown).expect("parses");
+        edited["upstreams"].as_sequence_mut().unwrap().reverse();
+
+        let merged =
+            merge_secrets(&serde_yaml::to_string(&edited).unwrap(), &on_disk).expect("merges");
+        let back: Config = serde_yaml::from_str(&merged).expect("parses");
+        for up in &back.upstreams {
+            let want = if up.name == "second" { "SECOND" } else { "FIRST" };
+            assert!(
+                matches!(&up.private_key, Key::Literal(k) if k == want),
+                "{} got the wrong key",
+                up.name
+            );
+        }
+    }
+
+    /// The document as it exists on disk: real secrets, not the redacted rendering.
+    ///
+    /// `Config` cannot produce this — that is the whole reason the merge works on documents —
+    /// so the test writes the key material back in the way a real file has it.
+    fn disk_document(cfg: &Config) -> String {
+        let mut doc: serde_yaml::Value =
+            serde_yaml::from_str(&serde_yaml::to_string(cfg).expect("serializes")).expect("parses");
+        fn put(doc: &mut serde_yaml::Value, path: &[&str], key: &Key) {
+            let Some(slot) = path.iter().try_fold(doc, |acc, k| acc.get_mut(k)) else { return };
+            *slot = match key {
+                Key::Auto => "auto".into(),
+                Key::Literal(k) => k.as_str().into(),
+                Key::File(p) => serde_yaml::from_str(&format!("{{ file: {} }}", p.display()))
+                    .expect("file key"),
+            };
+        }
+        put(&mut doc, &["server", "wg", "private_key"], &cfg.server.wg.private_key);
+        put(&mut doc, &["ui", "token"], &cfg.ui.token);
+        for (i, up) in cfg.upstreams.iter().enumerate() {
+            let list = doc["upstreams"].as_sequence_mut().expect("sequence");
+            let entry = &mut list[i];
+            entry["private_key"] = match &up.private_key {
+                Key::Auto => "auto".into(),
+                Key::Literal(k) => k.as_str().into(),
+                Key::File(p) => p.display().to_string().into(),
+            };
+            entry["preshared_key"] = match &up.preshared_key {
+                Some(s) => s.as_str().into(),
+                None => serde_yaml::Value::Null,
+            };
+        }
+        serde_yaml::to_string(&doc).expect("serializes")
+    }
+
+    #[test]
+    fn changes_a_running_process_cannot_adopt_are_named() {
+        let cfg = base();
+        let mut next = cfg.clone();
+        assert!(cfg.restart_required(&next).is_empty(), "an identical config needs nothing");
+
+        next.ui.listen = "127.0.0.1:9999".parse().expect("addr");
+        next.dns.port = 5354;
+        next.server.wg.interface = "wg1".into();
+        let need = cfg.restart_required(&next);
+        assert!(need.contains(&"ui.listen"), "{need:?}");
+        assert!(need.contains(&"dns.port"), "{need:?}");
+        assert!(need.contains(&"server.wg.interface"), "{need:?}");
+
+        // Routing is the controller's job, and must not be reported as needing a restart.
+        let mut routed = cfg.clone();
+        routed.routing.default = Some(EgressTarget::Direct);
+        assert!(cfg.restart_required(&routed).is_empty());
     }
 
     #[test]

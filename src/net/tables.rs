@@ -44,7 +44,16 @@ impl Tables {
     /// allocated ids are persisted so they stay stable across restarts.
     pub async fn resolve(cfg: &Config, store: &Store) -> Result<Tables> {
         let handle = crate::netlink::connect()?;
-        let mut used = crate::netlink::used_tables(&handle).await?;
+        let used = crate::netlink::used_tables(&handle).await?;
+        Tables::allocate(cfg, store, used)
+    }
+
+    /// The allocation half, with the kernel already asked which table ids are taken.
+    ///
+    /// See [`crate::net::marks::Marks::allocate`] for why this is separate: the store is not
+    /// `Sync`, so a `Send` future cannot hold a guard on it across an await.
+    pub fn allocate(cfg: &Config, store: &Store, used: HashSet<u32>) -> Result<Tables> {
+        let mut used = used;
         // Never hand out a kernel-reserved table id.
         used.extend([0, 253, TABLE_MAIN, 255]);
 
