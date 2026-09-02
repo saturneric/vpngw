@@ -60,6 +60,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clamping_a_private_key_does_not_change_which_device_it_identifies() {
+        // WireGuard clamps a private key when it accepts one, and `KeyPair::generate` does not
+        // pre-clamp (x25519-dalek clamps at use). So the 32 bytes read back from the kernel are
+        // not the 32 bytes written, and a device configured perfectly correctly compared byte
+        // for byte looks permanently stale. The public key is the identity that survives, which
+        // is what `actors::wireguard::observe` compares.
+        let mut raw = decode_key(&KeyPair::generate().private).expect("valid key");
+        // Force a shape the kernel will definitely alter, so this cannot pass by luck on a key
+        // that happened to come out already clamped.
+        raw[0] |= 0x07;
+        raw[31] &= 0x3f;
+
+        let mut clamped = raw;
+        clamped[0] &= 248;
+        clamped[31] &= 127;
+        clamped[31] |= 64;
+        assert_ne!(raw, clamped, "the test key must actually need clamping");
+
+        assert_eq!(
+            KeyPair::public_from_private(&BASE64_STANDARD.encode(raw)).expect("derives"),
+            KeyPair::public_from_private(&BASE64_STANDARD.encode(clamped)).expect("derives"),
+            "clamping changes the secret, never the device it identifies"
+        );
+    }
+
+    #[test]
     fn generate_roundtrips_public() {
         let kp = KeyPair::generate();
         let derived = KeyPair::public_from_private(&kp.private).unwrap();

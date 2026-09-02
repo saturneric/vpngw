@@ -14,6 +14,7 @@ use clap::{Parser, Subcommand};
 use vpngw_evidence::bundle::BundleLayout;
 use vpngw_evidence::invariants::verify_bundle;
 use vpngw_evidence::reader::LoadedRun;
+use vpngw::verify::harness::deployment;
 use vpngw::verify::harness::faults::Fault;
 use vpngw::verify::harness::runner;
 use vpngw_evidence::report::Outcome;
@@ -72,6 +73,22 @@ enum Command {
         /// Apply the fault without recording it, to prove an unexplained change is still caught.
         #[arg(long)]
         undeclared: bool,
+    },
+    /// Run the full deployment: the real controller, creating real WireGuard devices.
+    ///
+    /// Needs root, `ip`, `nft` and the WireGuard module. The gateway namespace starts with no
+    /// `wg0` and no upstream tunnel; the controller builds both. This is how an E2 bundle is
+    /// produced by hand — for a frozen fixture, or to inspect a run a test only summarised.
+    Deploy {
+        /// Where to write the bundle. Must not already contain a run.
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = "config.example.yaml")]
+        config: PathBuf,
+        #[arg(long, default_value = "e2-deployment")]
+        scenario: String,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
     },
     /// Receive tagged probes and report each on stdout as one JSON line.
     ///
@@ -185,6 +202,26 @@ fn main() -> ExitCode {
                 undeclared,
                 exe,
             }) {
+                Ok(dir) => {
+                    println!("{}", dir.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+
+        Command::Deploy { out, config, scenario, seed } => {
+            let exe = match std::env::current_exe() {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("cannot find this binary: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            match deployment::run(deployment::Options { out, config, scenario, seed, exe }) {
                 Ok(dir) => {
                     println!("{}", dir.display());
                     ExitCode::SUCCESS

@@ -138,20 +138,25 @@ pub async fn add_default_route(
             family: if v6 { Family::V6 } else { Family::V4 },
         }),
     )?;
+    // `replace`, not `add`: these per-egress tables are ours, and the slot may be occupied by
+    // something that does not forward — a route left pointing at a since-replaced interface, or
+    // a `blackhole` entry. Plain `add` returns EEXIST there, which the caller would read as
+    // "already correct" and never repair. Replacing is also idempotent when the route is
+    // already right. `main` is never one of these tables, so the host's own default is safe.
     let res = if v6 {
         let route = RouteMessageBuilder::<Ipv6Addr>::new()
             .destination_prefix(Ipv6Addr::UNSPECIFIED, 0)
             .output_interface(index)
             .table_id(table)
             .build();
-        handle.route().add(route).execute().await
+        handle.route().add(route).replace().execute().await
     } else {
         let route = RouteMessageBuilder::<Ipv4Addr>::new()
             .destination_prefix(Ipv4Addr::UNSPECIFIED, 0)
             .output_interface(index)
             .table_id(table)
             .build();
-        handle.route().add(route).execute().await
+        handle.route().add(route).replace().execute().await
     };
     ignore_exists(res).with_context(|| format!("adding default route -> dev {index} table {table}"))
 }
@@ -253,7 +258,12 @@ pub async fn link_addrs(handle: &Handle, name: &str) -> Result<BTreeSet<IpNet>> 
 /// Used by the reconcile pass to tell "the tunnel's table is populated" from "its default
 /// route went away with the interface", which is the difference between a working egress and
 /// a black hole.
-pub async fn has_default_route(handle: &Handle, table: u32, v6: bool) -> Result<bool> {
+/// The interface the default route in `table` sends packets out of, if any.
+///
+/// `None` covers both "there is no default route" and "there is one nothing can leave by".
+/// Those are different problems with the same repair, so they are deliberately not
+/// distinguished here.
+pub async fn default_route_oif(handle: &Handle, table: u32, v6: bool) -> Result<Option<u32>> {
     // The route dump is filtered by the message we hand `get`, so build an empty message of
     // the right family rather than passing an `IpVersion`.
     let probe = if v6 {
@@ -273,10 +283,20 @@ pub async fn has_default_route(handle: &Handle, table: u32, v6: bool) -> Result<
         let is_default = r.header.destination_prefix_length == 0
             && !r.attributes.iter().any(|a| matches!(a, RouteAttribute::Destination(_)));
         if this_table == table && is_default {
-            return Ok(true);
+            // The output interface, not merely the route's existence. A `blackhole`,
+            // `unreachable` or `prohibit` default has no `Oif` at all, and a route pointing at
+            // the wrong device has the wrong one — both are states a bare "is there a default
+            // route here?" reports as healthy while no packet the policy cares about can
+            // actually leave by the interface the plan chose.
+            for attr in &r.attributes {
+                if let RouteAttribute::Oif(idx) = attr {
+                    return Ok(Some(*idx));
+                }
+            }
+            return Ok(None);
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Delete one policy rule, both families. A rule that is already gone is not an error.
