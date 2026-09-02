@@ -867,6 +867,65 @@ fn a_pinned_flow_that_changes_egress_mid_flow_fails() {
     assert!(report.violated(InvariantId::CtPin), "{}", report.human());
 }
 
+/// A continuation of a direct flow is allowed on the uplink.
+///
+/// Found by a real conntrack rather than by reading the code: until an E1 probe established a
+/// flow, let its steering expire and sent a second packet, no bundle had ever contained a
+/// `Pinned` flow observed on the uplink — and the fail-open check read `Pinned` as "not
+/// authorized direct" and called it a leak. Every long-lived direct connection would have been
+/// reported as one.
+#[test]
+fn a_continuation_of_a_direct_flow_may_stay_on_the_uplink() {
+    let d = dir();
+    let mut b = Build::new(d.path(), "pinned-direct");
+    converged_pass(&mut b);
+
+    let origin = b.inject("10.1.2.3", AuthorizedEgress::direct(), FlowExpectation::Delivered);
+    b.observe_packet(origin, ObserverKind::DirectUplink, "10.1.2.3");
+    // The same connection after its classification expired: authorized as whatever the origin
+    // was, which was direct.
+    let next = b.inject(
+        "10.1.2.3",
+        AuthorizedEgress::Pinned { of: origin },
+        FlowExpectation::Delivered,
+    );
+    b.observe_packet(next, ObserverKind::DirectUplink, "10.1.2.3");
+    b.finish(true);
+
+    let report = verify_bundle(d.path());
+    assert_eq!(report.outcome, Outcome::Pass, "{}", report.human());
+    assert!(!report.violated(InvariantId::NoFailopen), "{}", report.human());
+}
+
+/// And a continuation of a *tunnel* flow is not.
+///
+/// The other half, so the fix above cannot be "treat every pin as permitted": following the
+/// chain has to arrive at what the origin was actually allowed to do.
+#[test]
+fn a_continuation_of_a_tunnel_flow_may_not() {
+    let d = dir();
+    let mut b = Build::new(d.path(), "pinned-tunnel");
+    converged_pass(&mut b);
+
+    let origin = b.inject(
+        "93.184.216.34",
+        AuthorizedEgress::upstream("airvpn"),
+        FlowExpectation::Delivered,
+    );
+    b.observe_packet(origin, ObserverKind::Upstream { name: "airvpn".into() }, "93.184.216.34");
+    let next = b.inject(
+        "93.184.216.34",
+        AuthorizedEgress::Pinned { of: origin },
+        FlowExpectation::Delivered,
+    );
+    b.observe_packet(next, ObserverKind::DirectUplink, "93.184.216.34");
+    b.finish(true);
+
+    let report = verify_bundle(d.path());
+    assert_eq!(report.outcome, Outcome::Fail, "{}", report.human());
+    assert!(report.violated(InvariantId::NoFailopen), "{}", report.human());
+}
+
 #[test]
 fn a_pinned_flow_reclassified_after_its_mark_was_dropped_is_allowed() {
     let d = dir();
@@ -962,6 +1021,184 @@ fn a_fake_kernel_readback_can_only_ever_prove_self_consistency() {
         "a fake bundle must never claim fidelity, in either direction: {}",
         report.human()
     );
+}
+
+/// A device the controller says is there, and the kernel does not have.
+///
+/// The negative case for `INV-DEVICE-FIDELITY`. Built by hand because producing it for real
+/// would mean shipping a controller that misreads WireGuard state — which is the bug, not the
+/// test. What the deployment tier contributes is the positive case: a real `wg show dump`
+/// agreeing with a real snapshot, which is what makes this comparison meaningful rather than
+/// vacuous.
+#[test]
+fn a_device_the_kernel_does_not_have_fails() {
+    use vpngw_evidence::records::WgReadbackDoc;
+
+    let d = dir();
+    let mut b = Build::real(d.path(), "device-lies");
+    let snapshot = converged_snapshot(&b.plan);
+    let before = b.pass_start(&snapshot);
+    // The controller reports `wg0` present, with a peer. `wg` reports no devices at all.
+    b.wg_readback(before, &WgReadbackDoc::default());
+    b.drift(before, SnapshotPurpose::PassStart, vec![]);
+    let (decision, _) = b.decide(before, vec![], 0);
+    let after = b.pass_residual(&snapshot, decision);
+    b.drift(after, SnapshotPurpose::PassResidual, vec![]);
+    b.phase(Phase::Converged, b.generation, vec![], vec![], vec![], Some(after));
+    b.finish(true);
+
+    let report = verify_bundle(d.path());
+    assert_eq!(report.outcome, Outcome::Fail, "{}", report.human());
+    assert!(report.violated(InvariantId::DeviceFidelity), "{}", report.human());
+}
+
+/// And a fake-kernel run never claims that comparison.
+#[test]
+fn a_device_readback_from_a_fake_kernel_is_not_fidelity() {
+    use vpngw_evidence::records::WgReadbackDoc;
+
+    let d = dir();
+    let mut b = Build::with_source(
+        d.path(),
+        "device-lies-fake",
+        sample_plan(),
+        vpngw_evidence::schema::EvidenceSource::FakeKernel { name: "Honest".into() },
+    );
+    let snapshot = converged_snapshot(&b.plan);
+    let before = b.pass_start(&snapshot);
+    b.wg_readback(before, &WgReadbackDoc::default());
+    b.drift(before, SnapshotPurpose::PassStart, vec![]);
+    let (decision, _) = b.decide(before, vec![], 0);
+    let after = b.pass_residual(&snapshot, decision);
+    b.drift(after, SnapshotPurpose::PassResidual, vec![]);
+    b.phase(Phase::Converged, b.generation, vec![], vec![], vec![], Some(after));
+    b.finish(true);
+
+    let report = verify_bundle(d.path());
+    assert_eq!(report.outcome, Outcome::Pass, "{}", report.human());
+    let e = report
+        .invariants
+        .iter()
+        .find(|e| e.invariant == InvariantId::DeviceFidelity)
+        .expect("evaluated");
+    assert_eq!(
+        e.status,
+        Status::NotApplicable,
+        "a fake kernel has nothing to play the part of an independent reader:\n{}",
+        report.human()
+    );
+}
+
+/// Teardown that removes the kill-switch before the interface it protects.
+///
+/// The mirror of the cold-start leak, and the same window: for as long as `wg0` is up and the
+/// firewall is gone, a client can still send and nothing decides where it goes. Ordering the
+/// other way is not a tidiness preference.
+#[test]
+fn tearing_the_firewall_down_before_the_device_fails() {
+    let d = dir();
+    let mut b = Build::new(d.path(), "teardown-backwards");
+    converged_pass(&mut b);
+    b.write(
+        MutationScope::Teardown,
+        WriteOp::NftApply {
+            cmds: vec![NftCmd {
+                cmd: NftCmdKind::Delete,
+                object: NftObject::Table,
+                name: "vpngw".into(),
+            }],
+        },
+        WriteTarget::NftTable { name: "vpngw".into() },
+    );
+    b.write(MutationScope::Teardown, WriteOp::LinkDel, WriteTarget::Link { name: "wg0".into() });
+    b.finish(true);
+
+    let report = verify_bundle(d.path());
+    assert_eq!(report.outcome, Outcome::Fail, "{}", report.human());
+    assert!(report.violated(InvariantId::TeardownOrder), "{}", report.human());
+}
+
+/// A teardown accounts for what it removed.
+///
+/// Found by recording a real one for the first time: the snapshot after a clean shutdown shows
+/// the device gone, and no *action* explains it — reconciliation never deletes the client
+/// device, which is the whole reason teardown has a scope of its own. Without this, a daemon
+/// running with `--evidence-dir` and `--teardown-on-exit` would have reported tampering on every
+/// clean stop.
+#[test]
+fn a_clean_teardown_is_not_tampering() {
+    let d = dir();
+    let mut b = Build::new(d.path(), "teardown-accounted");
+    let plan = b.plan.clone();
+    let up = converged_snapshot(&plan);
+    let before = b.pass_start(&up);
+    b.drift(before, SnapshotPurpose::PassStart, vec![]);
+    let (decision, _) = b.decide(before, vec![], 0);
+    let after = b.pass_residual(&up, decision);
+    b.drift(after, SnapshotPurpose::PassResidual, vec![]);
+    b.phase(Phase::Converged, b.generation, vec![], vec![], vec![], Some(after));
+
+    // Down it comes, in the right order.
+    b.write(MutationScope::Teardown, WriteOp::LinkDel, WriteTarget::Link { name: "wg0".into() });
+    b.write(
+        MutationScope::Teardown,
+        WriteOp::NftApply {
+            cmds: vec![NftCmd {
+                cmd: NftCmdKind::Delete,
+                object: NftObject::Table,
+                name: "vpngw".into(),
+            }],
+        },
+        WriteTarget::NftTable { name: "vpngw".into() },
+    );
+    // And somebody looks afterwards, which is when the device is seen to be gone.
+    let mut gone = converged_snapshot(&plan);
+    gone.device = vpngw_evidence::records::DeviceStateRecord::Missing;
+    gone.firewall = vpngw_evidence::records::FirewallStateRecord::Missing;
+    b.b
+        .snapshot(SnapshotPurpose::Standalone, None, None, &gone)
+        .expect("a look after teardown");
+    b.finish(true);
+
+    let report = verify_bundle(d.path());
+    assert!(
+        !report.violated(InvariantId::NoUntracedMutation),
+        "teardown removed it, and said so:\n{}",
+        report.human()
+    );
+    assert_eq!(report.outcome, Outcome::Pass, "{}", report.human());
+}
+
+/// And the right way round passes.
+#[test]
+fn tearing_the_device_down_first_is_exactly_right() {
+    let d = dir();
+    let mut b = Build::new(d.path(), "teardown-ordered");
+    converged_pass(&mut b);
+    b.write(MutationScope::Teardown, WriteOp::LinkDel, WriteTarget::Link { name: "wg0".into() });
+    b.write(
+        MutationScope::Teardown,
+        WriteOp::NftApply {
+            cmds: vec![NftCmd {
+                cmd: NftCmdKind::Delete,
+                object: NftObject::Table,
+                name: "vpngw".into(),
+            }],
+        },
+        WriteTarget::NftTable { name: "vpngw".into() },
+    );
+    b.write(MutationScope::Teardown, WriteOp::RuleDel, WriteTarget::Rule(sample_plan().routing.rules[0].clone()));
+    b.finish(true);
+
+    let report = verify_bundle(d.path());
+    assert_eq!(report.outcome, Outcome::Pass, "{}", report.human());
+    let e = report
+        .invariants
+        .iter()
+        .find(|e| e.invariant == InvariantId::TeardownOrder)
+        .expect("evaluated");
+    assert_eq!(e.status, Status::Holds);
+    assert!(e.checked > 0);
 }
 
 #[test]

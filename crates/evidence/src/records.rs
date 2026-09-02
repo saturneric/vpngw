@@ -604,6 +604,53 @@ pub struct ReadbackDoc {
     pub routes: Vec<RouteRecord>,
 }
 
+/// One WireGuard device, read straight from `wg show <dev> dump`.
+///
+/// Never through the controller's own observation path, which is the point: the two bugs this
+/// tier has already found were both the controller *misreading* WireGuard state — a private key
+/// compared in an unstable representation, and a zero pre-shared key not normalised to absent.
+/// Neither is visible from inside a snapshot that was produced by the code being questioned.
+///
+/// # Nothing secret reaches this struct
+///
+/// `wg show dump` prints the device's private key and each peer's pre-shared key in full. They
+/// are reduced to booleans by the parser, before anything is constructed here, so there is no
+/// field for a key to land in and no ordering of operations that could leak one into a bundle.
+/// The same structural redaction `PlanRecord` relies on, applied at the point of reading.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WgDeviceReadback {
+    pub name: String,
+    pub listen_port: Option<u16>,
+    pub public_key: String,
+    /// Whether the kernel holds a private key at all. Never which one.
+    pub private_key_present: bool,
+    pub peers: Vec<WgPeerReadback>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WgPeerReadback {
+    pub public_key: String,
+    pub endpoint: Option<String>,
+    pub allowed_ips: BTreeSet<Cidr>,
+    /// Whether a pre-shared key is configured. Never the key.
+    pub preshared_key: bool,
+}
+
+/// An independent read of the WireGuard devices, for `INV-DEVICE-FIDELITY`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WgReadbackDoc {
+    pub devices: Vec<WgDeviceReadback>,
+}
+
+impl WgReadbackDoc {
+    pub fn device(&self, name: &str) -> Option<&WgDeviceReadback> {
+        self.devices.iter().find(|d| d.name == name)
+    }
+}
+
 // --- managed state ------------------------------------------------------------
 
 /// The persistent configuration this daemon owns, and nothing else.

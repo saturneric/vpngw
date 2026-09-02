@@ -147,6 +147,11 @@ impl AuthorizedEgress {
     }
 
     /// Whether forwarding out the physical uplink is permitted for this flow.
+    /// Whether this authorization, *on its own*, permits being seen on the physical uplink.
+    ///
+    /// `Pinned` answers `false` here and is not the final word on one: what an established flow
+    /// may do is whatever its origin was allowed to do, and resolving that needs the run's other
+    /// flows. `invariants::dataplane::permits_uplink` follows the chain; this is the base case.
     pub fn permits_direct_uplink(&self) -> bool {
         matches!(self, AuthorizedEgress::Egress { egress } if egress.is_direct())
     }

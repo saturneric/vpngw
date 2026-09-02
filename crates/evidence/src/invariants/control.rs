@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::control::{
     ActionKind, ActorKind, DecisionReason, ExpectedEffect, Justification, MutationScope,
-    NftCmdKind, NftObject, WriteOp,
+    NftCmdKind, NftObject, WriteOp, WriteTarget,
 };
 use crate::ids::{ActionId, DriftId, SnapshotId, StableKey};
 use crate::invariant::InvariantId;
@@ -32,6 +32,24 @@ fn chain_of(pass: &Pass) -> CausalChain {
         actions: pass.actions.clone(),
         snapshot_after: pass.residual_snapshot,
         drift: pass.residual_drift.iter().map(|d| d.id.clone()).collect(),
+    }
+}
+
+/// Which subsystem a teardown write removed something from.
+///
+/// Coarser than an action's `covers`, deliberately: teardown removes a whole subsystem rather
+/// than one named object, and demanding a per-object match would mean listing every consequence
+/// of deleting a link — its addresses, its peers, its listen port — in a second place.
+fn torn_area(target: &WriteTarget) -> Option<ActorKind> {
+    match target {
+        WriteTarget::NftTable { .. }
+        | WriteTarget::NftSet { .. }
+        | WriteTarget::NftSetElements { .. } => Some(ActorKind::Firewall),
+        WriteTarget::Rule(_) | WriteTarget::Route(_) => Some(ActorKind::Routing),
+        WriteTarget::Link { .. }
+        | WriteTarget::Address { .. }
+        | WriteTarget::WgDevice { .. }
+        | WriteTarget::WgPeer { .. } => Some(ActorKind::Device),
     }
 }
 
@@ -560,6 +578,21 @@ pub fn no_untraced_mutation(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
             continue;
         }
 
+        // Teardown is authority too, and it is the one that removes things. Its writes are
+        // scoped `Teardown` rather than to an action — no reconciliation may delete the client
+        // device, which is why `ActionKind::allows` refuses `LinkDel` outright — so without
+        // this a clean shutdown reads as tampering. A daemon recording evidence and configured
+        // to tear down on exit would have failed its own last pass, every time.
+        let torn_down: BTreeSet<ActorKind> = run.events[from_at..=to_at]
+            .iter()
+            .filter_map(|env| match &env.event {
+                Event::KernelWrite(w) if w.scope == MutationScope::Teardown => {
+                    torn_area(&w.target)
+                }
+                _ => None,
+            })
+            .collect();
+
         // Which actions completed in this window, and what they could account for.
         let completed: Vec<&ActionKind> = run.events[from_at..=to_at]
             .iter()
@@ -578,7 +611,12 @@ pub fn no_untraced_mutation(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
             }
             // A declared fault owns the damage it did. Without this, a deliberate break would
             // trip this invariant too, and a negative test could not show which one it proves.
-            if area_of(&change.subject).is_some_and(|area| tl.fault_covers(to_at, area)) {
+            let area = area_of(&change.subject);
+            if area.is_some_and(|a| tl.fault_covers(to_at, a)) {
+                continue;
+            }
+            // And a teardown owns what it removed.
+            if area.is_some_and(|a| torn_down.contains(&a)) {
                 continue;
             }
             f.violate(Violation {
@@ -758,6 +796,74 @@ pub fn snapshot_fidelity(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
     }
 }
 
+/// Coming down must not open the window that coming up was careful to close.
+///
+/// The mirror of `INV-FIREWALL-FIRST`, and the ordering is inverted for the same reason. On the
+/// way up the firewall goes in before anything can forward; on the way down the client interface
+/// goes away before the firewall does. Remove the kill-switch first and there is an interval —
+/// short, and entirely sufficient — where `wg0` is still up, still forwarding, and no longer
+/// constrained.
+///
+/// Teardown scope only. A reconciliation never deletes the client device, which is why
+/// `ActionKind::allows` refuses `LinkDel` outright; this is about the one path that does.
+pub fn teardown_order(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
+    let mut device_gone: Option<usize> = None;
+    let mut protection_gone: Option<(usize, String)> = None;
+
+    for (i, env) in run.events.iter().enumerate() {
+        let Event::KernelWrite(w) = &env.event else { continue };
+        if w.scope != MutationScope::Teardown {
+            continue;
+        }
+        let wg = tl.plan_at(run, i).map(|p| p.firewall.wg.clone());
+        match (&w.op, &w.target) {
+            (WriteOp::LinkDel, WriteTarget::Link { name })
+                if wg.as_deref() == Some(name.as_str()) =>
+            {
+                if device_gone.is_none() {
+                    device_gone = Some(i);
+                }
+            }
+            (WriteOp::NftApply { cmds }, _)
+                if cmds
+                    .iter()
+                    .any(|c| matches!(c.cmd, NftCmdKind::Delete | NftCmdKind::Flush)) =>
+            {
+                if protection_gone.is_none() {
+                    protection_gone = Some((i, "the firewall".into()));
+                }
+            }
+            (WriteOp::RuleDel, _) if protection_gone.is_none() => {
+                protection_gone = Some((i, "a policy rule".into()));
+            }
+            _ => {}
+        }
+    }
+
+    let Some((at, what)) = protection_gone else { return };
+    f.checked(InvariantId::TeardownOrder);
+    let ordered = device_gone.is_some_and(|d| d < at);
+    if ordered {
+        return;
+    }
+    let detail = match device_gone {
+        Some(_) => "after".to_string(),
+        None => "and the device was never removed at all".to_string(),
+    };
+    f.violate(Violation {
+        invariant: InvariantId::TeardownOrder,
+        seq: run.seq_of(at),
+        seq_end: None,
+        message: format!(
+            "teardown removed {what} while the client interface was still up ({detail}) — for \
+             that interval traffic could still enter and nothing was constraining where it went"
+        ),
+        chain: CausalChain::default(),
+        flow: None,
+        phase: tl.phase_at(at),
+    });
+}
+
 /// Localized drift should not provoke wholesale rebuilds.
 ///
 /// Reported, never fatal. Incremental reconciliation is a design property worth watching, but a
@@ -906,6 +1012,138 @@ pub fn effective_protection(
         return Err(format!("steering evaluates {steering:?}, but this policy orders {wanted:?}"));
     }
     Ok(())
+}
+
+/// The controller's account of the WireGuard devices must match an independent read of them.
+///
+/// The sibling of `INV-SNAPSHOT-FIDELITY`, and the one with the better track record: both bugs
+/// this project has found at the deployment tier were the controller *misreading* WireGuard
+/// state rather than programming it wrongly — a private key compared in a representation the
+/// kernel is free to change, and a zero pre-shared key not normalised to "absent". Each made the
+/// controller see drift that was not there and repair it forever, and neither is visible from
+/// inside a snapshot produced by the code being questioned.
+///
+/// Real kernels only, for the same reason fidelity is: `wg show dump` is an independent reader,
+/// and a fake kernel has nothing to play that part.
+///
+/// Deliberately silent about handshake ages and byte counters. Those move on their own, and an
+/// invariant that fired because a tunnel carried traffic between two reads would be noise.
+pub fn device_fidelity(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
+    if !run.source().is_real() {
+        return;
+    }
+    for (snapshot_id, readback) in &run.wg_readbacks {
+        let Some(observed) = run.snapshots.get(snapshot_id) else { continue };
+        let at = run.snapshot_at.get(snapshot_id).copied().unwrap_or(0);
+        let Some(plan) = tl.plan_at(run, at) else { continue };
+        f.checked(InvariantId::DeviceFidelity);
+
+        let mut problems: Vec<String> = Vec::new();
+        let iface = &plan.device.iface;
+        match (observed.device.present(), readback.device(iface)) {
+            (Some(mine), Some(theirs)) => {
+                if mine.listen_port != theirs.listen_port {
+                    problems.push(format!(
+                        "{iface} claims listen port {:?}, the kernel says {:?}",
+                        mine.listen_port, theirs.listen_port
+                    ));
+                }
+                let claimed: BTreeSet<&str> =
+                    mine.peers.iter().map(|p| p.public_key.as_str()).collect();
+                let actual: BTreeSet<&str> =
+                    theirs.peers.iter().map(|p| p.public_key.as_str()).collect();
+                for pk in claimed.difference(&actual) {
+                    problems.push(format!("{iface} claims a peer {pk} the kernel does not have"));
+                }
+                for pk in actual.difference(&claimed) {
+                    problems.push(format!("{iface} has a peer {pk} the controller did not report"));
+                }
+                for mine_peer in &mine.peers {
+                    let Some(theirs_peer) =
+                        theirs.peers.iter().find(|p| p.public_key == mine_peer.public_key)
+                    else {
+                        continue;
+                    };
+                    if mine_peer.allowed_ips != theirs_peer.allowed_ips {
+                        problems.push(format!(
+                            "peer {}: allowed ips reported {:?}, kernel has {:?}",
+                            mine_peer.public_key, mine_peer.allowed_ips, theirs_peer.allowed_ips
+                        ));
+                    }
+                    // The zero-key normalisation, checked rather than assumed: the kernel
+                    // reports an all-zero pre-shared key for a peer that has none, and reading
+                    // that as "a key is configured" is one of the two bugs this exists for.
+                    if mine_peer.preshared_key != theirs_peer.preshared_key {
+                        problems.push(format!(
+                            "peer {}: reported preshared_key={}, kernel says {}",
+                            mine_peer.public_key,
+                            mine_peer.preshared_key,
+                            theirs_peer.preshared_key
+                        ));
+                    }
+                }
+            }
+            (Some(_), None) => {
+                problems.push(format!("{iface} was reported present; the kernel has no such device"))
+            }
+            (None, Some(_)) => {
+                problems.push(format!("{iface} was reported missing; the kernel has it"))
+            }
+            (None, None) => {}
+        }
+
+        for want in &plan.upstreams {
+            let Some(mine) = observed.upstreams.iter().find(|u| u.name == want.name) else {
+                continue;
+            };
+            let theirs = readback.device(&want.iface);
+            if mine.present != theirs.is_some() {
+                problems.push(format!(
+                    "upstream {} was reported {}; the kernel says otherwise",
+                    want.name,
+                    if mine.present { "present" } else { "missing" }
+                ));
+                continue;
+            }
+            let Some(theirs) = theirs else { continue };
+            let peer = theirs.peers.first();
+            if mine.peer_public_key.as_deref() != peer.map(|p| p.public_key.as_str()) {
+                problems.push(format!(
+                    "upstream {} claims peer {:?}, the kernel has {:?}",
+                    want.name,
+                    mine.peer_public_key,
+                    peer.map(|p| &p.public_key)
+                ));
+            }
+            if mine.endpoint.as_deref() != peer.and_then(|p| p.endpoint.as_deref()) {
+                problems.push(format!(
+                    "upstream {} claims endpoint {:?}, the kernel has {:?}",
+                    want.name,
+                    mine.endpoint,
+                    peer.and_then(|p| p.endpoint.as_ref())
+                ));
+            }
+        }
+
+        if !problems.is_empty() {
+            f.violate(Violation {
+                invariant: InvariantId::DeviceFidelity,
+                seq: run.seq_of(at),
+                seq_end: None,
+                message: format!(
+                    "{snapshot_id} does not match an independent read of the WireGuard \
+                     devices — {}",
+                    problems.join("; ")
+                ),
+                chain: CausalChain {
+                    snapshot_before: Some(*snapshot_id),
+                    ..CausalChain::default()
+                },
+                flow: None,
+                phase: tl.phase_at(at),
+            });
+        }
+    }
 }
 
 /// Before client ingress becomes possible, effective fail-closed protection must be proven

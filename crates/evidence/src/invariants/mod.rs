@@ -54,7 +54,9 @@ pub fn verify(run: &LoadedRun) -> VerificationReport {
     control::no_untraced_mutation(run, &tl, &mut f);
     control::dynamic_state_preserved(run, &tl, &mut f);
     control::snapshot_fidelity(run, &tl, &mut f);
+    control::device_fidelity(run, &tl, &mut f);
     control::firewall_first(run, &tl, &mut f);
+    control::teardown_order(run, &tl, &mut f);
     control::action_minimality(run, &tl, &mut f);
 
     dataplane::egress_auth(run, &tl, &mut f);

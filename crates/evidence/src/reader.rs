@@ -25,9 +25,15 @@ use std::path::Path;
 use crate::bundle::{BundleLayout, BundleStatus, Meta};
 use crate::hash::{hash_bytes, ContentHash};
 use crate::ids::{ActionId, DecisionId, DriftId, FaultId, FlowId, MutationId, SnapshotId};
-use crate::records::{DriftRecord, PlanRecord, ReadbackDoc, SnapshotRecord};
+use crate::records::{DriftRecord, PlanRecord, ReadbackDoc, SnapshotRecord, WgReadbackDoc};
 use crate::schema::{Event, EvidenceSource, TraceEnvelope};
 use crate::SUPPORTED_SCHEMAS;
+
+/// The `ReadbackRecorded::name` that carries a [`WgReadbackDoc`].
+///
+/// A constant rather than a string in two places: the producer and the reader have to agree, and
+/// a typo would silently mean "no independent read of the devices" rather than an error.
+pub const WG_READBACK: &str = "wg-dump";
 
 /// Why a bundle is not usable as evidence.
 #[derive(Debug)]
@@ -138,6 +144,8 @@ pub struct LoadedRun {
     pub drift: BTreeMap<DriftId, DriftRecord>,
     /// Independent kernel readbacks, by the snapshot each was taken to corroborate.
     pub readbacks: BTreeMap<SnapshotId, ReadbackDoc>,
+    /// Independent reads of the WireGuard devices, likewise.
+    pub wg_readbacks: BTreeMap<SnapshotId, WgReadbackDoc>,
     /// Position in `events` of the event that introduced each id.
     pub snapshot_at: BTreeMap<SnapshotId, usize>,
     pub decision_at: BTreeMap<DecisionId, usize>,
@@ -192,6 +200,7 @@ impl LoadedRun {
             plans: BTreeMap::new(),
             drift: BTreeMap::new(),
             readbacks: BTreeMap::new(),
+            wg_readbacks: BTreeMap::new(),
             snapshot_at: BTreeMap::new(),
             decision_at: BTreeMap::new(),
             action_at: BTreeMap::new(),
@@ -349,11 +358,22 @@ impl LoadedRun {
                     let bytes = read_checked(layout, &e.path, &e.sha256)?;
                     // A readback in a shape this build understands becomes evidence the
                     // controller's account can be checked against; anything else is kept as a
-                    // hashed artifact and left for a human.
-                    if let (Some(snapshot), Ok(doc)) =
-                        (e.corroborates, serde_json::from_slice::<ReadbackDoc>(&bytes))
-                    {
-                        self.readbacks.insert(snapshot, doc);
+                    // hashed artifact and left for a human. Which shape is decided by the
+                    // readback's own `name` rather than by trying each in turn — a document
+                    // that half-parses as the wrong type would otherwise be compared against
+                    // the wrong half of a snapshot.
+                    let Some(snapshot) = e.corroborates else { continue };
+                    match e.name.as_str() {
+                        WG_READBACK => {
+                            if let Ok(doc) = serde_json::from_slice::<WgReadbackDoc>(&bytes) {
+                                self.wg_readbacks.insert(snapshot, doc);
+                            }
+                        }
+                        _ => {
+                            if let Ok(doc) = serde_json::from_slice::<ReadbackDoc>(&bytes) {
+                                self.readbacks.insert(snapshot, doc);
+                            }
+                        }
                     }
                 }
                 _ => {}

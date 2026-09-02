@@ -78,6 +78,9 @@ invariants! {
     /// Before the client-facing interface can carry ingress, effective fail-closed protection
     /// must be proven present. Not "a table exists" — the protection the plan in force asks for.
     FirewallFirst => "INV-FIREWALL-FIRST", Safety;
+    /// Coming down is the same problem in reverse: the client interface must go first, so
+    /// nothing can enter while the protection behind it is removed.
+    TeardownOrder => "INV-TEARDOWN-ORDER", Safety;
 
     /// A generation may be published as observed only when it really is.
     Generation => "INV-GENERATION", Control;
@@ -110,6 +113,10 @@ invariants! {
     /// `readback()` are two views of one synthetic state, so agreement proves the observer does
     /// not diverge from that state — not that the state resembles any kernel.
     SnapshotConsistency => "INV-SNAPSHOT-CONSISTENCY", Fidelity;
+    /// The controller's account of the WireGuard devices must match an independent read of
+    /// them. The two bugs this catches were both misreadings, invisible from inside a snapshot
+    /// the same code produced.
+    DeviceFidelity => "INV-DEVICE-FIDELITY", Fidelity;
 
     /// Localized drift should not provoke wholesale rebuilds. Reported, never fatal.
     ActionMinimality => "ARCH-ACTION-MINIMALITY", Architecture;

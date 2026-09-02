@@ -94,7 +94,7 @@ pub fn egress_auth(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
 /// controller state in which it becomes acceptable.
 pub fn no_failopen(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
     for flow in &tl.flows {
-        let permitted = flow.injected.authorized.permits_direct_uplink();
+        let permitted = permits_uplink(tl, &flow.injected.authorized, 0);
         for (at, observed) in &flow.observations {
             if observed.observation.observer != ObserverKind::DirectUplink {
                 continue;
@@ -127,6 +127,28 @@ pub fn no_failopen(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
                 }
             }
         }
+    }
+}
+
+/// Whether an authorization permits being seen on the physical uplink.
+///
+/// Following the pin chain is the whole subtlety. An established flow is authorized as
+/// `Pinned { of }` — "whatever its origin was allowed to do" — because asking the configuration
+/// again would authorize the very re-classification that pinning exists to prevent. So a
+/// continuation of a flow the configuration put on the direct path is *also* allowed on the
+/// uplink, and reading `Pinned` as "not direct" would report every long-lived direct connection
+/// as a leak.
+///
+/// Bounded rather than recursive-until-it-stops: a bundle is untrusted input, and a pin chain
+/// that loops back on itself would otherwise be a stack overflow rather than a finding. Beyond
+/// the bound the answer is "not permitted", which is the fail-closed direction.
+fn permits_uplink(tl: &Timeline, authorized: &AuthorizedEgress, depth: u32) -> bool {
+    const MAX_PIN_CHAIN: u32 = 16;
+    match authorized {
+        AuthorizedEgress::Pinned { of } if depth < MAX_PIN_CHAIN => tl
+            .flow(*of)
+            .is_some_and(|origin| permits_uplink(tl, &origin.injected.authorized, depth + 1)),
+        other => other.permits_direct_uplink(),
     }
 }
 

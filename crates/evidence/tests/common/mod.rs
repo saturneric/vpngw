@@ -91,6 +91,26 @@ impl Build {
         }));
     }
 
+    /// Record an independent read of the WireGuard devices alongside a snapshot.
+    pub fn wg_readback(
+        &self,
+        corroborates: SnapshotId,
+        doc: &vpngw_evidence::records::WgReadbackDoc,
+    ) {
+        let bytes = serde_json::to_vec(doc).expect("wg readback");
+        let art = self
+            .b
+            .writer()
+            .artifact(&format!("artifacts/wg-{corroborates}.json"), &bytes)
+            .expect("write readback");
+        self.emit(Event::ReadbackRecorded(ReadbackRecorded {
+            name: vpngw_evidence::reader::WG_READBACK.into(),
+            path: art.path,
+            sha256: art.sha256,
+            corroborates: Some(corroborates),
+        }));
+    }
+
     pub fn emit(&self, ev: Event) {
         self.b.controller(self.generation, ev).expect("emit");
     }
