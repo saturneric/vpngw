@@ -505,6 +505,44 @@ async fn status_reports_the_configured_egresses() {
     assert!(status["upstreams"].as_array().is_some_and(|u| !u.is_empty()));
 }
 
+/// The dashboard must describe the configuration in force, not the one the process booted with.
+///
+/// `/api/status` used to read the startup `Arc<Config>`, which nothing ever replaces. That was
+/// invisible while the only thing that could change a routing decision was a 24 h rule-set
+/// refresh; with `/api/config/apply` it is immediate and user-facing — change the default egress
+/// and the dashboard would keep naming the old one until a restart, while the resolver and the
+/// kernel had already moved. It now reads the same `EffectiveRules` snapshot the Rules tab does.
+#[tokio::test]
+async fn status_follows_an_applied_change_rather_than_the_startup_config() {
+    let (app, token, _dir) = app(example()).await;
+
+    let res = app.clone().oneshot(get("/api/status", Some(&token))).await.unwrap();
+    let before: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
+    assert_eq!(before["default_egress"], "airvpn");
+
+    // Take the document the API serves and change one routing decision in it.
+    let res = app.clone().oneshot(get("/api/config", Some(&token))).await.unwrap();
+    let view: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
+    let mut doc: serde_yaml::Value =
+        serde_yaml::from_str(view["yaml"].as_str().expect("the document")).unwrap();
+    doc["routing"]["default"] = "direct".into();
+    let submission =
+        serde_json::json!({ "yaml": serde_yaml::to_string(&doc).unwrap() }).to_string();
+
+    let res = app
+        .clone()
+        .oneshot(post("/api/config/apply", &token, &submission))
+        .await
+        .unwrap();
+    let out: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
+    assert_eq!(out["applied"], true, "{out}");
+
+    let res = app.oneshot(get("/api/status", Some(&token))).await.unwrap();
+    let after: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
+    assert_eq!(after["default_egress"], "direct", "the dashboard still shows the old egress");
+    assert_eq!(after["upstream_endpoint"], "direct");
+}
+
 /// Mirrors the controller endpoint's convention: a daemon that is not recording says so in the
 /// same shape, rather than returning an empty object a client has to guess about.
 #[tokio::test]
