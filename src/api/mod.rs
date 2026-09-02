@@ -491,43 +491,52 @@ async fn version() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "version": crate::VERSION, "git_sha": crate::GIT_SHA }))
 }
 
+/// The gateway at a glance, read from the generation that is actually in force.
+///
+/// Every routing fact here comes from one [`net::effective::EffectiveRules`] snapshot rather
+/// than from the startup `Arc<Config>`. That Arc never changes, so before this the dashboard
+/// kept describing the default egress, upstreams and resolver of the configuration the process
+/// booted with — which a rule-set refresh, and now a `/api/config/apply`, can both have
+/// replaced. Peer material still reads `st.cfg`: the address a client config is rendered
+/// against is `restart_required`, so the startup snapshot is the honest source for it.
 async fn status(State(st): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    let eff = st.rules.current();
+    let cfg = &eff.config;
     let store = st.store.lock().await;
     let peers = store.list_peers()?;
-    let uplink = crate::net::routing::uplink(&st.cfg).unwrap_or_else(|_| "unknown".into());
-    let default_egress = st.cfg.default_egress();
+    let uplink = crate::net::routing::uplink(cfg).unwrap_or_else(|_| "unknown".into());
+    let default_egress = cfg.default_egress();
     // Backward-compatible single-endpoint field: the default egress's endpoint.
     let upstream_endpoint = match &default_egress {
         crate::config::EgressTarget::Direct => "direct".to_string(),
-        crate::config::EgressTarget::Upstream(name) => st
-            .cfg
-            .upstream(name)
-            .map(|u| u.endpoint.clone())
-            .unwrap_or_default(),
+        crate::config::EgressTarget::Upstream(name) => {
+            cfg.upstream(name).map(|u| u.endpoint.clone()).unwrap_or_default()
+        }
     };
     // Table ids are auto-allocated at runtime and persisted; surface the resolved value
     // (null until the traffic plane has allocated one, e.g. --no-kernel dev mode).
-    let mut upstreams = Vec::with_capacity(st.cfg.upstreams.len());
-    for u in &st.cfg.upstreams {
+    let mut upstreams = Vec::with_capacity(cfg.upstreams.len());
+    for u in &cfg.upstreams {
         upstreams.push(serde_json::json!({
             "name": u.name,
             "endpoint": u.endpoint,
             "table": store.get_table(&u.name)?,
         }));
     }
-    let (gw_ip, gw_prefix) = st.cfg.gateway4();
+    let (gw_ip, gw_prefix) = cfg.gateway4();
     Ok(Json(serde_json::json!({
-        "wg_interface": st.cfg.server.wg.interface,
+        "generation": eff.generation,
+        "wg_interface": cfg.server.wg.interface,
         "wg_address": format!("{gw_ip}/{gw_prefix}"),
         "upstream_endpoint": upstream_endpoint,
         "upstreams": upstreams,
         "default_egress": default_egress.as_str(),
         "uplink": uplink,
-        "dns_listen": st.cfg.dns_listen(),
-        "dns_upstreams": st.cfg.dns.upstreams,
-        "direct_domains": st.cfg.routing.domains_to(crate::config::EgressTarget::Direct).count(),
-        "direct_cidrs": st.cfg.routing.cidrs_to(crate::config::EgressTarget::Direct).count(),
-        "routing_rules": st.cfg.routing.rules.len(),
+        "dns_listen": cfg.dns_listen(),
+        "dns_upstreams": cfg.dns.upstreams,
+        "direct_domains": cfg.routing.domains_to(crate::config::EgressTarget::Direct).count(),
+        "direct_cidrs": cfg.routing.cidrs_to(crate::config::EgressTarget::Direct).count(),
+        "routing_rules": cfg.routing.rules.len(),
         "peers_total": peers.len(),
         "peers_enabled": peers.iter().filter(|p| p.enabled).count(),
     })))
