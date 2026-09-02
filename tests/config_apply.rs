@@ -130,6 +130,9 @@ impl Env {
 }
 
 /// The whole point: an edit is applied, and the gateway converges on it without a restart.
+///
+/// The edit is a CIDR rather than a domain, deliberately. CIDRs are compiled into the nftables
+/// steering sets and so change the plan; domains steer at the resolver and do not (see below).
 #[tokio::test]
 async fn an_applied_change_becomes_a_new_generation_the_controller_converges_on() {
     let env = env(true).await;
@@ -137,10 +140,10 @@ async fn an_applied_change_becomes_a_new_generation_the_controller_converges_on(
     let before = ctrl.status().desired_generation;
 
     let mut doc: serde_yaml::Value = serde_yaml::from_str(&env.shown()).unwrap();
-    doc["routing"]["rules"][0]["domains"]
+    doc["routing"]["rules"][0]["cidrs"]
         .as_sequence_mut()
-        .expect("domains")
-        .push("added.example".into());
+        .expect("cidrs")
+        .push("198.51.100.0/24".into());
 
     let out = config::apply(env.ctx(true), &serde_yaml::to_string(&doc).unwrap())
         .await
@@ -151,10 +154,43 @@ async fn an_applied_change_becomes_a_new_generation_the_controller_converges_on(
     assert_eq!(out.converged, Some(true), "and the controller reaches it: {}", out.detail);
     assert!(out.restart_required.is_empty(), "routing is the controller's job to adopt");
 
-    // The published view moved with it, so the Rules tab shows the rule that was just added
-    // rather than the generation it replaced.
+    // The published view moved with it, so the Rules tab shows what was just added rather than
+    // the generation it replaced.
     let eff = env.rules.current();
     assert_eq!(eff.generation, before + 1);
+    assert!(eff.config.routing.rules[0].cidrs.iter().any(|c| c == "198.51.100.0/24"));
+}
+
+/// Not every configuration change is a kernel change.
+///
+/// Domains steer at the resolver: they rebuild the DNS table and never enter the plan, so the
+/// controller sees an identical desired state and correctly does nothing. Waiting for a
+/// generation it will never adopt would report a timeout for a change that took effect at once.
+#[tokio::test]
+async fn a_resolver_only_change_does_not_wait_for_a_reconciliation() {
+    let env = env(true).await;
+
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(&env.shown()).unwrap();
+    doc["routing"]["rules"][0]["domains"]
+        .as_sequence_mut()
+        .expect("domains")
+        .push("added.example".into());
+
+    let started = std::time::Instant::now();
+    let out = config::apply(env.ctx(true), &serde_yaml::to_string(&doc).unwrap())
+        .await
+        .expect("applies");
+
+    assert!(out.applied, "{out:?}");
+    assert_eq!(out.converged, None, "there was nothing for the kernel to converge on");
+    assert!(out.detail.contains("resolver steering"), "{}", out.detail);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "and it must not have waited out the convergence deadline"
+    );
+
+    // It still took effect: the steering table published with it carries the new name.
+    let eff = env.rules.current();
     assert!(eff.config.routing.rules[0].domains.iter().any(|d| d == "added.example"));
 }
 
