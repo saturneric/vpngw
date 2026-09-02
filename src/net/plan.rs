@@ -23,6 +23,8 @@ use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Context, Result};
 use ipnet::IpNet;
+use vpngw_evidence::ids::{StableIdentity, StableKey};
+use vpngw_evidence::records::RouteRecord;
 
 use crate::config::{Config, EgressTarget, TABLE_MAIN};
 use crate::net::marks::Marks;
@@ -173,6 +175,41 @@ pub struct UpstreamSpec {
     pub mtu: Option<u32>,
     pub mark: u32,
     pub table: u32,
+}
+
+impl std::fmt::Display for RouteSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "table {} dev {} ({:?})", self.table, self.oif, self.family)
+    }
+}
+
+impl RouteSpec {
+    /// This route as evidence.
+    pub fn record(&self) -> RouteRecord {
+        RouteRecord {
+            table: self.table,
+            oif: self.oif.clone(),
+            family: self.family.record(),
+        }
+    }
+}
+
+/// A route's identity. Delegated to the evidence record, so the daemon and the verifier cannot
+/// end up with two spellings of the same thing.
+impl StableIdentity for RouteSpec {
+    fn stable_key(&self) -> StableKey {
+        self.record().stable_key()
+    }
+}
+
+impl Family {
+    /// This family as evidence.
+    pub fn record(&self) -> vpngw_evidence::records::Family {
+        match self {
+            Family::V4 => vpngw_evidence::records::Family::V4,
+            Family::V6 => vpngw_evidence::records::Family::V6,
+        }
+    }
 }
 
 /// The complete desired state of the traffic-control plane.

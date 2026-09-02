@@ -4,6 +4,7 @@
 //! render into the kernel; [`sim`] replays that same plan to answer "where does this packet
 //! go?" without touching the kernel at all.
 
+pub mod authority;
 pub mod firewall;
 pub mod marks;
 pub mod plan;

@@ -21,6 +21,8 @@
 //! both sides of "where does this packet go" are driven by one definition.
 
 use anyhow::{Context, Result};
+use vpngw_evidence::ids::{StableIdentity, StableKey};
+use vpngw_evidence::records::{RuleRecord, SelectorRecord};
 
 use crate::config::{Config, TABLE_MAIN};
 use crate::net::marks::Marks;
@@ -50,6 +52,44 @@ pub struct PolicyRule {
     pub selector: Selector,
     pub table: u32,
     pub priority: u32,
+}
+
+impl std::fmt::Display for PolicyRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.selector {
+            Selector::FwMark(m) => {
+                write!(f, "fwmark {m:#x} -> table {} prio {}", self.table, self.priority)
+            }
+            Selector::Iif(i) => {
+                write!(f, "iif {i} -> table {} prio {}", self.table, self.priority)
+            }
+        }
+    }
+}
+
+impl PolicyRule {
+    /// This rule as evidence.
+    pub fn record(&self) -> RuleRecord {
+        RuleRecord {
+            selector: match &self.selector {
+                Selector::FwMark(m) => SelectorRecord::FwMark { mark: *m },
+                Selector::Iif(i) => SelectorRecord::Iif { iface: i.clone() },
+            },
+            table: self.table,
+            priority: self.priority,
+        }
+    }
+}
+
+/// A rule's identity for verification: what it selects on, and where it sends what it matches.
+///
+/// Delegated to the evidence record rather than written twice. The verifier compares these
+/// keys against ones an action carries, so two definitions that drifted apart would silently
+/// stop matching — and an invariant that matches nothing reports nothing.
+impl StableIdentity for PolicyRule {
+    fn stable_key(&self) -> StableKey {
+        self.record().stable_key()
+    }
 }
 
 impl PolicyRule {

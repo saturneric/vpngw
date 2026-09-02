@@ -46,7 +46,9 @@ use nftables::types::{NfChainPolicy, NfChainType, NfFamily, NfHook};
 use tracing::info;
 
 use crate::config::EgressTarget;
+use crate::net::authority::MutationAuthority;
 use crate::net::plan::{FirewallSpec, SetKind, SetSpec};
+use vpngw_evidence::control::{NftCmd, NftCmdKind, NftObject, WriteOp, WriteTarget};
 
 const FAMILY: NfFamily = NfFamily::INet;
 const TABLE: &str = "vpngw";
@@ -79,9 +81,10 @@ pub fn render(nft: &Nftables<'_>) -> String {
 /// This resets the table, so every resolver-learned set element is lost. The controller uses
 /// it only when the table is missing entirely; a policy change goes through
 /// [`apply_static_update`] instead.
-pub fn apply(fw: &FirewallSpec) -> Result<()> {
+pub fn apply(auth: &MutationAuthority, fw: &FirewallSpec) -> Result<()> {
     let nft = ruleset_objects(fw);
-    helper::apply_ruleset(&nft).map_err(|e| anyhow::anyhow!("applying nftables ruleset: {e}"))?;
+    commit(auth, &nft, WriteTarget::NftTable { name: TABLE.to_string() })
+        .map_err(|e| anyhow::anyhow!("applying nftables ruleset: {e}"))?;
     info!(uplink = %fw.uplink, "nftables ruleset applied");
     Ok(())
 }
@@ -90,9 +93,13 @@ pub fn apply(fw: &FirewallSpec) -> Result<()> {
 ///
 /// `observed_sets` names the sets currently in the table, so ones we own but no longer want
 /// can be removed; pass an empty slice to skip that.
-pub fn apply_static_update(fw: &FirewallSpec, observed_sets: &[String]) -> Result<()> {
+pub fn apply_static_update(
+    auth: &MutationAuthority,
+    fw: &FirewallSpec,
+    observed_sets: &[String],
+) -> Result<()> {
     let nft = static_update(fw, observed_sets);
-    helper::apply_ruleset(&nft)
+    commit(auth, &nft, WriteTarget::NftTable { name: TABLE.to_string() })
         .map_err(|e| anyhow::anyhow!("applying nftables policy update: {e}"))?;
     info!(uplink = %fw.uplink, "nftables static policy updated (dynamic sets preserved)");
     Ok(())
@@ -105,7 +112,12 @@ pub fn apply_static_update(fw: &FirewallSpec, observed_sets: &[String]) -> Resul
 /// Idempotent-refresh: the set carries the `timeout` flag, and re-adding an element that
 /// already exists resets its expiry. So every fresh DNS resolve of a steered domain slides
 /// its IPs' lifetime forward by another `ttl` — an IP the client keeps resolving never lapses.
-pub fn add_domain_ips(target: &EgressTarget, ips: &[IpAddr], ttl: Duration) -> Result<()> {
+pub fn add_domain_ips(
+    auth: &MutationAuthority,
+    target: &EgressTarget,
+    ips: &[IpAddr],
+    ttl: Duration,
+) -> Result<()> {
     let (set4, set6) = domain_set_names(target);
     let secs = ttl.as_secs().max(1) as u32;
     // Normalise here too, not just at the resolver: a mapped address in the v6 set is dead
@@ -113,17 +125,47 @@ pub fn add_domain_ips(target: &EgressTarget, ips: &[IpAddr], ttl: Duration) -> R
     let ips: Vec<IpAddr> = ips.iter().map(|ip| crate::dns::server::normalize(*ip)).collect();
     let (v4, v6): (Vec<&IpAddr>, Vec<&IpAddr>) = ips.iter().partition(|ip| ip.is_ipv4());
     let mut objs: Vec<NfObject> = Vec::new();
+    let mut touched: Vec<(String, usize)> = Vec::new();
     if !v4.is_empty() {
-        objs.push(add(NfListObject::Element(element(set4, &v4, secs))));
+        objs.push(add(NfListObject::Element(element(set4.clone(), &v4, secs))));
+        touched.push((set4, v4.len()));
     }
     if !v6.is_empty() {
-        objs.push(add(NfListObject::Element(element(set6, &v6, secs))));
+        objs.push(add(NfListObject::Element(element(set6.clone(), &v6, secs))));
+        touched.push((set6, v6.len()));
     }
     if objs.is_empty() {
         return Ok(());
     }
+    // Recorded as element writes on named sets, which is the whole of the resolver's authority:
+    // it may add to a set, and it may not create, flush or remove one.
+    for (set, count) in touched {
+        auth.record(
+            WriteOp::NftApply {
+                cmds: vec![NftCmd {
+                    cmd: NftCmdKind::Add,
+                    object: NftObject::Element,
+                    name: set.clone(),
+                }],
+            },
+            WriteTarget::NftSetElements { table: TABLE.to_string(), set, count },
+        )?;
+    }
     let nft = Nftables { objects: Cow::Owned(objs) };
+    // Not routed through `commit`: the per-set element writes recorded above are a tighter
+    // description than a transaction summary, and they are what confines the resolver's
+    // authority to adding elements rather than touching sets.
+    #[allow(clippy::disallowed_methods)]
     helper::apply_ruleset(&nft).map_err(|e| anyhow::anyhow!("adding domain set elements: {e}"))
+}
+
+/// A label for the dynamic sets a steered answer writes into, for recording authority.
+///
+/// One label covers the v4/v6 pair, which is what the resolver's authority is scoped to: a
+/// steered answer may add elements to that egress's own sets and to nothing else.
+pub fn domain_set_label(target: &EgressTarget) -> String {
+    let (v4, v6) = domain_set_names(target);
+    format!("{v4}+{v6}")
 }
 
 /// The `(v4, v6)` dynamic (resolver-populated) set names for a domain-based egress.
@@ -135,14 +177,87 @@ fn domain_set_names(target: &EgressTarget) -> (String, String) {
 }
 
 /// Remove our `inet vpngw` table (best-effort teardown).
-pub fn teardown() -> Result<()> {
+pub fn teardown(auth: &MutationAuthority) -> Result<()> {
     // `add` then `delete` so the delete never errors on an absent table.
     let objs = vec![
         add(NfListObject::Table(table())),
         del(NfListObject::Table(table())),
     ];
     let nft = Nftables { objects: Cow::Owned(objs) };
-    helper::apply_ruleset(&nft).map_err(|e| anyhow::anyhow!("deleting nftables table: {e}"))
+    commit(auth, &nft, WriteTarget::NftTable { name: TABLE.to_string() })
+        .map_err(|e| anyhow::anyhow!("deleting nftables table: {e}"))
+}
+
+/// The one place an nftables transaction reaches the kernel.
+///
+/// Records what the transaction will do, then does it. Summarizing the command list rather
+/// than the whole ruleset is what makes `INV-ACTION-MINIMALITY` and
+/// `INV-DYNAMIC-STATE-PRESERVED` checkable from evidence: "this policy refresh deleted the
+/// table" and "this policy refresh flushed a resolver set" are visible as commands, without a
+/// verifier having to interpret nftables JSON.
+fn commit(auth: &MutationAuthority, nft: &Nftables<'_>, target: WriteTarget) -> Result<()> {
+    auth.record(WriteOp::NftApply { cmds: summarize(nft) }, target)?;
+    // The one door for a whole nftables transaction; the write is now on the record.
+    #[allow(clippy::disallowed_methods)]
+    helper::apply_ruleset(nft).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Describe an nftables transaction command by command.
+fn summarize(nft: &Nftables<'_>) -> Vec<NftCmd> {
+    let mut out = Vec::new();
+    for obj in nft.objects.iter() {
+        let NfObject::CmdObject(cmd) = obj else { continue };
+        let (kind, object, name) = match cmd {
+            NfCmd::Add(o) => (NftCmdKind::Add, list_object(o), list_name(o)),
+            NfCmd::Delete(o) => (NftCmdKind::Delete, list_object(o), list_name(o)),
+            NfCmd::Flush(o) => (NftCmdKind::Flush, flush_object(o), flush_name(o)),
+            _ => continue,
+        };
+        out.push(NftCmd { cmd: kind, object, name });
+    }
+    out
+}
+
+fn list_object(o: &NfListObject<'_>) -> NftObject {
+    match o {
+        NfListObject::Table(_) => NftObject::Table,
+        NfListObject::Chain(_) => NftObject::Chain,
+        NfListObject::Set(_) => NftObject::Set,
+        NfListObject::Element(_) => NftObject::Element,
+        NfListObject::Rule(_) => NftObject::Rule,
+        NfListObject::Counter(_) => NftObject::Counter,
+        _ => NftObject::Rule,
+    }
+}
+
+fn list_name(o: &NfListObject<'_>) -> String {
+    match o {
+        NfListObject::Table(t) => t.name.to_string(),
+        NfListObject::Chain(c) => c.name.to_string(),
+        NfListObject::Set(s) => s.name.to_string(),
+        NfListObject::Element(e) => e.name.to_string(),
+        NfListObject::Rule(r) => r.chain.to_string(),
+        NfListObject::Counter(c) => c.name.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn flush_object(o: &FlushObject<'_>) -> NftObject {
+    match o {
+        FlushObject::Table(_) => NftObject::Table,
+        FlushObject::Chain(_) => NftObject::Chain,
+        FlushObject::Set(_) => NftObject::Set,
+        _ => NftObject::Rule,
+    }
+}
+
+fn flush_name(o: &FlushObject<'_>) -> String {
+    match o {
+        FlushObject::Table(t) => t.name.to_string(),
+        FlushObject::Chain(c) => c.name.to_string(),
+        FlushObject::Set(s) => s.name.to_string(),
+        _ => String::new(),
+    }
 }
 
 /// Render the complete `inet vpngw` table from the desired firewall state.
@@ -940,6 +1055,11 @@ mod tests {
     fn add_domain_ips_empty_is_noop() {
         // No IPs → nothing applied, and crucially no `nft` call, so this passes without a
         // kernel.
-        assert!(add_domain_ips(&EgressTarget::Direct, &[], Duration::from_secs(60)).is_ok());
+        let auth = MutationAuthority::harness(std::sync::Arc::new(
+            vpngw_evidence::sink::NoopSink,
+        ));
+        assert!(
+            add_domain_ips(&auth, &EgressTarget::Direct, &[], Duration::from_secs(60)).is_ok()
+        );
     }
 }
