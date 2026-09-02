@@ -556,7 +556,10 @@ fn a_damaged_fixture_is_never_graded_on_the_merits() {
     let meta = tmp.path().join("meta.json");
     let mut v: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&meta).expect("meta")).expect("json");
-    v["schema_version"] = serde_json::json!(2);
+    // A version no build has ever written. It has to be one that is genuinely unsupported:
+    // when v2 arrived, a test pinned to "2" stopped testing a version mismatch and started
+    // asserting that a supported version is rejected.
+    v["schema_version"] = serde_json::json!(9999);
     std::fs::write(&meta, serde_json::to_vec(&v).expect("out")).expect("write");
     let report = verify_bundle(tmp.path());
     assert_eq!(report.outcome, Outcome::InvalidEvidence);
@@ -566,7 +569,7 @@ fn a_damaged_fixture_is_never_graded_on_the_merits() {
     );
     assert!(matches!(
         LoadedRun::load(tmp.path()),
-        Err(EvidenceError::UnsupportedSchema { found: 2, .. })
+        Err(EvidenceError::UnsupportedSchema { found: 9999, .. })
     ));
 }
 

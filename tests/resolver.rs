@@ -32,19 +32,26 @@ use vpngw::trace::Tracker;
 
 #[derive(Default)]
 struct Recorder {
+    /// Host as well as egress: the name is what makes a re-seed able to tell whether an address
+    /// is still justified, so it is worth asserting the resolver actually passes it.
     calls: Mutex<Vec<(String, Vec<IpAddr>, Duration)>>,
+    hosts: Mutex<Vec<String>>,
 }
 
 /// Newtype so the trait impl is local to this crate.
 struct RecSink(Arc<Recorder>);
 
 impl EgressSink for RecSink {
-    fn steer(&self, target: &EgressTarget, ips: &[IpAddr], ttl: Duration) {
+    fn steer(&self, host: &str, target: &EgressTarget, ips: &[IpAddr], ttl: Duration) {
+        self.0.hosts.lock().unwrap().push(host.to_string());
         self.0.calls.lock().unwrap().push((target.as_str().to_string(), ips.to_vec(), ttl));
     }
 }
 
 impl Recorder {
+    fn hosts(&self) -> Vec<String> {
+        self.hosts.lock().unwrap().clone()
+    }
     fn calls(&self) -> Vec<(String, Vec<IpAddr>, Duration)> {
         self.calls.lock().unwrap().clone()
     }
@@ -205,6 +212,11 @@ async fn a_direct_domain_answer_is_steered_direct() {
     let (egress, ips, _ttl) = rec.only();
     assert_eq!(egress, "direct");
     assert_eq!(ips, vec![IpAddr::from([93, 184, 216, 34])]);
+
+    // The name travels with the answer. A kernel set element is an address and a timeout with
+    // no idea which name put it there, so without this a re-seed after a firewall rebuild
+    // cannot tell whether an address is still justified by some other live name.
+    assert_eq!(rec.hosts(), vec!["example.test".to_string()]);
 }
 
 #[tokio::test]

@@ -33,7 +33,17 @@ async fn app(cfg: Config) -> (axum::Router, String, tempfile::TempDir) {
     let store = Arc::new(tokio::sync::Mutex::new(Store::open(&cfg.state_dir).unwrap()));
     let token = store.lock().await.api_token(&cfg).unwrap().expect("auto token");
     let meter = meter::spawn(cfg.clone());
-    let state = AppState::new(cfg, store, Tracker::new(), meter, None).await.unwrap();
+    let state = AppState::new(
+        cfg,
+        store,
+        Tracker::new(),
+        meter,
+        None,
+        None,
+        std::sync::Arc::new(vpngw::controller::events::EventRing::new()),
+    )
+    .await
+    .unwrap();
     (router(state), token, dir)
 }
 
@@ -70,6 +80,8 @@ const READ_ENDPOINTS: &[&str] = &[
     "/api/connections",
     "/api/traffic",
     "/api/controller",
+    "/api/evidence",
+    "/api/controller/events",
 ];
 
 // --- authentication -----------------------------------------------------------
@@ -312,6 +324,17 @@ async fn status_reports_the_configured_egresses() {
     assert_eq!(status["default_egress"], "airvpn");
     assert_eq!(status["wg_interface"], "wg0");
     assert!(status["upstreams"].as_array().is_some_and(|u| !u.is_empty()));
+}
+
+/// Mirrors the controller endpoint's convention: a daemon that is not recording says so in the
+/// same shape, rather than returning an empty object a client has to guess about.
+#[tokio::test]
+async fn the_evidence_endpoint_reports_disabled_when_not_recording() {
+    let (app, token, _dir) = app(example()).await;
+    let res = app.oneshot(get("/api/evidence", Some(&token))).await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
+    assert_eq!(body["phase"], "disabled");
+    assert!(body["detail"].as_str().is_some_and(|d| d.contains("evidence-root")));
 }
 
 #[tokio::test]

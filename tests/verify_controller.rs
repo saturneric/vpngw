@@ -61,6 +61,7 @@ async fn run(
                 harness_rev: "verify_controller".into(),
                 host: HostInfo { kernel: "n/a".into(), hostname: "test".into() },
                 stream: "main".into(),
+        segment: None,
             },
         )
         .expect("start bundle"),

@@ -279,6 +279,7 @@ pub async fn run_case(
                 harness_rev: "controller_matrix".into(),
                 host: HostInfo { kernel: "n/a".into(), hostname: "matrix".into() },
                 stream: "main".into(),
+        segment: None,
             },
         )
         .expect("start bundle"),
