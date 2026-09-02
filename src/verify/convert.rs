@@ -210,8 +210,10 @@ pub fn snapshot(s: &KernelSnapshot, taken_monotonic_ns: u64) -> SnapshotRecord {
             .map(|u| UpstreamStateRecord {
                 name: u.name.clone(),
                 present: u.present,
+                private_key_matches: Some(u.private_key_matches),
                 addrs: u.addrs.iter().map(|n| cidr(*n)).collect(),
                 peer_public_key: u.peer_public_key.clone(),
+                preshared_key: Some(u.preshared_key),
                 endpoint: u.endpoint.map(|e| e.to_string()),
                 handshake_age_secs: u.handshake_age.map(|d| d.as_secs()),
                 tx_bytes: u.tx_bytes,

@@ -227,8 +227,10 @@ pub fn converged_snapshot(plan: &PlanRecord) -> SnapshotRecord {
             .map(|u| UpstreamStateRecord {
                 name: u.name.clone(),
                 present: true,
+                private_key_matches: Some(true),
                 addrs: u.addrs.iter().copied().collect(),
                 peer_public_key: Some(u.peer_public_key.clone()),
+                preshared_key: Some(u.preshared_key),
                 endpoint: Some("198.51.100.7:51820".into()),
                 handshake_age_secs: Some(5),
                 tx_bytes: 1024,

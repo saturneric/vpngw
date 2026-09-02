@@ -439,7 +439,17 @@ impl PolicyPlan {
                 private_key: crate::config::key_material(&up.private_key)
                     .with_context(|| format!("upstream {:?} private_key", up.name))?,
                 peer_public_key: up.peer_public_key.clone(),
-                preshared_key: up.preshared_key.as_ref().map(|s| s.as_str().to_string()),
+                // An empty string is *no* pre-shared key, not a key that happens to be empty.
+                // `preshared_key: ""` is how the shipped example config spells "this provider
+                // does not use one", and carried through as `Some("")` it made `parse_key`
+                // fail: `RestoreUpstream` errored on every pass, the upstream never came up,
+                // the run never converged and the daemon refused to start — from the config
+                // file the README tells people to copy.
+                preshared_key: up
+                    .preshared_key
+                    .as_ref()
+                    .map(|s| s.as_str().trim().to_string())
+                    .filter(|s| !s.is_empty()),
                 endpoint: up.endpoint.clone(),
                 keepalive: up.persistent_keepalive,
                 addrs: ua,
@@ -505,18 +515,64 @@ impl PolicyPlan {
 /// unparseable entry here means one of those guards was bypassed — fail rather than emit a
 /// set element `nft` will reject, which would take the whole ruleset (kill-switch included)
 /// down with it.
+/// Split a target's CIDRs by family, in the exact form the kernel will hold them.
+///
+/// **Truncated to the network address, and deduplicated afterwards.** nftables stores an
+/// interval-set element as a range, so `10.0.0.1/8` goes in and `10.0.0.0/8` comes back; the
+/// plan holding the un-truncated prefix meant `static_sets` never equalled what was written.
+/// That is the whole nft-set-ordering failure again in a different collection: firewall
+/// permanently stale, `UpdateStaticFirewallPolicy` rewriting exactly what was already there
+/// every pass, the generation never converging, and therefore no `wg0` at all. A prefix with
+/// host bits set is an ordinary typo (`192.168.1.1/24` for a LAN), and `.srs` rule-sets fetched
+/// from the network are not ours to police, so the plan normalises rather than rejects.
+///
+/// Truncation loses nothing: matching is `IpNet::contains`, which masks anyway. It can however
+/// make two entries collide, so the result is deduplicated — writing one element twice is an
+/// error to nft, not a no-op.
 fn split_cidrs(cfg: &Config, target: &EgressTarget) -> Result<(Vec<IpNet>, Vec<IpNet>)> {
     let (mut v4, mut v6) = (Vec::new(), Vec::new());
     for c in cfg.routing.cidrs_to(target.clone()) {
         let net: IpNet = c
             .parse()
             .with_context(|| format!("routing rule to {:?} has invalid cidr {c:?}", target.as_str()))?;
+        let net = net.trunc();
         match net {
             IpNet::V4(_) => v4.push(net),
             IpNet::V6(_) => v6.push(net),
         }
     }
-    Ok((v4, v6))
+    Ok((flatten(v4), flatten(v6)))
+}
+
+/// Drop every prefix another prefix in the same set already covers.
+///
+/// nftables stores an interval set as ranges and **refuses** two that overlap:
+/// `add element … { 192.168.0.0/16, 192.168.1.0/24 }` is `Error: conflicting intervals
+/// specified`, and it fails the whole transaction — which for `RestoreFirewallTable` means the
+/// kill-switch does not go in, and with the firewall phase leading the ordering, nothing else
+/// does either. The daemon stops with nothing programmed, which is the safe outcome and a
+/// terrible one to debug.
+///
+/// Merging is the right answer rather than rejecting at load, because the offending list is
+/// usually not the operator's: a `.srs` rule-set fetched from the network is merged into its
+/// routing rule at startup and again on every refresh, long after `validate()` ran, and lists
+/// like those routinely carry a prefix inside another. Dropping the contained one changes
+/// nothing about which packets match — `IpNet::contains` is the only question ever asked of
+/// these — and it is precisely what nft's own auto-merge would do.
+///
+/// Prefix ranges are laminar: two of them are nested or disjoint, never partially overlapping.
+/// So after sorting by (network, prefix length) the only possible container of an element is
+/// the last one kept, and one pass is exact.
+fn flatten(mut nets: Vec<IpNet>) -> Vec<IpNet> {
+    nets.sort_by_key(|n| (n.network(), n.prefix_len()));
+    let mut out: Vec<IpNet> = Vec::with_capacity(nets.len());
+    for n in nets {
+        if out.last().is_some_and(|k| k.contains(&n)) {
+            continue;
+        }
+        out.push(n);
+    }
+    out
 }
 
 fn fam_suffix(f: Family) -> &'static str {
@@ -549,7 +605,15 @@ fn peer_spec(p: &Peer) -> Option<PeerSpec> {
     }
     Some(PeerSpec {
         public_key: p.public_key.clone(),
-        preshared_key: p.preshared_key.clone(),
+        // Same normalisation as an upstream's: an empty string is no key, not a key that
+        // happens to be empty. The daemon generates a peer's PSK so this cannot arise from the
+        // API, but a hand-edited or migrated `state.db` can supply one, and `parse_key("")`
+        // fails — which would make `AddPeer` error on every pass and the run never converge.
+        preshared_key: p
+            .preshared_key
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         allowed_ips: allowed,
     })
 }

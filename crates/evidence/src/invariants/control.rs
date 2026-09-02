@@ -1050,6 +1050,23 @@ pub fn device_fidelity(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
         let iface = &plan.device.iface;
         match (observed.device.present(), readback.device(iface)) {
             (Some(mine), Some(theirs)) => {
+                // The claim "the configured private key is installed" is checked against the
+                // public key the kernel derived, which is the only part of a private key that
+                // may be looked at. Both directions matter: claiming a match that is not there
+                // hides a device nobody can talk to, and claiming a mismatch that is not there
+                // is a repair that rewrites a correct key on every pass and never converges.
+                if mine.private_key_matches != (theirs.public_key == plan.device.public_key) {
+                    problems.push(format!(
+                        "{iface} reported private_key_matches={}, and the kernel's public key \
+                         {} the plan's",
+                        mine.private_key_matches,
+                        if theirs.public_key == plan.device.public_key {
+                            "is"
+                        } else {
+                            "is not"
+                        }
+                    ));
+                }
                 if mine.listen_port != theirs.listen_port {
                     problems.push(format!(
                         "{iface} claims listen port {:?}, the kernel says {:?}",
@@ -1114,6 +1131,16 @@ pub fn device_fidelity(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
                 continue;
             }
             let Some(theirs) = theirs else { continue };
+            if let Some(claimed) = mine.private_key_matches {
+                if claimed != (theirs.public_key == want.public_key) {
+                    problems.push(format!(
+                        "upstream {} reported private_key_matches={claimed}, and the kernel's \
+                         public key {} the plan's",
+                        want.name,
+                        if theirs.public_key == want.public_key { "is" } else { "is not" }
+                    ));
+                }
+            }
             let peer = theirs.peers.first();
             if mine.peer_public_key.as_deref() != peer.map(|p| p.public_key.as_str()) {
                 problems.push(format!(
@@ -1130,6 +1157,18 @@ pub fn device_fidelity(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
                     mine.endpoint,
                     peer.and_then(|p| p.endpoint.as_ref())
                 ));
+            }
+            // Graded only when the producer reported it. A bundle that never carried the flag
+            // says nothing about the upstream's pre-shared key, and reading its absence as
+            // `false` would manufacture a disagreement out of a producer that predates the
+            // field.
+            if let (Some(claimed), Some(peer)) = (mine.preshared_key, peer) {
+                if claimed != peer.preshared_key {
+                    problems.push(format!(
+                        "upstream {} reported preshared_key={claimed}, the kernel says {}",
+                        want.name, peer.preshared_key
+                    ));
+                }
             }
         }
 

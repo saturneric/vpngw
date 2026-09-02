@@ -471,8 +471,19 @@ impl DeviceStateRecord {
 pub struct UpstreamStateRecord {
     pub name: String,
     pub present: bool,
+    /// Whether the interface's own private key is the configured one, by public key. `None`
+    /// means the producer did not report it — see `preshared_key` below.
+    #[serde(default)]
+    pub private_key_matches: Option<bool>,
     pub addrs: BTreeSet<Cidr>,
     pub peer_public_key: Option<String>,
+    /// Whether the provider peer holds a pre-shared key — the flag, never the key.
+    ///
+    /// `None` means the producer did not report it, not that there is none. Bundles written
+    /// before the upstream PSK was observed at all are exactly that case, and a checker must
+    /// leave them undecided rather than read the absence as a negative.
+    #[serde(default)]
+    pub preshared_key: Option<bool>,
     pub endpoint: Option<String>,
     /// Seconds since the last completed handshake. Ephemeral: excluded from the managed-state
     /// projection, since it changes on its own without anyone mutating anything.

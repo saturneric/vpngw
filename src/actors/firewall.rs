@@ -7,8 +7,10 @@
 //! of nftables constructs this daemon understands is explicit and closed: adding one to the
 //! renderer without teaching the mapper about it breaks the build's tests, not production.
 
+use std::collections::BTreeSet;
+
 use anyhow::Result;
-use nftables::expr::{Expression, NamedExpression};
+use nftables::expr::{Expression, NamedExpression, Payload};
 use nftables::helper;
 use nftables::schema::{NfListObject, NfObject, Nftables};
 use nftables::stmt::Statement;
@@ -40,6 +42,9 @@ pub async fn observe(_plan: &PolicyPlan) -> FirewallState {
 pub fn classify(rs: &Nftables<'_>) -> FirewallState {
     let mut present = FirewallPresent::default();
     let mut saw_table = false;
+    // The DNS interception is one policy realised as two kernel rules, so it is accumulated
+    // here and collapsed into the flag only once the whole ruleset has been read.
+    let mut dns_protos: BTreeSet<String> = BTreeSet::new();
 
     for obj in rs.objects.iter() {
         // The kernel reports state as list objects; a rendered ruleset wraps them in commands.
@@ -81,7 +86,7 @@ pub fn classify(rs: &Nftables<'_>) -> FirewallState {
                 }
             }
             NfListObject::Rule(r) if r.table == TABLE => {
-                classify_rule(r.chain.as_ref(), &r.expr, &mut present);
+                classify_rule(r.chain.as_ref(), &r.expr, &mut present, &mut dns_protos);
             }
             other => {
                 if in_our_table(other) {
@@ -90,6 +95,23 @@ pub fn classify(rs: &Nftables<'_>) -> FirewallState {
             }
         }
     }
+
+    // Both, never either. The redirect is two rules — one for udp, one for tcp — and a flag
+    // set by whichever came first meant a ruleset missing the tcp half read as fully
+    // intercepting. Nothing would ever repair it, and TCP DNS would leave the gateway through
+    // the ordinary steering plane instead of the resolver: no query log, no filtering, and
+    // `direct_domains` never learning the address it was supposed to steer, so those domains
+    // quietly go through the tunnel. Not a leak — the kill-switch still holds — but the policy
+    // silently stops being the policy, with the controller reporting converged. Same shape as
+    // a half-removed v4/v6 `ip rule` pair, which is the other place one logical object is two
+    // kernel objects.
+    present.dns_redirect = ["udp", "tcp"].iter().all(|p| dns_protos.contains(*p));
+
+    // Sorted, because this list is *identity*, not just text: the drift a foreign object
+    // produces is keyed on the joined names, and a set of objects reported in two orders would
+    // be two different problems across two passes — which is exactly what makes "did it go
+    // away?" a set difference rather than a guess.
+    present.unknown_objects.sort();
 
     if saw_table || !present.chains.is_empty() {
         FirewallState::Present(Box::new(present))
@@ -113,7 +135,12 @@ fn in_our_table(o: &NfListObject<'_>) -> bool {
 }
 
 /// Recognise the handful of rule shapes this daemon emits, and record anything else.
-fn classify_rule(chain: &str, exprs: &[Statement<'_>], out: &mut FirewallPresent) {
+fn classify_rule(
+    chain: &str,
+    exprs: &[Statement<'_>],
+    out: &mut FirewallPresent,
+    dns_protos: &mut BTreeSet<String>,
+) {
     match chain {
         "premark" => {
             if let Some(marks) = ct_restore_marks(exprs) {
@@ -130,13 +157,12 @@ fn classify_rule(chain: &str, exprs: &[Statement<'_>], out: &mut FirewallPresent
             Some(oif) => out.masquerade.push(oif),
             None => out.unknown_objects.push(format!("postnat rule {exprs:?}")),
         },
-        "dnsnat" => {
-            if exprs.iter().any(|e| matches!(e, Statement::Redirect(_))) {
-                out.dns_redirect = true;
-            } else {
-                out.unknown_objects.push(format!("dnsnat rule {exprs:?}"));
+        "dnsnat" => match dns_redirect_proto(exprs) {
+            Some(proto) => {
+                dns_protos.insert(proto);
             }
-        }
+            None => out.unknown_objects.push(format!("dnsnat rule {exprs:?}")),
+        },
         "killswitch" => {
             if exprs.iter().any(|e| matches!(e, Statement::Drop(_))) {
                 out.killswitch_rule = true;
@@ -148,6 +174,27 @@ fn classify_rule(chain: &str, exprs: &[Statement<'_>], out: &mut FirewallPresent
         "mssclamp" => {}
         other => out.unknown_objects.push(format!("rule in unexpected chain {other}")),
     }
+}
+
+/// `iifname X <proto> dport 53 redirect to :<port>` → which transport it intercepts.
+///
+/// The transport is read from the port match rather than from `meta l4proto`, because that is
+/// the half that says *which* port-53 traffic this rule catches.
+fn dns_redirect_proto(exprs: &[Statement<'_>]) -> Option<String> {
+    if !exprs.iter().any(|e| matches!(e, Statement::Redirect(_))) {
+        return None;
+    }
+    exprs.iter().find_map(|e| match e {
+        Statement::Match(m) => match &m.left {
+            Expression::Named(NamedExpression::Payload(Payload::PayloadField(f)))
+                if f.field == "dport" =>
+            {
+                Some(f.protocol.to_string())
+            }
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 /// `iifname X ct mark { … } meta mark set ct mark; return` → the trusted marks.

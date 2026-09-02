@@ -36,11 +36,26 @@ pub async fn observe(plan: &PolicyPlan) -> Vec<UpstreamState> {
             d.peers.iter().find(|p| p.config.public_key.to_base64() == up.peer_public_key)
         });
         let now = std::time::SystemTime::now();
+        // Identity, not bytes: WireGuard clamps a private key when it accepts one, so the
+        // 32 bytes read back are generally not the 32 written. The public key is unchanged by
+        // clamping and is what identifies the interface. Same comparison the device actor
+        // makes, for the same reason.
+        let want_public = Key::from_base64(&up.private_key).ok().map(|k| k.get_public());
+        let private_key_matches = match (device.as_ref().and_then(|d| d.private_key.as_ref()), &want_public) {
+            (Some(have), Some(want)) => &have.get_public() == want,
+            _ => false,
+        };
         out.push(UpstreamState {
             name: up.name.clone(),
             present: device.is_some(),
+            private_key_matches,
             addrs,
             peer_public_key: peer.map(|p| p.config.public_key.to_base64()),
+            // Presence only, and the all-zero key means absence — the same normalisation the
+            // device applies, for the same reason: the kernel reports "no PSK" as 32 zero bytes.
+            preshared_key: peer
+                .and_then(|p| p.config.preshared_key.as_ref())
+                .is_some_and(|k| k != &Key::zero()),
             endpoint: peer.and_then(|p| p.config.endpoint),
             handshake_age: peer
                 .and_then(|p| p.stats.last_handshake_time)
@@ -99,9 +114,14 @@ async fn restore(auth: &MutationAuthority, up: &UpstreamSpec) -> Result<()> {
         .set_persistent_keepalive_interval(up.keepalive)
         .add_allowed_ip("0.0.0.0".parse().unwrap(), 0)
         .add_allowed_ip("::".parse().unwrap(), 0);
-    if let Some(psk) = &up.preshared_key {
-        peer = peer.set_preshared_key(parse_key(psk)?);
-    }
+    // Stated in both directions, never merely when the plan has one. `replace_peers` makes the
+    // provider peer new here, but the kernel's rule is that an unstated key is an unchanged key,
+    // and a helper that can only ever add a PSK is the shape that left a client peer
+    // permanently unrepairable (see the device actor).
+    peer = match &up.preshared_key {
+        Some(psk) => peer.set_preshared_key(parse_key(psk)?),
+        None => peer.set_preshared_key(Key::zero()),
+    };
 
     // One transaction, two logical writes: the device's own key, and the provider peer.
     apply_update(

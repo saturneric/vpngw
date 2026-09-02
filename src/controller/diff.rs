@@ -376,11 +376,27 @@ fn diff_upstreams(plan: &PolicyPlan, seen: &KernelSnapshot, d: &mut Diff) {
             );
             continue;
         };
-        // Structural: interface, addresses and the provider peer.
-        let addrs: BTreeSet<_> = want.addrs.iter().copied().collect();
+        // Structural: interface, addresses and the provider peer — including whether that peer
+        // holds a pre-shared key. Presence is compared, not the key itself: the kernel will not
+        // hand back what it was given, and the plan's copy is a secret the snapshot must not
+        // hold. A wrong PSK is invisible from here, but an absent one where the provider
+        // requires it (or a stale one left behind where the plan dropped it) is exactly the
+        // shape that leaves a structurally perfect tunnel carrying nothing while the controller
+        // reports converged.
+        //
+        // Addresses are a *subset* test, exactly as the client device's are, and for the same
+        // reason: neither actor removes an address, so demanding equality states a desired
+        // state no repair in this program can reach. An extra address on `wgvpn0` — the one
+        // left behind when a provider reconfiguration changes the tunnel address — made the
+        // upstream permanently `UpstreamMissing`, `RestoreUpstream` re-added what was already
+        // there on every pass, and the generation never advanced again. The fake kernel could
+        // not show it, because its `RestoreUpstream` replaces the whole upstream and so is
+        // strictly more capable than the actor it stands in for.
         if !live.present
+            || !live.private_key_matches
             || live.peer_public_key.as_deref() != Some(want.peer_public_key.as_str())
-            || live.addrs != addrs
+            || !want.addrs.iter().all(|a| live.addrs.contains(a))
+            || live.preshared_key != want.preshared_key.is_some()
         {
             d.repair(
                 Drift::UpstreamMissing(want.name.clone()),

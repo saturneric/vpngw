@@ -102,6 +102,13 @@ pub enum Damage {
     Upstream,
     /// The upstream is up but has no endpoint, so it is dialling nothing.
     UpstreamEndpoint,
+    /// The tunnel interface carries a private key that is not the configured one, so the
+    /// provider cannot authenticate it. Structurally complete; carries nothing.
+    UpstreamKey,
+    /// The provider peer's pre-shared key no longer matches what the plan asks for: present
+    /// where the plan wants none, absent where it wants one. Structurally the tunnel is
+    /// perfect; it carries nothing.
+    UpstreamPsk,
     PeerMissing(String),
     PeerStale(String),
     PeerExtra(String),
@@ -132,13 +139,28 @@ impl Damage {
             | Damage::Route(_)
             | Damage::RouteWrongOif(_)
             | Damage::RouteBlackhole(_) => ActorKind::Routing,
-            Damage::Upstream | Damage::UpstreamEndpoint => ActorKind::Upstream,
+            Damage::Upstream
+            | Damage::UpstreamEndpoint
+            | Damage::UpstreamPsk
+            | Damage::UpstreamKey => ActorKind::Upstream,
             Damage::Device
             | Damage::DeviceSettings
             | Damage::PeerMissing(_)
             | Damage::PeerStale(_)
             | Damage::PeerExtra(_) => ActorKind::Device,
         }
+    }
+
+    /// Whether reconciliation is entitled to repair this at all.
+    ///
+    /// Two of these are deliberately *not* ours: a policy rule somebody else installed and an
+    /// object an operator put inside our table. Both are reported and left alone — converging
+    /// them to zero would be the bug, since reconciliation is not a licence to make the whole
+    /// machine equal our snapshot. Everything else must produce actionable drift, and a test
+    /// harness that cannot tell the two apart would let a damage nobody can see pass for a
+    /// damage nobody should touch.
+    pub fn is_ours(&self) -> bool {
+        !matches!(self, Damage::ForeignRule | Damage::UnknownObject(_))
     }
 }
 
@@ -675,6 +697,7 @@ fn apply_damage(
         Damage::Upstream => {
             if let Some(u) = state.upstreams.first_mut() {
                 u.present = false;
+                u.private_key_matches = false;
                 u.addrs.clear();
                 u.peer_public_key = None;
                 u.endpoint = None;
@@ -683,6 +706,16 @@ fn apply_damage(
         Damage::UpstreamEndpoint => {
             if let Some(u) = state.upstreams.first_mut() {
                 u.endpoint = None;
+            }
+        }
+        Damage::UpstreamPsk => {
+            if let Some(u) = state.upstreams.first_mut() {
+                u.preshared_key = !u.preshared_key;
+            }
+        }
+        Damage::UpstreamKey => {
+            if let Some(u) = state.upstreams.first_mut() {
+                u.private_key_matches = false;
             }
         }
         Damage::PeerMissing(pk) => {
@@ -807,13 +840,25 @@ fn apply(
         Action::AddDefaultRoute(r) => {
             tables.insert((r.table, r.family), RouteEntry::Dev(r.oif.clone()));
         }
-        Action::RestoreUpstream(name) | Action::RedialUpstream(name) => {
+        Action::RestoreUpstream(name) => {
             let fresh = converged_snapshot(plan);
             if let Some(want) = fresh.upstreams.iter().find(|u| &u.name == name) {
                 match state.upstreams.iter_mut().find(|u| &u.name == name) {
                     Some(slot) => *slot = want.clone(),
                     None => state.upstreams.push(want.clone()),
                 }
+            }
+        }
+        // Only the endpoint, which is all the real actor writes: it pushes an endpoint and a
+        // keepalive onto the peer that is already there, and deliberately leaves keys and
+        // allowed-ips alone. A fake that rebuilt the whole upstream here would make a redial
+        // look like it repaired damage it cannot touch, which is precisely the kind of
+        // fictitious repair these tests exist to refuse.
+        Action::RedialUpstream(name) => {
+            let fresh = converged_snapshot(plan);
+            let want = fresh.upstreams.iter().find(|u| &u.name == name).and_then(|u| u.endpoint);
+            if let Some(slot) = state.upstreams.iter_mut().find(|u| &u.name == name) {
+                slot.endpoint = want;
             }
         }
         Action::RestoreDevice => {
@@ -930,8 +975,10 @@ pub fn converged_snapshot(plan: &PolicyPlan) -> KernelSnapshot {
             .map(|u| UpstreamState {
                 name: u.name.clone(),
                 present: true,
+                private_key_matches: true,
                 addrs: u.addrs.iter().copied().collect(),
                 peer_public_key: Some(u.peer_public_key.clone()),
+                preshared_key: u.preshared_key.is_some(),
                 endpoint: Some("198.51.100.7:51820".parse().expect("endpoint")),
                 handshake_age: Some(Duration::from_secs(5)),
                 tx_bytes: 1024,

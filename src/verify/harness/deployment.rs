@@ -378,11 +378,26 @@ pub enum Damage {
     /// missing. Here there genuinely is one, so it is drift, and the repair has to put the
     /// zeros back rather than leaving the tunnel keyed differently at the two ends.
     ///
-    /// On a *client* peer, because that is where the desired state says anything about a PSK.
-    /// An upstream's `preshared_key` is in the plan but is never observed or compared — see
-    /// `diff_upstream`, which checks presence, peer key, addresses and whether an endpoint
-    /// exists, and nothing else — so damaging one there proves only that nobody is looking.
+    /// On a *client* peer. [`Damage::UpstreamPsk`] is the same question asked of the tunnel.
     Psk,
+    /// Put a pre-shared key on the *provider* peer that the plan does not ask for.
+    ///
+    /// The failure this pins is silent in a way the client-side one is not: keyed differently
+    /// at the two ends, the tunnel is structurally perfect — right interface, right peer, right
+    /// addresses, an endpoint — and carries nothing at all, while the controller reports
+    /// converged. It went unnoticed for exactly as long as `diff_upstream` compared everything
+    /// about the provider peer except this. The repair is `RestoreUpstream`, since a redial
+    /// writes an endpoint and cannot change a key.
+    UpstreamPsk,
+    /// Replace the *upstream* interface's own private key with a different one.
+    ///
+    /// [`Damage::PrivateKey`] asks this of `wg0`, where the comparison has always existed.
+    /// Here it had not: the tunnel's own identity was never observed at all, so an interface
+    /// the provider cannot authenticate looked converged. The clamping argument applies just
+    /// as it does for the device — the bytes read back are not the bytes written — so the
+    /// comparison goes through the public key, and this proves a genuinely different key is
+    /// still noticed.
+    UpstreamKey,
 }
 
 impl Damage {
@@ -394,6 +409,8 @@ impl Damage {
             "endpoint" => Some(Damage::Endpoint),
             "private-key" => Some(Damage::PrivateKey),
             "psk" => Some(Damage::Psk),
+            "upstream-psk" => Some(Damage::UpstreamPsk),
+            "upstream-key" => Some(Damage::UpstreamKey),
             _ => None,
         }
     }
@@ -406,7 +423,7 @@ impl Damage {
             // The link and the route that pointed at it both go.
             Damage::Upstream => vec![A::Upstream, A::Routing],
             Damage::Psk => vec![A::Device],
-            Damage::Endpoint => vec![A::Upstream],
+            Damage::Endpoint | Damage::UpstreamPsk | Damage::UpstreamKey => vec![A::Upstream],
         }
     }
 
@@ -420,6 +437,10 @@ impl Damage {
             Damage::Endpoint => format!("wg set {up} peer <provider> endpoint 192.0.2.1:9"),
             Damage::PrivateKey => format!("wg set {wg} private-key <a different key>"),
             Damage::Psk => format!("wg set {wg} peer <client> preshared-key <one nobody has>"),
+            Damage::UpstreamPsk => {
+                format!("wg set {up} peer <provider> preshared-key <one the provider lacks>")
+            }
+            Damage::UpstreamKey => format!("wg set {up} private-key <a different key>"),
         }
     }
 
@@ -457,6 +478,23 @@ impl Damage {
                 sh(&format!(
                     "ip netns exec {NS_GW} wg set {wg} peer {} preshared-key {path}",
                     peer.public_key
+                ))
+                .map(|_| ())
+            }
+            Damage::UpstreamKey => {
+                let other = KeyPair::generate();
+                let path = tmp_file("vpngw-e2e-up-other.key", &other.private)?;
+                sh(&format!("ip netns exec {NS_GW} wg set {} private-key {path}", up.iface))
+                    .map(|_| ())
+            }
+            Damage::UpstreamPsk => {
+                let path = tmp_file(
+                    "vpngw-e2e-up-psk.key",
+                    "dXBza3Vwc2t1cHNrdXBza3Vwc2t1cHNrdXBza3Vwc2s=",
+                )?;
+                sh(&format!(
+                    "ip netns exec {NS_GW} wg set {} peer {} preshared-key {path}",
+                    up.iface, up.peer_public_key
                 ))
                 .map(|_| ())
             }

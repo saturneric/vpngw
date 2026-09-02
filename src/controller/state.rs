@@ -116,9 +116,16 @@ impl WireGuardState {
 pub struct UpstreamState {
     pub name: String,
     pub present: bool,
+    /// Whether the interface's own private key is the one the plan configures, compared
+    /// through the public key it derives — never through the stored bytes, which the kernel
+    /// clamps. `wg0` has always been checked this way; the tunnel had nobody looking at all.
+    pub private_key_matches: bool,
     pub addrs: BTreeSet<IpNet>,
     /// The configured provider peer, if the kernel has one with the expected public key.
     pub peer_public_key: Option<String>,
+    /// Whether that peer holds a pre-shared key. The flag, never the key: a tunnel's secret has
+    /// no business in observed state, and presence is the whole of what the diff can act on.
+    pub preshared_key: bool,
     /// The endpoint the kernel is currently dialling.
     pub endpoint: Option<std::net::SocketAddr>,
     /// Time since the last completed handshake, if there has ever been one.
