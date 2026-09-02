@@ -39,11 +39,56 @@ impl Build {
         Self::with_plan(dir, scenario, sample_plan())
     }
 
+    /// Start a run that claims to have come off a real kernel.
+    ///
+    /// Only the provenance is real; the events are still hand-built. That is the point: the
+    /// fidelity/consistency split is decided by what `meta.json` says produced the run, so both
+    /// halves of it need a bundle that makes each claim.
+    pub fn real(dir: &Path, scenario: &str) -> Build {
+        Self::with_source(
+            dir,
+            scenario,
+            sample_plan(),
+            EvidenceSource::RealKernel {
+                kernel_release: "test".into(),
+                netns: Some("gateway".into()),
+            },
+        )
+    }
+
     pub fn with_plan(dir: &Path, scenario: &str, plan: PlanRecord) -> Build {
         let b = EvidenceBuilder::start(dir, scenario).expect("start bundle");
         b.plan(&plan).expect("record plan");
         let generation = plan.generation;
         Build { b, plan, generation, pass: 0, next_flow: 0 }
+    }
+
+    pub fn with_source(
+        dir: &Path,
+        scenario: &str,
+        plan: PlanRecord,
+        source: EvidenceSource,
+    ) -> Build {
+        let b = EvidenceBuilder::start_as(dir, scenario, source).expect("start bundle");
+        b.plan(&plan).expect("record plan");
+        let generation = plan.generation;
+        Build { b, plan, generation, pass: 0, next_flow: 0 }
+    }
+
+    /// Record an independent read of the kernel alongside a snapshot.
+    pub fn readback(&self, corroborates: SnapshotId, doc: &vpngw_evidence::records::ReadbackDoc) {
+        let bytes = serde_json::to_vec(doc).expect("readback");
+        let art = self
+            .b
+            .writer()
+            .artifact(&format!("artifacts/ip-rule-route-{corroborates}.json"), &bytes)
+            .expect("write readback");
+        self.emit(Event::ReadbackRecorded(ReadbackRecorded {
+            name: "ip-rule-route".into(),
+            path: art.path,
+            sha256: art.sha256,
+            corroborates: Some(corroborates),
+        }));
     }
 
     pub fn emit(&self, ev: Event) {
@@ -71,6 +116,13 @@ impl Build {
         self.b
             .snapshot(SnapshotPurpose::PassResidual, Some(self.pass), Some(caused_by), snapshot)
             .expect("residual snapshot")
+    }
+
+    /// Observe outside the pass-start/residual pair — the shape of a checkpoint.
+    pub fn standalone(&self, snapshot: &SnapshotRecord, caused_by: DecisionId) -> SnapshotId {
+        self.b
+            .snapshot(SnapshotPurpose::Standalone, Some(self.pass), Some(caused_by), snapshot)
+            .expect("standalone snapshot")
     }
 
     pub fn drift(&self, snapshot: SnapshotId, purpose: SnapshotPurpose, drift: Vec<DriftRecord>) {

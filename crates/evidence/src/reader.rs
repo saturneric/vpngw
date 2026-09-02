@@ -24,7 +24,7 @@ use std::path::Path;
 
 use crate::bundle::{BundleLayout, BundleStatus, Meta};
 use crate::hash::{hash_bytes, ContentHash};
-use crate::ids::{ActionId, DecisionId, DriftId, FaultId, FlowId, SnapshotId};
+use crate::ids::{ActionId, DecisionId, DriftId, FaultId, FlowId, MutationId, SnapshotId};
 use crate::records::{DriftRecord, PlanRecord, ReadbackDoc, SnapshotRecord};
 use crate::schema::{Event, EvidenceSource, TraceEnvelope};
 use crate::SUPPORTED_SCHEMAS;
@@ -144,6 +144,12 @@ pub struct LoadedRun {
     pub action_at: BTreeMap<ActionId, usize>,
     pub flow_at: BTreeMap<FlowId, usize>,
     pub fault_at: BTreeMap<FaultId, usize>,
+    /// Position of each recorded kernel write.
+    ///
+    /// Indexed for the same reason as every other id: a mutation id names one write. Two lines
+    /// sharing one is either a replay or a forgery, and a verifier that counted the same write
+    /// twice would let a duplicated `KernelWrite` stand in for one that never happened.
+    pub mutation_at: BTreeMap<MutationId, usize>,
 }
 
 impl LoadedRun {
@@ -191,6 +197,7 @@ impl LoadedRun {
             action_at: BTreeMap::new(),
             flow_at: BTreeMap::new(),
             fault_at: BTreeMap::new(),
+            mutation_at: BTreeMap::new(),
         };
         run.index_identities()?;
         run.check_references()?;
@@ -227,6 +234,9 @@ impl LoadedRun {
                 }
                 Event::FaultInjected(e) => {
                     insert_unique(&mut self.fault_at, e.fault_id, i, "fault", env.seq)?;
+                }
+                Event::KernelWrite(e) => {
+                    insert_unique(&mut self.mutation_at, e.mutation_id, i, "mutation", env.seq)?;
                 }
                 Event::DriftDetected(e) => {
                     for d in &e.drift {

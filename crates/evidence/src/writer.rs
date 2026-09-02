@@ -226,7 +226,11 @@ impl EvidenceWriter {
                 Some(reason) => BundleStatus::Unverifiable { reason },
                 None => BundleStatus::Complete,
             };
-            self.build_meta(&st, status, now_wall())
+            let meta = self.build_meta(&st, status, now_wall());
+            // Sealed. The digest in `meta.json` now describes exactly the bytes on disk, and a
+            // later append would silently invalidate it — so a later append fails instead.
+            st.poisoned = Some("the run has already finished".to_string());
+            meta
         };
 
         let bytes = serde_json::to_vec_pretty(&meta)?;
@@ -237,6 +241,18 @@ impl EvidenceWriter {
     /// Whether this writer has already failed to record something.
     pub fn poisoned(&self) -> Option<String> {
         self.state.lock().expect("evidence writer mutex").poisoned.clone()
+    }
+
+    /// Refuse to record anything further, and seal the bundle as unverifiable.
+    ///
+    /// The deliberate version of what an I/O error does by accident. A test that needs to prove
+    /// "a run whose evidence could not be written must never pass" has to be able to cause that
+    /// failure on purpose; without this it would have to fill a disk.
+    pub fn poison(&self, reason: impl Into<String>) {
+        let mut st = self.state.lock().expect("evidence writer mutex");
+        if st.poisoned.is_none() {
+            st.poisoned = Some(reason.into());
+        }
     }
 
     fn write_meta(

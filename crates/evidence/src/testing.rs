@@ -13,6 +13,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::control::device_setting_key;
 use crate::ids::{DriftId, RunId, ScenarioId, Seed, SnapshotId, StableIdentity, StableKey};
@@ -24,7 +26,8 @@ use crate::records::{
     UpstreamRecord, UpstreamStateRecord,
 };
 use crate::schema::{BuildInfo, Event, EvidenceSource, HostInfo, Origin, RunOutcome};
-use crate::sink::{SinkResult, TraceSink};
+use crate::ids::{ActionId, DecisionId, FaultId, FlowId, MutationId};
+use crate::sink::{ArtifactRef, PlanRef, SinkResult, SnapshotRequest, TraceSink};
 use crate::writer::{EvidenceWriter, StartOpts};
 
 /// The direct egress mark used by the sample plan.
@@ -295,17 +298,47 @@ impl EvidenceBuilder {
         Self::start_with(root, scenario, "0123456789abcdef0123456789abcdef", Seed(42))
     }
 
+    /// Start a bundle that claims a different provenance.
+    ///
+    /// Provenance is not decoration: `INV-SNAPSHOT-FIDELITY` is graded only for a real kernel,
+    /// and everything else falls to `INV-SNAPSHOT-CONSISTENCY`. Testing both sides of that split
+    /// needs a hand-built run that says it came off a kernel — which is exactly the claim the
+    /// verifier is trusting, and therefore exactly what the negative tests must be able to make.
+    pub fn start_as(
+        root: impl AsRef<Path>,
+        scenario: &str,
+        source: EvidenceSource,
+    ) -> SinkResult<EvidenceBuilder> {
+        Self::start_full(root, scenario, "0123456789abcdef0123456789abcdef", Seed(42), source)
+    }
+
     pub fn start_with(
         root: impl AsRef<Path>,
         scenario: &str,
         run_id: &str,
         seed: Seed,
     ) -> SinkResult<EvidenceBuilder> {
+        Self::start_full(
+            root,
+            scenario,
+            run_id,
+            seed,
+            EvidenceSource::Synthetic { builder: "EvidenceBuilder".into() },
+        )
+    }
+
+    fn start_full(
+        root: impl AsRef<Path>,
+        scenario: &str,
+        run_id: &str,
+        seed: Seed,
+        source: EvidenceSource,
+    ) -> SinkResult<EvidenceBuilder> {
         let opts = StartOpts {
             run_id: RunId(run_id.to_string()),
             scenario_id: ScenarioId::new(scenario),
             seed,
-            source: EvidenceSource::Synthetic { builder: "EvidenceBuilder".into() },
+            source,
             software: BuildInfo { version: "test".into(), git_sha: "test".into() },
             harness_rev: "test".into(),
             host: HostInfo { kernel: "test".into(), hostname: "test".into() },
@@ -352,5 +385,80 @@ impl EvidenceBuilder {
     /// Seal the bundle.
     pub fn finish(self, converged_at_end: bool) -> SinkResult<crate::bundle::Meta> {
         self.writer.finish(RunOutcome::Completed, converged_at_end)
+    }
+}
+
+/// A sink that stops being able to record, part-way through a run.
+///
+/// Disk-full is the failure this stands in for, and it is the one that matters most: a run whose
+/// evidence stopped halfway is a run nobody verified, and the bundle must say so rather than
+/// looking merely short. Every later call fails, `finish` seals the bundle as
+/// [`crate::bundle::BundleStatus::Unverifiable`], and the reader refuses it — so the verdict is
+/// `InvalidEvidence`, never a pass.
+///
+/// The trigger is an event *type name* (`"kernel_write"`, `"action_completed"`, …), so a
+/// scenario can put the failure exactly where it wants: after a mutation has happened but before
+/// anything recorded that it succeeded is the interesting case.
+pub struct PoisonAfter {
+    inner: Arc<EvidenceWriter>,
+    after: &'static str,
+    fired: AtomicBool,
+}
+
+impl PoisonAfter {
+    pub fn new(inner: Arc<EvidenceWriter>, after: &'static str) -> PoisonAfter {
+        PoisonAfter { inner, after, fired: AtomicBool::new(false) }
+    }
+
+    fn arm_if(&self, type_name: &str) {
+        if type_name == self.after && !self.fired.swap(true, Ordering::SeqCst) {
+            self.inner.poison(format!("injected failure after {type_name}"));
+        }
+    }
+}
+
+impl TraceSink for PoisonAfter {
+    fn emit(
+        &self,
+        origin: Origin,
+        desired_generation: Option<u64>,
+        event: Event,
+    ) -> SinkResult<u64> {
+        let name = event.type_name();
+        let seq = self.inner.emit(origin, desired_generation, event)?;
+        self.arm_if(name);
+        Ok(seq)
+    }
+
+    fn snapshot(&self, req: SnapshotRequest<'_>) -> SinkResult<SnapshotId> {
+        self.inner.snapshot(req)
+    }
+
+    fn plan(&self, generation: u64, record: &dyn Fn() -> PlanRecord) -> SinkResult<PlanRef> {
+        self.inner.plan(generation, record)
+    }
+
+    fn artifact(&self, name: &str, bytes: &[u8]) -> SinkResult<ArtifactRef> {
+        self.inner.artifact(name, bytes)
+    }
+
+    fn alloc_decision(&self) -> DecisionId {
+        self.inner.alloc_decision()
+    }
+    fn alloc_action(&self) -> ActionId {
+        self.inner.alloc_action()
+    }
+    fn alloc_flow(&self) -> FlowId {
+        self.inner.alloc_flow()
+    }
+    fn alloc_mutation(&self) -> MutationId {
+        self.inner.alloc_mutation()
+    }
+    fn alloc_fault(&self) -> FaultId {
+        self.inner.alloc_fault()
+    }
+
+    fn elapsed_ns(&self) -> u64 {
+        TraceSink::elapsed_ns(self.inner.as_ref())
     }
 }

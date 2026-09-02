@@ -1,6 +1,11 @@
 {
-  "outcome": "pass",
+  "outcome": "inconclusive",
   "violated": [],
-  "inconclusive": [],
-  "why": "A pass could not observe its own results and therefore claimed nothing. Pins the fix for a controller bug that used to publish convergence on the strength of having seen nothing."
+  "inconclusive": [
+    "INV-OBSERVATION-COVERAGE"
+  ],
+  "phase": "degraded",
+  "converged": false,
+  "coverage": "control_plane_only",
+  "why": "A pass could not observe its own results and therefore claimed nothing. The controller behaved correctly, and the run still cannot pass: nobody looked, so nothing about the kernel was settled. This was frozen as a `Pass` until INV-OBSERVATION-COVERAGE was registered, which is the gap it now pins."
 }

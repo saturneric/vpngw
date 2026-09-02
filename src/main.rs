@@ -264,6 +264,12 @@ async fn main() -> Result<()> {
     if let Some(w) = evidence_writer.as_ref() {
         if let Err(e) = w.finish(RunOutcome::Completed, converged) {
             warn!(error = %e, "could not seal the evidence bundle");
+        } else if let Some(dir) = &cli.evidence_dir {
+            // Verify what was just written, and print the verdict beside the operational
+            // result. A `PASS` on its own would read as "the daemon succeeded", which is a
+            // different claim: a run that failed safely and never converged is an honest pass.
+            let report = vpngw_evidence::invariants::verify_bundle(dir);
+            info!("evidence sealed at {}\n{}", dir.display(), report.summary_block());
         }
     }
 

@@ -2,5 +2,8 @@
   "outcome": "pass",
   "violated": [],
   "inconclusive": [],
+  "phase": null,
+  "converged": false,
+  "coverage": "data_plane",
   "why": "A real gateway, real nftables and real packets: every probe arrived where the configuration said it should. This is the only fixture whose pass is evidence about packets rather than about reasoning, so if it ever fails the data-plane half of the verifier has stopped working."
 }

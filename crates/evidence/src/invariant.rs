@@ -75,9 +75,15 @@ invariants! {
     StaleMark => "INV-STALE-MARK", Safety;
     /// An established pinned flow must not silently change egress mid-flow.
     CtPin => "INV-CT-PIN", Safety;
+    /// Before the client-facing interface can carry ingress, effective fail-closed protection
+    /// must be proven present. Not "a table exists" — the protection the plan in force asks for.
+    FirewallFirst => "INV-FIREWALL-FIRST", Safety;
 
     /// A generation may be published as observed only when it really is.
     Generation => "INV-GENERATION", Control;
+    /// A pass that acted must be able to see what it achieved. "I could not look" leaves the
+    /// question open; it never counts as having looked.
+    ObservationCoverage => "INV-OBSERVATION-COVERAGE", Control;
     /// A decision that schedules mutation must be justified by state it actually observed.
     DecisionCausality => "INV-DECISION-CAUSALITY", Control;
     /// Every action belongs to a decision and addresses a recorded reason.
@@ -93,8 +99,17 @@ invariants! {
     /// A static policy refresh must not erase live resolver-owned steering state.
     DynamicStatePreserved => "INV-DYNAMIC-STATE-PRESERVED", Safety;
 
-    /// The controller's account of the kernel must match an independent read of it.
+    /// The controller's account of the kernel must match an *independent* read of it. Graded
+    /// only for evidence from a real kernel; anywhere else it is `NotApplicable` by
+    /// construction, because there is no independent source to compare against.
     SnapshotFidelity => "INV-SNAPSHOT-FIDELITY", Fidelity;
+    /// The controller's account agrees with the same model's own readback.
+    ///
+    /// Deliberately a weaker claim than [`InvariantId::SnapshotFidelity`], and kept separate so
+    /// the difference is visible in every report: in a fake or synthetic run, `observe()` and
+    /// `readback()` are two views of one synthetic state, so agreement proves the observer does
+    /// not diverge from that state — not that the state resembles any kernel.
+    SnapshotConsistency => "INV-SNAPSHOT-CONSISTENCY", Fidelity;
 
     /// Localized drift should not provoke wholesale rebuilds. Reported, never fatal.
     ActionMinimality => "ARCH-ACTION-MINIMALITY", Architecture;

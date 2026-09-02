@@ -6,5 +6,8 @@
     "INV-UPLINK-DIRECT-MARK"
   ],
   "inconclusive": [],
+  "phase": null,
+  "converged": false,
+  "coverage": "data_plane",
   "why": "The routing rules and the kill-switch both removed, so tunnel-bound traffic really did leave by the uplink. A real leak, observed by a real receiver: the safety invariants must keep catching it from the saved bundle alone, with nothing running."
 }

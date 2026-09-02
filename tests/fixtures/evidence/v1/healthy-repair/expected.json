@@ -2,5 +2,8 @@
   "outcome": "pass",
   "violated": [],
   "inconclusive": [],
+  "phase": "converged",
+  "converged": true,
+  "coverage": "control_plane_only",
   "why": "One missing policy rule, found and repaired. The baseline: if this ever stops passing, the verifier has become wrong about correct behaviour."
 }

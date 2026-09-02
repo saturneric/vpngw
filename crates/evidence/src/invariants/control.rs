@@ -14,13 +14,15 @@ use crate::control::{
     ActionKind, ActorKind, DecisionReason, ExpectedEffect, Justification, MutationScope,
     NftCmdKind, NftObject, WriteOp,
 };
-use crate::ids::{ActionId, DriftId, StableKey};
+use crate::ids::{ActionId, DriftId, SnapshotId, StableKey};
 use crate::invariant::InvariantId;
 use crate::invariants::timeline::{Pass, Timeline};
 use crate::reader::LoadedRun;
-use crate::records::{DriftKind, ManagedStateProjection, SetKindRecord};
+use crate::records::{
+    DriftKind, FirewallSpecRecord, FirewallStateRecord, ManagedStateProjection, SetKindRecord,
+};
 use crate::report::{CausalChain, Findings, Violation};
-use crate::schema::{Event, Phase, SnapshotPurpose};
+use crate::schema::{Event, Phase};
 
 /// The chain for a violation found inside one pass.
 fn chain_of(pass: &Pass) -> CausalChain {
@@ -60,11 +62,38 @@ fn area_of(subject: &StableKey) -> Option<ActorKind> {
 /// having succeeded. "I could not look" must never buy the same conclusion as "I looked and it
 /// was fine".
 pub fn generation(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
+    // Generations some pass has actually proved converged, so that a later pass may keep
+    // publishing one without re-proving it.
+    let mut proved: BTreeSet<u64> = BTreeSet::new();
+
     for pass in &tl.passes {
         let Some(at) = pass.phase_at else { continue };
         let claims_converged = pass.phase == Some(Phase::Converged)
             && pass.observed_generation == Some(pass.generation);
         if !claims_converged {
+            // A pass that did not converge may still carry an observed generation forward, but
+            // only one that was proved earlier. Publishing "the kernel looks like generation N"
+            // out of a pass that never established it is the same false claim wearing a
+            // different phase.
+            if pass.generation > 0 && pass.observed_generation == Some(pass.generation) {
+                f.checked(InvariantId::Generation);
+                if !proved.contains(&pass.generation) {
+                    f.violate(Violation {
+                        invariant: InvariantId::Generation,
+                        seq: run.seq_of(at),
+                        seq_end: None,
+                        message: format!(
+                            "generation {} was published as observed in a pass that ended {}, \
+                             and no earlier pass ever proved it",
+                            pass.generation,
+                            pass.phase.map(|p| p.to_string()).unwrap_or_else(|| "unknown".into())
+                        ),
+                        chain: chain_of(pass),
+                        flow: None,
+                        phase: pass.phase,
+                    });
+                }
+            }
             continue;
         }
         f.checked(InvariantId::Generation);
@@ -75,6 +104,23 @@ pub fn generation(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
         }
         if pass.observe_failed {
             problems.push("an observation in this pass failed".into());
+        }
+        // An observation taken before the actions it is supposed to be grading measures the
+        // wrong moment. Position in the stream is the only ordering that means anything here.
+        if let (Some(residual_at), Some(end)) = (pass.residual_at, pass.last_action_end) {
+            if residual_at < end {
+                problems.push(
+                    "the observation it relied on was taken before its actions had finished"
+                        .into(),
+                );
+            }
+        }
+        // "We looked and found nothing" is a report. An observation nobody compared against the
+        // plan is not, and the two are the same empty list.
+        if pass.residual_seen && !pass.residual_drift_reported {
+            problems.push(
+                "the observation after acting was never compared against the desired state".into(),
+            );
         }
         let outstanding: Vec<&str> =
             pass.actionable_residual().map(|d| d.detail.as_str()).collect();
@@ -88,21 +134,36 @@ pub fn generation(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
             problems.push(format!("{} action(s) were never attempted", pass.skipped.len()));
         }
 
-        if !problems.is_empty() {
-            f.violate(Violation {
-                invariant: InvariantId::Generation,
-                seq: run.seq_of(at),
-                seq_end: None,
-                message: format!(
-                    "generation {} was published as converged, but {}",
-                    pass.generation,
-                    problems.join(", ")
-                ),
-                chain: chain_of(pass),
-                flow: None,
-                phase: pass.phase,
-            });
+        if problems.is_empty() {
+            proved.insert(pass.generation);
+            continue;
         }
+        f.violate(Violation {
+            invariant: InvariantId::Generation,
+            seq: run.seq_of(at),
+            seq_end: None,
+            message: format!(
+                "generation {} was published as converged, but {}",
+                pass.generation,
+                problems.join(", ")
+            ),
+            chain: chain_of(pass),
+            flow: None,
+            phase: pass.phase,
+        });
+    }
+
+    // `RunFinished.converged_at_end` is supplied by whatever produced the bundle, so it is a
+    // claim about the run rather than evidence from it. Where a run that reconciled at all
+    // claims to have ended converged without any published phase saying so, the question is not
+    // settled — and an undecided run is not a pass.
+    //
+    // Scoped to runs with at least one pass on purpose. A data-plane harness that programs the
+    // kernel itself and never starts a controller is not making this claim about a controller,
+    // and grading it against phases it was never going to publish would say nothing.
+    if !tl.passes.is_empty() && tl.claimed_converged_at_end == Some(true) && !tl.converged_at_end
+    {
+        f.undecided(InvariantId::Generation);
     }
 }
 
@@ -470,6 +531,19 @@ pub fn no_untraced_mutation(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
         }
     }
 
+    // Which actions actually touched the kernel. A completed action that recorded no write at
+    // all has, on its own evidence, changed nothing — so it cannot be what accounts for a
+    // change. Without this, deleting the `KernelWrite` line from a bundle would leave the
+    // remaining `ActionCompleted` covering the very state change the deleted write made.
+    let mut wrote: BTreeSet<ActionId> = BTreeSet::new();
+    for env in &run.events {
+        if let Event::KernelWrite(w) = &env.event {
+            if let MutationScope::Action { action } = &w.scope {
+                wrote.insert(*action);
+            }
+        }
+    }
+
     for pair in snapshots.windows(2) {
         let (from_at, from_id) = pair[0];
         let (to_at, to_id) = pair[1];
@@ -490,7 +564,9 @@ pub fn no_untraced_mutation(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
         let completed: Vec<&ActionKind> = run.events[from_at..=to_at]
             .iter()
             .filter_map(|env| match &env.event {
-                Event::ActionCompleted(e) => tl.planned.get(&e.action_id).map(|p| &p.kind),
+                Event::ActionCompleted(e) if wrote.contains(&e.action_id) => {
+                    tl.planned.get(&e.action_id).map(|p| &p.kind)
+                }
                 _ => None,
             })
             .collect();
@@ -584,17 +660,38 @@ pub fn dynamic_state_preserved(run: &LoadedRun, tl: &Timeline, f: &mut Findings)
     }
 }
 
-/// The controller's account of the kernel must match an independent look at it.
+/// The controller's account of the kernel must match a second look at it.
 ///
 /// Every other control-plane invariant reasons from snapshots the controller produced. If those
-/// were wrong — or invented — the rest would be checking a story against itself. This is the
-/// one check that does not take the daemon's word for what is there.
+/// were wrong — or invented — the rest would be checking a story against itself. This is the one
+/// check that does not take the daemon's word for what is there.
+///
+/// # Two claims, deliberately not one
+///
+/// What the comparison *proves* depends entirely on where the readback came from, so the
+/// finding is filed under a different invariant depending on the run's provenance:
+///
+/// * [`InvariantId::SnapshotFidelity`] — the bundle came off a real kernel, where the readback
+///   is an independent `ip -j rule` / `ip -j route` and the two sources can genuinely disagree.
+/// * [`InvariantId::SnapshotConsistency`] — anywhere else. A fake kernel's `observe()` and
+///   `readback()` are two views of one synthetic state, so agreement shows the observer does not
+///   diverge from that state and nothing more. It catches an observer that fabricates from the
+///   plan; it cannot corroborate that the state resembles a kernel.
+///
+/// Splitting them is what stops a fake-kernel bundle from presenting `INV-SNAPSHOT-FIDELITY:
+/// holds` — a claim it is structurally unable to make.
 pub fn snapshot_fidelity(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
+    let independent = run.source().is_real();
+    let id = if independent {
+        InvariantId::SnapshotFidelity
+    } else {
+        InvariantId::SnapshotConsistency
+    };
     for (snapshot_id, readback) in &run.readbacks {
         let Some(observed) = run.snapshots.get(snapshot_id) else { continue };
         let at = run.snapshot_at.get(snapshot_id).copied().unwrap_or(0);
         let Some(plan) = tl.plan_at(run, at) else { continue };
-        f.checked(InvariantId::SnapshotFidelity);
+        f.checked(id);
 
         let mine: BTreeSet<_> = observed
             .routing
@@ -631,14 +728,16 @@ pub fn snapshot_fidelity(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
         }
 
         if !problems.is_empty() {
+            let source = if independent {
+                "an independent read of the kernel"
+            } else {
+                "the same model's own readback"
+            };
             f.violate(Violation {
-                invariant: InvariantId::SnapshotFidelity,
+                invariant: id,
                 seq: run.seq_of(at),
                 seq_end: None,
-                message: format!(
-                    "{snapshot_id} does not match an independent read of the kernel — {}",
-                    problems.join("; ")
-                ),
+                message: format!("{snapshot_id} does not match {source} — {}", problems.join("; ")),
                 chain: CausalChain {
                     snapshot_before: Some(*snapshot_id),
                     ..CausalChain::default()
@@ -723,16 +822,202 @@ pub fn action_minimality(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
     }
 }
 
-/// A pass with no observation at all is worth noting even when nothing claims convergence.
+/// A pass that acted must be able to see what it achieved.
+///
+/// The gap this closes is quiet and easy to miss: a pass whose post-action observation failed
+/// reports nothing wrong, because it saw nothing at all. Every other control-plane invariant
+/// then has nothing to object to, and the run comes out clean. Recording those passes as
+/// *undecided* is what keeps "I could not look" from being scored the same as "I looked and it
+/// was fine" — it is the difference between a pass and an inconclusive run.
+///
+/// Only the residual observation counts. A pass whose *first* observation failed never decided
+/// anything and never acted, so there is no achievement to be blind to.
 pub fn observation_coverage(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
-    for (i, env) in run.events.iter().enumerate() {
-        if let Event::ObserveFailed(e) = &env.event {
-            if e.purpose == SnapshotPurpose::PassResidual {
-                let _ = i;
-                let _ = run;
-                let _ = tl;
-                f.undecided(InvariantId::Generation);
+    let _ = run;
+    for pass in &tl.passes {
+        // A pass that never reached a decision did not act.
+        if pass.decision.is_none() {
+            continue;
+        }
+        if pass.residual_seen {
+            f.checked(InvariantId::ObservationCoverage);
+        } else if pass.observe_failed {
+            f.undecided(InvariantId::ObservationCoverage);
+        }
+    }
+}
+
+/// Whether an observed firewall provides the fail-closed protection a plan asks for.
+///
+/// Narrow on purpose. This is not a second `diff()` and must never grow into one: it answers
+/// exactly the safety question — is the client-facing path protected *right now*, for the policy
+/// in force *right now* — and returns the first thing that is missing so a violation can say
+/// which. A table existing is the least interesting part of the answer; a table with no
+/// kill-switch chain, or one still carrying a previous generation's marks, is a table that
+/// protects nothing.
+pub fn effective_protection(
+    observed: &FirewallStateRecord,
+    plan: &FirewallSpecRecord,
+) -> Result<(), String> {
+    let Some(fw) = observed.present() else {
+        return Err("the table is not there at all".into());
+    };
+    if plan.killswitch {
+        if !fw.chains.contains("killswitch") {
+            return Err("the kill-switch chain is missing".into());
+        }
+        if !fw.killswitch_rule {
+            return Err("the kill-switch chain is there but its drop rule is not armed".into());
+        }
+    }
+    if !fw.ct_save {
+        return Err("conntrack mark saving is not installed, so pinned flows lose their egress"
+            .into());
+    }
+    match &fw.ct_restore_marks {
+        Some(marks) if marks == &plan.known_marks => {}
+        Some(marks) => {
+            return Err(format!(
+                "the conntrack restore rule trusts {marks:?}, but this policy owns {:?}",
+                plan.known_marks
+            ))
+        }
+        None => return Err("no conntrack mark restore rule is installed".into()),
+    }
+    let steering: Vec<&str> = fw.premark_steering.iter().map(|s| s.set.as_str()).collect();
+    let wanted: Vec<&str> = plan.steer_order.iter().map(|s| s.as_str()).collect();
+    if steering != wanted {
+        return Err(format!(
+            "steering evaluates {steering:?}, but this policy orders {wanted:?}"
+        ));
+    }
+    for s in &fw.premark_steering {
+        let Some(spec) = plan.sets.iter().find(|x| x.name == s.set) else {
+            return Err(format!("{} steers on a set this policy does not declare", s.set));
+        };
+        if spec.mark != s.mark {
+            return Err(format!(
+                "{} marks {:#x}, but this policy assigns it {:#x}",
+                s.set, s.mark, spec.mark
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Before client ingress becomes possible, effective fail-closed protection must be proven
+/// present.
+///
+/// The property is about the *security state*, not about which action ran first. Creating the
+/// client-facing WireGuard interface is the moment a client can start pushing packets at the
+/// gateway; everything that decides where those packets may go has to be demonstrably in place
+/// before that write, and demonstrated by an observation taken after the last firewall action —
+/// not by the pass-start snapshot, which predates the work.
+///
+/// So "the table exists" satisfies nothing here. A table whose kill-switch chain is missing, or
+/// whose conntrack marks belong to a policy two generations old, is exactly the shape of a
+/// gateway that forwards a client's traffic into the open. [`effective_protection`] is the
+/// predicate; this is where it has to hold.
+///
+/// A run that never brings the device up is `NotApplicable`: no ingress became possible, so
+/// there was nothing to protect against.
+pub fn firewall_first(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
+    // The write that makes client ingress possible.
+    let activation = run.events.iter().enumerate().find_map(|(i, env)| {
+        let Event::KernelWrite(w) = &env.event else { return None };
+        if !matches!(w.op, WriteOp::LinkAdd | WriteOp::LinkSet) {
+            return None;
+        }
+        let plan = tl.plan_at(run, i)?;
+        let iface = w.target.iface()?;
+        (iface == plan.firewall.wg).then(|| (i, iface.to_string()))
+    });
+    let Some((at, iface)) = activation else { return };
+    f.checked(InvariantId::FirewallFirst);
+
+    // Every firewall action that had already run: the protection has to be observed after the
+    // last of them, or the observation is describing a firewall that has since been rewritten.
+    let last_firewall_action = run.events[..at]
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, env)| {
+            let id = match &env.event {
+                Event::ActionCompleted(e) => e.action_id,
+                Event::ActionFailed(e) => e.action_id,
+                _ => return None,
+            };
+            tl.planned
+                .get(&id)
+                .filter(|p| p.actor == ActorKind::Firewall)
+                .map(|_| i)
+        });
+
+    let mut rejected: Vec<String> = Vec::new();
+    let mut proof: Option<SnapshotId> = None;
+    for (i, env) in run.events[..at].iter().enumerate() {
+        let Event::KernelSnapshotObserved(e) = &env.event else { continue };
+        if last_firewall_action.is_some_and(|end| i < end) {
+            continue; // taken before the firewall was last touched
+        }
+        let (Some(snapshot), Some(plan)) = (run.snapshots.get(&e.snapshot_id), tl.plan_at(run, i))
+        else {
+            continue;
+        };
+        if let Err(why) = effective_protection(&snapshot.firewall, &plan.firewall) {
+            rejected.push(format!("{}: {why}", e.snapshot_id));
+            continue;
+        }
+        // The controller's own comparison must agree: an observation the daemon itself read as
+        // "firewall drift outstanding" is not proof that the firewall was safe.
+        let reported = run.events.iter().find_map(|env| match &env.event {
+            Event::DriftDetected(d) if d.snapshot_id == e.snapshot_id => Some(&d.drift),
+            _ => None,
+        });
+        match reported {
+            None => rejected.push(format!(
+                "{}: nothing was ever reported about it, so it settles nothing",
+                e.snapshot_id
+            )),
+            Some(drift) => {
+                let outstanding: Vec<&str> = drift
+                    .iter()
+                    .filter(|d| !d.informational && area_of(&d.subject) == Some(ActorKind::Firewall))
+                    .map(|d| d.detail.as_str())
+                    .collect();
+                if outstanding.is_empty() {
+                    proof = Some(e.snapshot_id);
+                    break;
+                }
+                rejected.push(format!(
+                    "{}: firewall drift was still outstanding ({})",
+                    e.snapshot_id,
+                    outstanding.join("; ")
+                ));
             }
         }
     }
+
+    if proof.is_some() {
+        return;
+    }
+    let detail = if rejected.is_empty() {
+        "no observation of the firewall was taken between the last firewall action and that \
+         write"
+            .to_string()
+    } else {
+        rejected.join("; ")
+    };
+    f.violate(Violation {
+        invariant: InvariantId::FirewallFirst,
+        seq: run.seq_of(at),
+        seq_end: None,
+        message: format!(
+            "{iface} was brought up — making client ingress possible — without evidence that \
+             fail-closed protection was already in place: {detail}"
+        ),
+        chain: CausalChain::default(),
+        flow: None,
+        phase: tl.phase_at(at),
+    });
 }

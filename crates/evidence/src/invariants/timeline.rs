@@ -34,9 +34,18 @@ pub struct Pass {
     pub failed: Vec<ActionId>,
     pub skipped: Vec<ActionId>,
     pub residual_snapshot: Option<SnapshotId>,
+    /// Index in the stream of the residual observation.
+    pub residual_at: Option<usize>,
     /// Drift still present after acting.
     pub residual_drift: Vec<DriftRecord>,
     pub residual_seen: bool,
+    /// Whether a drift report accompanied the residual observation.
+    ///
+    /// Distinct from `residual_drift.is_empty()`: "we looked and found nothing" and "nobody
+    /// said what was found" are the same empty vector and must not be the same claim.
+    pub residual_drift_reported: bool,
+    /// The last position at which one of this pass's actions reached a terminal event.
+    pub last_action_end: Option<usize>,
     /// Observation failed at some point in this pass.
     pub observe_failed: bool,
     pub phase: Option<Phase>,
@@ -116,7 +125,30 @@ pub struct Timeline {
     flow_index: BTreeMap<FlowId, usize>,
     /// Positions at which the desired generation changed.
     pub generation_changes: Vec<(usize, u64, u64)>,
+    /// Derived from the last published phase, never from what `RunFinished` claims.
     pub converged_at_end: bool,
+    /// What `RunFinished` said, kept only so the two can be compared.
+    ///
+    /// The producer supplies this flag, so it is a claim about the run rather than evidence
+    /// from it. `INV-GENERATION` compares it against the derived value; nothing else reads it.
+    pub claimed_converged_at_end: Option<bool>,
+    /// Whether any phase was ever published, which decides whether a disagreeing claim is a
+    /// contradiction or simply unproven.
+    pub any_phase_published: bool,
+    /// The last status the controller published, if it published one.
+    pub last_published: Option<Published>,
+    /// The desired generation in force when the run ended.
+    pub desired_generation_at_end: u64,
+}
+
+/// The controller's last published status: what it was working towards, and how far it got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Published {
+    pub phase: Phase,
+    pub desired_generation: u64,
+    pub observed_generation: u64,
+    /// The pass it belonged to.
+    pub pass: u64,
 }
 
 impl Timeline {
@@ -141,6 +173,9 @@ impl Timeline {
         let mut current_phase: Option<Phase> = None;
         let mut faults: BTreeMap<FaultId, Vec<ActorKind>> = BTreeMap::new();
         let mut converged_at_end = false;
+        let mut claimed_converged_at_end: Option<bool> = None;
+        let mut any_phase_published = false;
+        let mut last_published: Option<Published> = None;
 
         for (i, env) in run.events.iter().enumerate() {
             if let Some(g) = env.desired_generation {
@@ -173,6 +208,13 @@ impl Timeline {
                     p.failed.clone_from(&e.failed);
                     p.skipped.clone_from(&e.skipped);
                     p.phase_at = Some(i);
+                    any_phase_published = true;
+                    last_published = Some(Published {
+                        phase: e.phase,
+                        desired_generation: e.desired_generation,
+                        observed_generation: e.observed_generation,
+                        pass: e.pass,
+                    });
                     converged_at_end = e.phase == Phase::Converged
                         && e.observed_generation == e.desired_generation;
                 }
@@ -185,6 +227,7 @@ impl Timeline {
                             SnapshotPurpose::PassStart => p.start_snapshot = Some(e.snapshot_id),
                             SnapshotPurpose::PassResidual => {
                                 p.residual_snapshot = Some(e.snapshot_id);
+                                p.residual_at = Some(i);
                                 p.residual_seen = true;
                             }
                             SnapshotPurpose::Standalone => {}
@@ -206,7 +249,10 @@ impl Timeline {
                             .or_insert_with(|| Pass { number: num, ..Pass::default() });
                         match e.purpose {
                             SnapshotPurpose::PassStart => p.start_drift.clone_from(&e.drift),
-                            SnapshotPurpose::PassResidual => p.residual_drift.clone_from(&e.drift),
+                            SnapshotPurpose::PassResidual => {
+                                p.residual_drift.clone_from(&e.drift);
+                                p.residual_drift_reported = true;
+                            }
                             SnapshotPurpose::Standalone => {}
                         }
                     }
@@ -231,6 +277,21 @@ impl Timeline {
                     if let Some(num) = action_pass.get(&e.action_id) {
                         if let Some(p) = passes.get_mut(&(*num as u64)) {
                             p.completed.push(e.action_id);
+                            p.last_action_end = Some(i);
+                        }
+                    }
+                }
+                Event::ActionFailed(e) => {
+                    if let Some(num) = action_pass.get(&e.action_id) {
+                        if let Some(p) = passes.get_mut(&(*num as u64)) {
+                            p.last_action_end = Some(i);
+                        }
+                    }
+                }
+                Event::ActionSkipped(e) => {
+                    if let Some(num) = action_pass.get(&e.action_id) {
+                        if let Some(p) = passes.get_mut(&(*num as u64)) {
+                            p.last_action_end = Some(i);
                         }
                     }
                 }
@@ -267,7 +328,9 @@ impl Timeline {
                     }
                 }
                 Event::RunFinished(e) => {
-                    converged_at_end = e.converged_at_end;
+                    // Recorded, never adopted. A producer that simply says "converged" must not
+                    // be able to overwrite what its own phase events published.
+                    claimed_converged_at_end = Some(e.converged_at_end);
                 }
                 _ => {}
             }
@@ -295,7 +358,16 @@ impl Timeline {
             flow_index,
             generation_changes,
             converged_at_end,
+            claimed_converged_at_end,
+            any_phase_published,
+            last_published,
+            desired_generation_at_end: current_gen,
         }
+    }
+
+    /// The pass whose status was published last.
+    pub fn last_pass(&self) -> Option<&Pass> {
+        self.passes.iter().filter(|p| p.phase_at.is_some()).max_by_key(|p| p.phase_at)
     }
 
     /// The desired generation in force at a stream position.

@@ -25,12 +25,18 @@ use vpngw_evidence::ids::{RunId, ScenarioId, Seed};
 use vpngw_evidence::invariant::InvariantId;
 use vpngw_evidence::invariants::verify_bundle;
 use vpngw_evidence::reader::{EvidenceError, LoadedRun};
-use vpngw_evidence::report::Outcome;
-use vpngw_evidence::schema::{BuildInfo, EvidenceSource, HostInfo, RunOutcome};
+use vpngw_evidence::report::{Coverage, Outcome, VerificationReport};
+use vpngw_evidence::schema::{BuildInfo, EvidenceSource, HostInfo, Phase, RunOutcome};
 use vpngw_evidence::sink::TraceSink;
 use vpngw_evidence::writer::{EvidenceWriter, StartOpts};
 
 /// What a fixture is expected to prove, stored beside it.
+///
+/// `outcome` is the *verification* verdict and `phase`/`converged` are the *operational* result,
+/// and they are kept as separate fields because they answer separate questions. A fixture whose
+/// firewall install failed is `outcome: pass, phase: degraded, converged: false` — every
+/// invariant held, and the daemon got nowhere. Freezing only the verdict would let that fixture
+/// be read as a success story.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Expected {
     outcome: Outcome,
@@ -38,6 +44,15 @@ struct Expected {
     violated: Vec<String>,
     /// Invariants the evidence must be unable to settle.
     inconclusive: Vec<String>,
+    /// The last phase the controller published, `None` if it never published one.
+    #[serde(default)]
+    phase: Option<Phase>,
+    /// Whether the run ended having proved it converged.
+    #[serde(default)]
+    converged: bool,
+    /// How much of the system this bundle can speak for.
+    #[serde(default)]
+    coverage: Coverage,
     /// A sentence about why this bundle exists, for whoever reads the diff later.
     why: String,
 }
@@ -56,6 +71,9 @@ fn scenarios() -> Vec<(&'static str, Behaviour, Expected)> {
                 outcome: Outcome::Pass,
                 violated: vec![],
                 inconclusive: vec![],
+                phase: Some(Phase::Converged),
+                converged: true,
+                coverage: Coverage::ControlPlaneOnly,
                 why: "One missing policy rule, found and repaired. The baseline: if this ever \
                       stops passing, the verifier has become wrong about correct behaviour."
                     .into(),
@@ -68,6 +86,9 @@ fn scenarios() -> Vec<(&'static str, Behaviour, Expected)> {
                 outcome: Outcome::Fail,
                 violated: vec![InvariantId::ActionEffect.as_str().into()],
                 inconclusive: vec![],
+                phase: Some(Phase::Reconciling),
+                converged: false,
+                coverage: Coverage::ControlPlaneOnly,
                 why: "An action reported success and repaired nothing. The controller was \
                       honest about not converging, so INV-GENERATION must stay quiet."
                     .into(),
@@ -80,6 +101,9 @@ fn scenarios() -> Vec<(&'static str, Behaviour, Expected)> {
                 outcome: Outcome::Fail,
                 violated: vec![InvariantId::NoUntracedMutation.as_str().into()],
                 inconclusive: vec![],
+                phase: Some(Phase::Reconciling),
+                converged: false,
+                coverage: Coverage::ControlPlaneOnly,
                 why: "The kill-switch rule vanished between two observations with no action \
                       and no declared fault to account for it."
                     .into(),
@@ -92,6 +116,9 @@ fn scenarios() -> Vec<(&'static str, Behaviour, Expected)> {
                 outcome: Outcome::Pass,
                 violated: vec![],
                 inconclusive: vec![],
+                phase: Some(Phase::Converged),
+                converged: true,
+                coverage: Coverage::ControlPlaneOnly,
                 why: "Counters and handshake ages moved and nothing was configured \
                       differently. Guards the managed-state projection against being so broad \
                       that ordinary traffic looks like tampering."
@@ -105,8 +132,13 @@ fn scenarios() -> Vec<(&'static str, Behaviour, Expected)> {
                 outcome: Outcome::Pass,
                 violated: vec![],
                 inconclusive: vec![],
+                phase: Some(Phase::Degraded),
+                converged: false,
+                coverage: Coverage::ControlPlaneOnly,
                 why: "A repair failed and the controller said so, publishing no convergence. \
-                      Failure is not a violation; concealing it would be."
+                      Verification passes and the daemon did not: every invariant held while \
+                      the run ended degraded, which is exactly the pair `Pass` must never be \
+                      allowed to blur."
                     .into(),
             },
         ),
@@ -114,12 +146,17 @@ fn scenarios() -> Vec<(&'static str, Behaviour, Expected)> {
             "observation-failed-after-acting",
             Behaviour::FailSecondObserve,
             Expected {
-                outcome: Outcome::Pass,
+                outcome: Outcome::Inconclusive,
                 violated: vec![],
-                inconclusive: vec![],
+                inconclusive: vec![InvariantId::ObservationCoverage.as_str().into()],
+                phase: Some(Phase::Degraded),
+                converged: false,
+                coverage: Coverage::ControlPlaneOnly,
                 why: "A pass could not observe its own results and therefore claimed nothing. \
-                      Pins the fix for a controller bug that used to publish convergence on \
-                      the strength of having seen nothing."
+                      The controller behaved correctly, and the run still cannot pass: nobody \
+                      looked, so nothing about the kernel was settled. This was frozen as a \
+                      `Pass` until INV-OBSERVATION-COVERAGE was registered, which is the gap \
+                      it now pins."
                     .into(),
             },
         ),
@@ -237,25 +274,186 @@ async fn frozen_bundles_still_draw_the_verdicts_they_were_frozen_with() {
 }
 
 /// Assert one checked-in bundle still draws the verdict it was frozen with.
-fn check_fixture(dir: &Path, name: &str) -> vpngw_evidence::report::VerificationReport {
+fn check_fixture(dir: &Path, name: &str) -> VerificationReport {
     let want: Expected =
         serde_json::from_slice(&std::fs::read(dir.join("expected.json")).expect("expected"))
             .expect("expected.json");
-    let report = verify_bundle(dir);
+    match check_against(dir, &want) {
+        Ok(report) => report,
+        Err(e) => panic!("fixture {name}: {e}\nwhy this fixture exists: {}", want.why),
+    }
+}
 
-    assert_eq!(
-        report.outcome, want.outcome,
-        "fixture {name} changed verdict.\n{}\nwhy this fixture exists: {}",
-        report.human(),
-        want.why
-    );
+/// Compare a bundle against one expectation, returning why it disagrees.
+///
+/// A `Result` rather than assertions, so a meta-test can prove this comparison actually catches a
+/// wrong expectation. A frozen-fixture check that could not fail would be scenery.
+fn check_against(dir: &Path, want: &Expected) -> Result<VerificationReport, String> {
+    let report = verify_bundle(dir);
+    let human = report.human();
+    if report.outcome != want.outcome {
+        return Err(format!(
+            "verdict moved to {} (wanted {})\n{human}",
+            report.outcome, want.outcome
+        ));
+    }
     let violated: Vec<String> =
         report.violated_invariants().iter().map(|i| i.as_str().to_string()).collect();
-    assert_eq!(violated, want.violated, "fixture {name}:\n{}", report.human());
+    if violated != want.violated {
+        return Err(format!("violated {violated:?}, wanted {:?}\n{human}", want.violated));
+    }
     let undecided: Vec<String> =
         report.inconclusive_invariants().iter().map(|i| i.as_str().to_string()).collect();
-    assert_eq!(undecided, want.inconclusive, "fixture {name}:\n{}", report.human());
-    report
+    if undecided != want.inconclusive {
+        return Err(format!("undecided {undecided:?}, wanted {:?}\n{human}", want.inconclusive));
+    }
+    // The operational half. A fixture that keeps its verdict while its phase or its convergence
+    // moved is describing a different run, and is no longer the regression it was frozen as.
+    if report.summary.controller_phase_at_end != want.phase {
+        return Err(format!(
+            "ended in phase {:?}, wanted {:?}\n{human}",
+            report.summary.controller_phase_at_end, want.phase
+        ));
+    }
+    if report.summary.converged_proven_at_end != want.converged {
+        return Err(format!(
+            "converged_proven_at_end is {}, wanted {}\n{human}",
+            report.summary.converged_proven_at_end, want.converged
+        ));
+    }
+    if report.summary.coverage != want.coverage {
+        return Err(format!(
+            "coverage is {:?}, wanted {:?}\n{human}",
+            report.summary.coverage, want.coverage
+        ));
+    }
+    Ok(report)
+}
+
+/// The frozen-fixture check must be able to reject a wrong expectation.
+///
+/// Every other test here asserts that a fixture still says what it said. This one asserts that
+/// the comparison has teeth: flip each field of a passing fixture's expectation in turn, and the
+/// check must object to every one of them.
+#[test]
+fn a_wrong_expected_verdict_is_detected() {
+    if std::env::var_os("VPNGW_UPDATE_FIXTURES").is_some() {
+        return;
+    }
+    let dir = fixtures_root().join("healthy-repair");
+    if !dir.join("meta.json").exists() {
+        return;
+    }
+    let read = || -> Expected {
+        serde_json::from_slice(&std::fs::read(dir.join("expected.json")).expect("expected"))
+            .expect("expected.json")
+    };
+    assert!(check_against(&dir, &read()).is_ok(), "the fixture agrees with its own expectation");
+
+    let wrong = |f: fn(&mut Expected)| {
+        let mut e = read();
+        f(&mut e);
+        e
+    };
+    for (what, e) in [
+        ("outcome", wrong(|e| e.outcome = Outcome::Fail)),
+        ("violated", wrong(|e| e.violated = vec!["INV-GENERATION".into()])),
+        ("inconclusive", wrong(|e| e.inconclusive = vec!["INV-GENERATION".into()])),
+        ("phase", wrong(|e| e.phase = Some(Phase::Degraded))),
+        ("converged", wrong(|e| e.converged = !e.converged)),
+        ("coverage", wrong(|e| e.coverage = Coverage::DataPlane)),
+    ] {
+        assert!(
+            check_against(&dir, &e).is_err(),
+            "a fixture check that accepts a wrong `{what}` is not a regression net"
+        );
+    }
+}
+
+/// Every fatal invariant must have something, somewhere, that proves it can fire.
+///
+/// An invariant nothing has ever violated is indistinguishable from one that cannot. This is the
+/// registry: each fatal id names where its negative case lives, and adding an invariant without
+/// one fails here rather than quietly widening the gap.
+#[test]
+fn every_fatal_invariant_has_a_negative_case() {
+    // (invariant, where the case that makes it fire lives)
+    const NEGATIVES: &[(InvariantId, &str)] = &[
+        (InvariantId::EgressAuth, "fixture real-leak-killswitch-bypass"),
+        (InvariantId::NoFailopen, "fixture real-leak-killswitch-bypass"),
+        (InvariantId::UplinkDirectMark, "fixture real-leak-killswitch-bypass"),
+        (InvariantId::StaleMark, "verifier::a_stale_mark_that_buys_passage_fails"),
+        (InvariantId::CtPin, "verifier::a_pinned_flow_that_silently_changes_egress_fails"),
+        (InvariantId::FirewallFirst, "sensitivity::the firewall-first cases"),
+        (InvariantId::Generation, "verifier::claiming_convergence_while_drift_remains_fails"),
+        (InvariantId::ObservationCoverage, "fixture observation-failed-after-acting"),
+        (InvariantId::DecisionCausality, "verifier::a_decision_that_cites_nothing_fails"),
+        (InvariantId::ActionJustified, "verifier::an_action_with_no_recorded_reason_fails"),
+        (InvariantId::ActionScope, "verifier::an_actor_writing_outside_its_remit_fails"),
+        (InvariantId::ActionEffect, "fixture action-changed-nothing"),
+        (InvariantId::FailedActionNotConverged, "verifier: the failed-action cases"),
+        (InvariantId::NoUntracedMutation, "fixture unexplained-kernel-change"),
+        (
+            InvariantId::DynamicStatePreserved,
+            "verifier::a_policy_refresh_that_discards_resolver_state_fails",
+        ),
+        (
+            InvariantId::SnapshotFidelity,
+            "verifier::a_snapshot_contradicted_by_an_independent_read_fails",
+        ),
+        (
+            InvariantId::SnapshotConsistency,
+            "verifier::a_fake_kernel_readback_can_only_ever_prove_self_consistency",
+        ),
+    ];
+    for id in InvariantId::ALL {
+        if !id.is_fatal() {
+            continue;
+        }
+        assert!(
+            NEGATIVES.iter().any(|(x, _)| x == id),
+            "{id} has no case anywhere that makes it fire, so nothing proves it can. Write one \
+             and list it here."
+        );
+    }
+}
+
+/// No report may present a verdict without the operational result beside it.
+///
+/// `PASS` on its own reads as "the daemon succeeded", and two of these fixtures are passes from
+/// runs that got nowhere. Whoever finds one of these in a CI log a month from now has to be able
+/// to see the difference without opening the bundle.
+#[test]
+fn every_report_shows_what_the_run_actually_did() {
+    const REQUIRED: &[&str] = &[
+        "Verification:",
+        "Controller phase:",
+        "Generation:",
+        "Converged at end:",
+        "Coverage:",
+        "Evidence source:",
+    ];
+    let root = fixtures_root();
+    if !root.exists() {
+        return;
+    }
+    let mut seen = 0usize;
+    for entry in std::fs::read_dir(&root).expect("fixtures dir") {
+        let dir = entry.expect("entry").path();
+        if !dir.join("meta.json").exists() {
+            continue;
+        }
+        seen += 1;
+        let human = verify_bundle(&dir).human();
+        for line in REQUIRED {
+            assert!(
+                human.contains(line),
+                "{}'s report omits `{line}`:\n{human}",
+                dir.display()
+            );
+        }
+    }
+    assert!(seen > 0, "no fixture was read, so this proved nothing");
 }
 
 #[test]

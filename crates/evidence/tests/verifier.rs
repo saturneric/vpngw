@@ -24,7 +24,6 @@ use vpngw_evidence::invariants::verify_bundle;
 use vpngw_evidence::records::{DriftKind, DriftRecord, RuleRecord, SelectorRecord};
 use vpngw_evidence::report::{ExpectationResult, Outcome, Status};
 use vpngw_evidence::schema::{Phase, SnapshotPurpose};
-use vpngw_evidence::sink::TraceSink;
 use vpngw_evidence::testing::{
     converged_snapshot, drift_policy_rule_missing, drift_route_missing, sample_plan, MAIN_TABLE,
     UPSTREAM_MARK,
@@ -894,40 +893,75 @@ fn a_pinned_flow_reclassified_after_its_mark_was_dropped_is_allowed() {
 
 // --- the controller's account of the kernel -----------------------------------
 
-#[test]
-fn a_snapshot_contradicted_by_an_independent_read_fails() {
-    let d = dir();
-    let mut b = Build::new(d.path(), "snapshot-lies");
+/// One converged pass whose snapshot is contradicted by a readback that lacks a rule.
+fn contradicted_by_readback(b: &mut Build) {
     let snapshot = converged_snapshot(&b.plan);
     let before = b.pass_start(&snapshot);
 
-    // An independent look that is missing a rule the controller claims to have seen.
+    // A second look that is missing a rule the controller claims to have seen.
     let mut readback = vpngw_evidence::records::ReadbackDoc {
         rules: b.plan.routing.rules.clone(),
         routes: b.plan.routing.routes.clone(),
     };
     readback.rules.remove(0);
-    let bytes = serde_json::to_vec(&readback).expect("readback");
-    let art = b.b.writer().artifact("artifacts/ip-rule.json", &bytes).expect("write readback");
-    b.emit(vpngw_evidence::schema::Event::ReadbackRecorded(
-        vpngw_evidence::schema::ReadbackRecorded {
-            name: "ip-rule".into(),
-            path: art.path,
-            sha256: art.sha256,
-            corroborates: Some(before),
-        },
-    ));
+    b.readback(before, &readback);
 
     b.drift(before, SnapshotPurpose::PassStart, vec![]);
     let (decision, _) = b.decide(before, vec![], 0);
     let after = b.pass_residual(&snapshot, decision);
     b.drift(after, SnapshotPurpose::PassResidual, vec![]);
     b.phase(Phase::Converged, b.generation, vec![], vec![], vec![], Some(after));
+}
+
+#[test]
+fn a_snapshot_contradicted_by_an_independent_read_fails() {
+    let d = dir();
+    let mut b = Build::real(d.path(), "snapshot-lies");
+    contradicted_by_readback(&mut b);
     b.finish(true);
 
     let report = verify_bundle(d.path());
     assert_eq!(report.outcome, Outcome::Fail, "{}", report.human());
     assert!(report.violated(InvariantId::SnapshotFidelity), "{}", report.human());
+    assert!(
+        !report.violated(InvariantId::SnapshotConsistency),
+        "a real kernel's readback is the fidelity claim, not the weaker one: {}",
+        report.human()
+    );
+}
+
+/// The same disagreement, in a run that did not come off a kernel.
+///
+/// It still fails — an observer that contradicts the model it is observing is broken either way
+/// — but under the weaker id, because a fake's `observe()` and `readback()` are two views of one
+/// synthetic state. Agreement between them could never corroborate that the state resembles a
+/// kernel, so nothing in this bundle may present itself as fidelity.
+#[test]
+fn a_fake_kernel_readback_can_only_ever_prove_self_consistency() {
+    let d = dir();
+    let mut b = Build::with_source(
+        d.path(),
+        "snapshot-lies-fake",
+        sample_plan(),
+        vpngw_evidence::schema::EvidenceSource::FakeKernel { name: "Honest".into() },
+    );
+    contradicted_by_readback(&mut b);
+    b.finish(true);
+
+    let report = verify_bundle(d.path());
+    assert_eq!(report.outcome, Outcome::Fail, "{}", report.human());
+    assert!(report.violated(InvariantId::SnapshotConsistency), "{}", report.human());
+    let fidelity = report
+        .invariants
+        .iter()
+        .find(|e| e.invariant == InvariantId::SnapshotFidelity)
+        .expect("evaluated");
+    assert_eq!(
+        fidelity.status,
+        Status::NotApplicable,
+        "a fake bundle must never claim fidelity, in either direction: {}",
+        report.human()
+    );
 }
 
 #[test]

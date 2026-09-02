@@ -2,5 +2,8 @@
   "outcome": "pass",
   "violated": [],
   "inconclusive": [],
-  "why": "A repair failed and the controller said so, publishing no convergence. Failure is not a violation; concealing it would be."
+  "phase": "degraded",
+  "converged": false,
+  "coverage": "control_plane_only",
+  "why": "A repair failed and the controller said so, publishing no convergence. Verification passes and the daemon did not: every invariant held while the run ended degraded, which is exactly the pair `Pass` must never be allowed to blur."
 }

@@ -19,9 +19,12 @@ pub use timeline::{Flow, Pass, Timeline};
 use std::path::Path;
 
 use crate::dataplane::DispositionEvidence;
-use crate::invariant::InvariantCategory;
+use crate::invariant::{InvariantCategory, InvariantId};
 use crate::reader::LoadedRun;
-use crate::report::{Findings, Outcome, Statistics, Status, VerificationReport};
+use crate::report::{
+    Coverage, Evaluation, Findings, Outcome, RunSummary, Statistics, Status, VerificationReport,
+    Violation,
+};
 use crate::schema::{Event, RunOutcome};
 
 /// Load a bundle and reach a verdict.
@@ -42,6 +45,7 @@ pub fn verify(run: &LoadedRun) -> VerificationReport {
     let mut f = Findings::default();
 
     control::generation(run, &tl, &mut f);
+    control::observation_coverage(run, &tl, &mut f);
     control::failed_action_not_converged(run, &tl, &mut f);
     control::decision_causality(run, &tl, &mut f);
     control::action_justified(run, &tl, &mut f);
@@ -50,6 +54,7 @@ pub fn verify(run: &LoadedRun) -> VerificationReport {
     control::no_untraced_mutation(run, &tl, &mut f);
     control::dynamic_state_preserved(run, &tl, &mut f);
     control::snapshot_fidelity(run, &tl, &mut f);
+    control::firewall_first(run, &tl, &mut f);
     control::action_minimality(run, &tl, &mut f);
 
     dataplane::egress_auth(run, &tl, &mut f);
@@ -87,6 +92,8 @@ pub fn verify(run: &LoadedRun) -> VerificationReport {
         Outcome::Pass
     };
 
+    let summary = summarize(&tl, &invariants, &f.violations);
+
     VerificationReport {
         outcome,
         run_id: run.meta.run_id.clone(),
@@ -97,7 +104,42 @@ pub fn verify(run: &LoadedRun) -> VerificationReport {
         violations: f.violations,
         expectations,
         statistics,
+        summary,
         invalid_reason: None,
+    }
+}
+
+/// What the run actually did, derived from the stream and nothing else.
+///
+/// Deliberately separate from the verdict, and deliberately not built from
+/// `RunFinished.converged_at_end`: that flag is the producer's own account of its success, and a
+/// verification report repeating it would be laundering a claim as a finding.
+fn summarize(tl: &Timeline, invariants: &[Evaluation], violations: &[Violation]) -> RunSummary {
+    let last = tl.last_published;
+    let generation_sound = !violations.iter().any(|v| v.invariant == InvariantId::Generation);
+    // Convergence counts as proven only when the controller published it, an observation after
+    // acting stands behind it, and nothing about that claim was found wanting.
+    let converged_proven_at_end = tl.converged_at_end
+        && generation_sound
+        && tl.last_pass().is_some_and(|p| p.residual_seen);
+
+    let coverage = if invariants.iter().any(|e| {
+        matches!(e.invariant, InvariantId::EgressAuth | InvariantId::NoFailopen) && e.checked > 0
+    }) {
+        Coverage::DataPlane
+    } else {
+        Coverage::ControlPlaneOnly
+    };
+
+    RunSummary {
+        controller_phase_at_end: last.map(|p| p.phase),
+        desired_generation: last
+            .map(|p| p.desired_generation)
+            .unwrap_or(tl.desired_generation_at_end)
+            .max(tl.desired_generation_at_end),
+        observed_generation: last.map(|p| p.observed_generation).unwrap_or(0),
+        converged_proven_at_end,
+        coverage,
     }
 }
 

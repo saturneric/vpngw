@@ -17,7 +17,7 @@ use vpngw_evidence::reader::LoadedRun;
 use vpngw::verify::harness::deployment;
 use vpngw::verify::harness::faults::Fault;
 use vpngw::verify::harness::runner;
-use vpngw_evidence::report::Outcome;
+use vpngw_evidence::report::Requirements;
 
 #[derive(Parser)]
 #[command(name = "vpngw-test", about = "Verification harness and evidence verifier for vpngw")]
@@ -45,6 +45,19 @@ enum Command {
         /// wrong thing.
         #[arg(long)]
         require_real: bool,
+        /// Require at least one packet to have been judged.
+        ///
+        /// Stronger than `--require-real`: a real-kernel run that only reconciled a control
+        /// plane still says nothing about where traffic went.
+        #[arg(long)]
+        require_data_plane: bool,
+        /// Require the run to have proved it converged.
+        ///
+        /// For operators asking the operational question. A verified `Pass` means every
+        /// invariant held — including in a run that failed safely and never got where it was
+        /// going — so wanting the exit code to answer "and did it work?" has to be asked for.
+        #[arg(long)]
+        require_converged: bool,
         /// Print the machine-readable verdict instead of the human summary.
         #[arg(long)]
         json: bool,
@@ -135,7 +148,14 @@ fn parse_probe(line: &str) -> Option<(String, String, u16)> {
 
 fn main() -> ExitCode {
     match Cli::parse().command {
-        Command::Verify { bundle, strict, require_real, json } => {
+        Command::Verify {
+            bundle,
+            strict,
+            require_real,
+            require_data_plane,
+            require_converged,
+            json,
+        } => {
             let report = verify_bundle(&bundle);
 
             // The verdict lands next to the evidence it was drawn from, so a CI artifact
@@ -161,20 +181,16 @@ fn main() -> ExitCode {
                 print!("{}", report.human());
             }
 
-            let mut outcome = report.outcome;
-            if require_real && outcome == Outcome::Pass && !report.source.is_real() {
-                eprintln!(
-                    "\n--require-real: this run's evidence is {}, which cannot speak for \
-                     packet behaviour",
-                    report.source
-                );
-                outcome = Outcome::Fail;
+            let req = Requirements {
+                real_kernel: require_real,
+                data_plane: require_data_plane,
+                strict,
+                converged: require_converged,
+            };
+            for line in report.unmet(&req) {
+                eprintln!("\n{line}");
             }
-            if strict && outcome == Outcome::Inconclusive {
-                eprintln!("\n--strict: an undecided run is not a pass");
-                outcome = Outcome::Fail;
-            }
-            ExitCode::from(outcome.exit_code())
+            ExitCode::from(report.gated(&req).exit_code())
         }
 
         Command::Dataplane { out, config, scenario, seed, fault, undeclared } => {
