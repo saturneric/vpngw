@@ -73,6 +73,21 @@ fn scenarios_hold_over_a_real_kernel() {
         match driver::run(&s, &mut backend, Seed(42)).unwrap_or_else(|e| panic!("{e}")) {
             driver::Run::Ran(out) => {
                 assert!(!out.segments.is_empty(), "{}", out.human());
+                // Say what ran and what it concluded. A tier that prints only "ok" makes a
+                // scenario that quietly stopped exercising anything indistinguishable from one
+                // that still proves its property.
+                println!(
+                    "E3r {:<34} {:?}  segments={} converged_at_end={}",
+                    s.name,
+                    out.outcome(),
+                    out.segments.len(),
+                    out.converged_proven_at_end()
+                );
+                if out.outcome() != vpngw_evidence::report::Outcome::Pass {
+                    for seg in &out.segments {
+                        println!("{}", seg.human);
+                    }
+                }
             }
             // Declared, with the step and the reason. The marker is the record that this
             // scenario did not run here and why — the one thing a tier must never leave silent.
