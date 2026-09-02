@@ -204,7 +204,23 @@ vpngw-test verify ./evidence/run-1        # reach a verdict, later, anywhere
 
 Exit codes are `0` pass, `1` fail, `2` the bundle is not usable evidence, `3` undecided.
 `--strict` treats undecided as failure (for CI); `--require-real` rejects a pass drawn from a
-simulated kernel.
+simulated kernel, `--require-data-plane` one that never saw a packet, and `--require-converged`
+one that did not reach its desired state.
+
+That last flag exists because **a pass is not a success report**. `Pass` means the evidence
+proves every applicable invariant held — including for a run whose firewall installation failed,
+which then skipped everything else and never brought the client interface up. That run failed
+safely, and saying so is the whole point. So every report prints the operational result beside
+the verdict, and they are allowed to disagree:
+
+```
+Verification:       PASS
+Controller phase:   DEGRADED
+Generation:         desired 1, observed 0
+Converged at end:   no
+Coverage:           control plane only (no packet observed)
+Evidence source:    real kernel 6.18.40 (netns vpngw-e2e-gw)
+```
 
 A bundle is self-contained — the configuration, the desired policy, every observation of the
 kernel, the decisions and actions, and any traffic that was injected — so a CI failure can be
@@ -218,7 +234,6 @@ evidence/<run-id>/
   events.jsonl       the trace, one typed JSON object per line
   snapshots/         observed kernel state, referenced by id from the trace
   artifacts/         independent readbacks (ip rule, ip route)
-  verdict.json       the verifier's report
 ```
 
 What the verifier checks is deliberately narrow and independently expressed: that nothing ever
@@ -229,7 +244,67 @@ controller *should* have chosen — that would just be a second implementation t
 
 One asymmetry is worth knowing about: a flow that never arrives anywhere leaves the run
 **undecided** rather than passing. Silence is equally consistent with the kill-switch working
-and with a broken listener, so proving a drop takes positive evidence.
+and with a broken listener, so proving a drop takes positive evidence. Two checked-in bundles are
+the matched pair — a deleted upstream route, where the kill-switch is caught eating the packet
+between two counters, and a blackholed one, where the packet is discarded during the route lookup
+before anything is watching. Identical symptom, different evidence, different verdict.
+
+### Testing the verifier
+
+A verification system that only ever reports success is worse than none, so the checks are
+themselves checked. `crates/evidence/tests/sensitivity.rs` takes a bundle that passes and doctors
+it one way at a time — deleting the record of a kernel write, moving an observation to before the
+work it certifies, claiming convergence no published phase supports — resealing each so the
+digest agrees, and asserts the exact non-pass outcome it must produce.
+`tests/sensitivity_controller.rs` does the same from the other end, with observers that fabricate
+their answers from the plan and actors that keep authority they were handed.
+
+Sequences get their own suite. `tests/scenarios_fake.rs` drives the real controller through
+ordered events — a fault that recovers and returns, several subsystems broken at once, a new
+policy arriving mid-repair — because those are the situations a gateway is actually in and none
+of them is reachable from a single startup pass.
+
+The evidence tiers differ in what they are *able* to prove, and the difference is deliberate:
+
+| tier | kernel | proves |
+|---|---|---|
+| **E0** | in-memory | the state machine — generations, the diff→action→write chain, authority, failures at every point a pass can fail. A fake's observation and its readback are two views of one model, so their agreement is self-consistency, never fidelity |
+| **E1** | real namespaces, nftables, packets | where a packet actually went, in both address families, and whether the kill-switch is what stopped it |
+| **E2** | real WireGuard | the deployment shape: devices, peers, keys and endpoints, read back with `wg` rather than with the controller's own observation |
+| **E3** | either | ordered sequences — faults that recur, several subsystems broken at once, a policy arriving mid-repair |
+| **lifecycle** | real, real binary | the program rather than the loop: a SIGTERM leaves the data plane up for the incoming process, an explicit stop takes it down client-interface first, and a restart over a correct gateway plans nothing |
+| **replay** | none | that a frozen bundle still draws the verdict it was frozen with |
+
+`docs/verification-matrix.md` is the invariant-by-tier table, including the cells that are empty
+on purpose; a test asserts every invariant appears in it, so it cannot quietly fall behind.
+
+Tests that need a real kernel skip themselves when the machine cannot host them, which is right
+on a laptop and dangerous in CI, where a skip and a pass look identical. Each records a marker
+saying what it did and why; `VPNGW_REQUIRE_TIER` turns a skip into a failure, and
+`scripts/check-tiers.sh` reads the markers afterwards and distinguishes "this machine cannot"
+from "something that should have been installed was not".
+
+## Before it starts
+
+`vpngw --doctor` reports what the machine can do, separately from what it is currently
+configured to do:
+
+```
+UNSUPPORTED (this platform cannot):
+  wireguard                        this kernel has no WireGuard support
+
+SUPPORTED BUT MISCONFIGURED (this host is not set up for it):
+  net.ipv4.ip_forward              is 0, needs 1
+                                     set it in the compose `sysctls:` block as
+                                     `net.ipv4.ip_forward: "1"` …
+```
+
+The two are different problems with different fixes, and exit differently (`4` and `5`). Drift
+in state the daemon owns — a missing rule, a route, a peer — appears in neither: it is repaired
+continuously, and refusing to start over the thing starting would fix would be backwards.
+
+The same check runs at startup, before anything is programmed, so a machine that cannot finish
+the job stops with nothing changed rather than part of a gateway built.
 
 ## Build notes
 
@@ -238,4 +313,5 @@ and with a broken listener, so proving a drop takes positive evidence.
 - Kernel dataplane requires `NET_ADMIN` and a host `wireguard` module. Compilation, the
   test suite, `--check`, `--dump-nft`, `--no-kernel`, and `--dns-only` run anywhere.
 - `./scripts/test-kernel.sh` runs the tests that need a real kernel — routing and packet
-  conformance, and the data-plane evidence tier — in a privileged container.
+  conformance, the data-plane evidence tier, and the full WireGuard deployment — in a privileged
+  container, demanding that every tier actually runs rather than accepting a skip.

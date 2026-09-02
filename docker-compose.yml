@@ -21,7 +21,7 @@ services:
     # (`ssh -L 51821:localhost:51821 host`) or through the tunnel itself.
     ports:
       - "51820:51820/udp"
-      - "127.0.0.1:51821:51821/tcp"
+      - "51821:8080/tcp"
     cap_add:
       - NET_ADMIN
     environment:
@@ -78,8 +78,10 @@ services:
   adguardhome:
     image: adguard/adguardhome
     volumes:
-      - /data/adguardhome/work:/opt/adguardhome/work
-      - /data/adguardhome/conf:/opt/adguardhome/conf
+      - adguardhome-work:/opt/adguardhome/work
+      - adguardhome-conf:/opt/adguardhome/conf
+    ports:
+      - "3000:3000/tcp"
     networks:
       vpn:
         ipv4_address: 172.31.0.16
@@ -88,6 +90,8 @@ services:
 
 volumes:
   vpngw-state:
+  adguardhome-work:
+  adguardhome-conf:
 
 networks:
   vpn:
