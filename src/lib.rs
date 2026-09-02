@@ -15,6 +15,7 @@ pub mod netlink;
 pub mod ruleset;
 pub mod state;
 pub mod trace;
+pub mod verify;
 pub mod wg;
 
 /// The crate version (`Cargo.toml`).

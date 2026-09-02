@@ -16,6 +16,14 @@ use clap::Parser;
 use tracing::{info, warn};
 use tracing_subscriber::{prelude::*, EnvFilter};
 
+use vpngw_evidence::bundle::BundleLayout;
+use vpngw_evidence::ids::{RunId, ScenarioId, Seed};
+use vpngw_evidence::schema::{
+    BuildInfo, CapabilitySnapshot, EvidenceSource, HostInfo, RunOutcome,
+};
+use vpngw_evidence::sink::{NoopSink, TraceSink};
+use vpngw_evidence::writer::{EvidenceWriter, StartOpts};
+
 use vpngw::config::{self, Config};
 use vpngw::{actors, api, controller, dns, net, ruleset, state, trace};
 
@@ -75,6 +83,21 @@ struct Cli {
     /// For local development on a host without NET_ADMIN.
     #[arg(long)]
     no_kernel: bool,
+
+    /// Record a verification evidence bundle into this directory.
+    ///
+    /// The daemon behaves identically either way; this only decides whether what it wanted,
+    /// saw, decided and did is written down. The directory must not already contain a run.
+    #[arg(long, value_name = "DIR", env = "VPNGW_EVIDENCE_DIR")]
+    evidence_dir: Option<PathBuf>,
+
+    /// Scenario name recorded in the evidence bundle.
+    #[arg(long, value_name = "NAME", default_value = "daemon")]
+    scenario_id: String,
+
+    /// Seed recorded in the evidence bundle, so a run can be reproduced.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    seed: u64,
 }
 
 #[tokio::main]
@@ -92,6 +115,21 @@ async fn main() -> Result<()> {
 
     info!(path = %cli.config.display(), "loaded configuration");
     log_summary(&cfg);
+
+    // Evidence, if this run is being recorded. `NoopSink` otherwise, and the daemon cannot
+    // tell the difference: every code path below is the same either way.
+    let evidence_writer = match &cli.evidence_dir {
+        Some(dir) => {
+            let writer = Arc::new(start_evidence(dir, &cli, &cfg)?);
+            info!(dir = %dir.display(), run = %writer.run_id(), "recording verification evidence");
+            Some(writer)
+        }
+        None => None,
+    };
+    let evidence: Arc<dyn TraceSink> = match &evidence_writer {
+        Some(w) => w.clone(),
+        None => Arc::new(NoopSink),
+    };
 
     // `--check` stays offline and fast (used in CI/pre-flight): validate only, no rule-set
     // fetch.
@@ -130,7 +168,7 @@ async fn main() -> Result<()> {
     let tracker = trace::Tracker::new();
 
     if cli.dns_only {
-        let routes = dns::spawn(&cfg, tracker.clone()).await?;
+        let routes = dns::spawn(&cfg, tracker.clone(), evidence.clone()).await?;
         spawn_ruleset_refresh(base_cfg.clone(), cfg.clone(), routes, None, None);
         info!("resolver-only mode; Ctrl-C or SIGTERM to exit");
         // SIGTERM as well as SIGINT: under Docker this mode was killed ungracefully, since
@@ -157,7 +195,7 @@ async fn main() -> Result<()> {
     // Resolver plane: DNS server (DoH forward + domain steering). Publishes a flag the
     // controller observes, instead of being probed with a fresh TCP connection every check.
     let resolver_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let routes = dns::spawn(&cfg, tracker.clone()).await?;
+    let routes = dns::spawn(&cfg, tracker.clone(), evidence.clone()).await?;
     resolver_up.store(true, std::sync::atomic::Ordering::Relaxed);
 
     let store = Arc::new(tokio::sync::Mutex::new(store));
@@ -206,7 +244,7 @@ async fn main() -> Result<()> {
             )?
         };
         let kernel = Arc::new(actors::RealKernel::new(resolver_up.clone()));
-        Some(controller::start(kernel, plan, build).await?)
+        Some(controller::start_traced(kernel, plan, build, evidence.clone()).await?)
     };
 
     // Periodically re-fetch rule-sets, hot-swap the DNS steering table, and hand the
@@ -222,6 +260,13 @@ async fn main() -> Result<()> {
     // Tear the kernel data plane down only when we are really going away: an interactive
     // Ctrl-C, or an explicit --teardown-on-exit. A SIGTERM restart or upgrade leaves it in
     // place so forwarded traffic keeps flowing until the incoming process converges over it.
+    let converged = ctrl.as_ref().is_some_and(|c| c.status().healthy());
+    if let Some(w) = evidence_writer.as_ref() {
+        if let Err(e) = w.finish(RunOutcome::Completed, converged) {
+            warn!(error = %e, "could not seal the evidence bundle");
+        }
+    }
+
     if let Some(ctrl) = &ctrl {
         if cli.teardown_on_exit || reason == api::ShutdownReason::Interactive {
             match ctrl.teardown().await {
@@ -405,4 +450,72 @@ fn log_summary(cfg: &Config) {
         "resolver plane"
     );
     info!(ui = %cfg.ui.listen, "management api");
+}
+
+/// Open an evidence bundle for this run.
+///
+/// Records identity, what the environment can actually do, and the configuration the run was
+/// driven by — before anything is programmed, so a bundle explains itself even if the daemon
+/// falls over on its first pass.
+fn start_evidence(dir: &std::path::Path, cli: &Cli, cfg: &Config) -> Result<EvidenceWriter> {
+    let kernel_release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let opts = StartOpts {
+        run_id: RunId(format!("{:032x}", rand::random::<u128>())),
+        scenario_id: ScenarioId::new(&cli.scenario_id),
+        seed: Seed(cli.seed),
+        source: EvidenceSource::RealKernel {
+            kernel_release: kernel_release.clone(),
+            netns: std::fs::read_link("/proc/self/ns/net")
+                .ok()
+                .map(|p| p.display().to_string()),
+        },
+        software: BuildInfo {
+            version: vpngw::VERSION.to_string(),
+            git_sha: vpngw::GIT_SHA.to_string(),
+        },
+        harness_rev: String::from("daemon"),
+        host: HostInfo {
+            kernel: kernel_release.clone(),
+            hostname: std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+        },
+        stream: String::from("main"),
+    };
+    let _ = BundleLayout::new(dir);
+    let writer = EvidenceWriter::start(dir, opts)?;
+    writer.record_capabilities(&CapabilitySnapshot {
+        root: nix_geteuid_is_root(),
+        netns: true,
+        nft: which("nft"),
+        wireguard: std::path::Path::new("/sys/module/wireguard").exists(),
+        kernel: kernel_release,
+    })?;
+    // `Key` and `Secret` render as `<redacted>` wherever they serialize, so this carries no
+    // key material by construction rather than by remembering to strip it.
+    writer.record_config(&serde_yaml::to_string(cfg)?)?;
+    Ok(writer)
+}
+
+/// Whether this process is running as root, without pulling in a crate for one syscall.
+fn nix_geteuid_is_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .map(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(2))
+                .is_some_and(|euid| euid == "0")
+        })
+        .unwrap_or(false)
+}
+
+/// Whether a binary is on `PATH`.
+fn which(bin: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths).any(|d| d.join(bin).exists())
+        })
+        .unwrap_or(false)
 }

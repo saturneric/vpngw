@@ -16,7 +16,10 @@ use rtnetlink::packet_route::route::RouteAttribute;
 use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute};
 use rtnetlink::{Handle, IpVersion, LinkUnspec, LinkWireguard, RouteMessageBuilder};
 
+use crate::net::authority::MutationAuthority;
 use crate::net::routing::{PolicyRule, Selector};
+use vpngw_evidence::control::{WriteOp, WriteTarget};
+use vpngw_evidence::records::{Cidr, Family, RouteRecord};
 
 /// Open a netlink connection and spawn its background task, returning a handle.
 pub fn connect() -> Result<Handle> {
@@ -38,10 +41,15 @@ pub async fn link_index(handle: &Handle, name: &str) -> Result<Option<u32>> {
 }
 
 /// Ensure a WireGuard-type link with `name` exists, returning its index.
-pub async fn ensure_wireguard_link(handle: &Handle, name: &str) -> Result<u32> {
+pub async fn ensure_wireguard_link(
+    auth: &MutationAuthority,
+    handle: &Handle,
+    name: &str,
+) -> Result<u32> {
     if let Some(idx) = link_index(handle, name).await? {
-        return Ok(idx);
+        return Ok(idx); // Already there: nothing changes, so nothing is recorded.
     }
+    auth.record(WriteOp::LinkAdd, WriteTarget::Link { name: name.to_string() })?;
     handle
         .link()
         .add(LinkWireguard::new(name).build())
@@ -54,7 +62,8 @@ pub async fn ensure_wireguard_link(handle: &Handle, name: &str) -> Result<u32> {
 }
 
 /// Bring a link administratively up.
-pub async fn set_up(handle: &Handle, index: u32) -> Result<()> {
+pub async fn set_up(auth: &MutationAuthority, handle: &Handle, name: &str, index: u32) -> Result<()> {
+    auth.record(WriteOp::LinkSet, WriteTarget::Link { name: name.to_string() })?;
     handle
         .link()
         .set(LinkUnspec::new_with_index(index).up().build())
@@ -65,7 +74,14 @@ pub async fn set_up(handle: &Handle, index: u32) -> Result<()> {
 }
 
 /// Set a link's MTU. Idempotent (re-setting the same MTU is a no-op at the kernel).
-pub async fn set_mtu(handle: &Handle, index: u32, mtu: u32) -> Result<()> {
+pub async fn set_mtu(
+    auth: &MutationAuthority,
+    handle: &Handle,
+    name: &str,
+    index: u32,
+    mtu: u32,
+) -> Result<()> {
+    auth.record(WriteOp::LinkSet, WriteTarget::Link { name: name.to_string() })?;
     handle
         .link()
         .set(LinkUnspec::new_with_index(index).mtu(mtu).build())
@@ -76,8 +92,9 @@ pub async fn set_mtu(handle: &Handle, index: u32, mtu: u32) -> Result<()> {
 }
 
 /// Delete a link by name. A link that is already gone is not an error.
-pub async fn del_link(handle: &Handle, name: &str) -> Result<()> {
+pub async fn del_link(auth: &MutationAuthority, handle: &Handle, name: &str) -> Result<()> {
     let Some(idx) = link_index(handle, name).await? else { return Ok(()) };
+    auth.record(WriteOp::LinkDel, WriteTarget::Link { name: name.to_string() })?;
     handle
         .link()
         .del(idx)
@@ -88,13 +105,39 @@ pub async fn del_link(handle: &Handle, name: &str) -> Result<()> {
 }
 
 /// Add an address to a link, ignoring "already exists".
-pub async fn ensure_address(handle: &Handle, index: u32, ip: IpAddr, prefix: u8) -> Result<()> {
+pub async fn ensure_address(
+    auth: &MutationAuthority,
+    handle: &Handle,
+    link: &str,
+    index: u32,
+    ip: IpAddr,
+    prefix: u8,
+) -> Result<()> {
+    auth.record(
+        WriteOp::AddrAdd,
+        WriteTarget::Address { link: link.to_string(), addr: Cidr::new(ip, prefix) },
+    )?;
     let res = handle.address().add(index, ip, prefix).execute().await;
     ignore_exists(res).with_context(|| format!("adding address {ip}/{prefix} to link {index}"))
 }
 
 /// Add a `default via dev <index>` route into a specific table (v4 or v6).
-pub async fn add_default_route(handle: &Handle, index: u32, table: u32, v6: bool) -> Result<()> {
+pub async fn add_default_route(
+    auth: &MutationAuthority,
+    handle: &Handle,
+    oif: &str,
+    index: u32,
+    table: u32,
+    v6: bool,
+) -> Result<()> {
+    auth.record(
+        WriteOp::RouteAdd,
+        WriteTarget::Route(RouteRecord {
+            table,
+            oif: oif.to_string(),
+            family: if v6 { Family::V6 } else { Family::V4 },
+        }),
+    )?;
     let res = if v6 {
         let route = RouteMessageBuilder::<Ipv6Addr>::new()
             .destination_prefix(Ipv6Addr::UNSPECIFIED, 0)
@@ -240,7 +283,12 @@ pub async fn has_default_route(handle: &Handle, table: u32, v6: bool) -> Result<
 ///
 /// Replaces the old blanket purge: converging one stale rule should remove exactly that rule,
 /// not every rule carrying one of our marks.
-pub async fn del_policy_rule(handle: &Handle, want: &PolicyRule) -> Result<()> {
+pub async fn del_policy_rule(
+    auth: &MutationAuthority,
+    handle: &Handle,
+    want: &PolicyRule,
+) -> Result<()> {
+    auth.record(WriteOp::RuleDel, WriteTarget::Rule(want.record()))?;
     for v in [IpVersion::V4, IpVersion::V6] {
         let mut msgs = Vec::new();
         let mut rules = handle.rule().get(v).execute();
@@ -275,12 +323,17 @@ fn rule_matches(msg: &rtnetlink::packet_route::rule::RuleMessage, want: &PolicyR
 
 /// Add an `ip rule` matching `fwmark` that looks up `table` (v4 or v6), at `priority`.
 pub async fn add_fwmark_rule(
+    auth: &MutationAuthority,
     handle: &Handle,
     fwmark: u32,
     table: u32,
     priority: u32,
     v6: bool,
 ) -> Result<()> {
+    auth.record(
+        WriteOp::RuleAdd,
+        WriteTarget::Rule(PolicyRule { selector: Selector::FwMark(fwmark), table, priority }.record()),
+    )?;
     let res = if v6 {
         handle
             .rule()
@@ -309,12 +362,19 @@ pub async fn add_fwmark_rule(
 
 /// Add an `ip rule` matching input interface that looks up `table` (v4 or v6).
 pub async fn add_iif_rule(
+    auth: &MutationAuthority,
     handle: &Handle,
     iif: &str,
     table: u32,
     priority: u32,
     v6: bool,
 ) -> Result<()> {
+    auth.record(
+        WriteOp::RuleAdd,
+        WriteTarget::Rule(
+            PolicyRule { selector: Selector::Iif(iif.to_string()), table, priority }.record(),
+        ),
+    )?;
     let res = if v6 {
         handle
             .rule()
