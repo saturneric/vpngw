@@ -292,7 +292,7 @@ table inet vpngw_corrupt {{
 }}
 "#
                 );
-                let path = std::env::temp_dir().join("vpngw-e2e-corrupt.nft");
+                let path = std::env::temp_dir().join(format!("vpngw-e2e-corrupt-{}.nft", std::process::id()));
                 std::fs::write(&path, script)?;
                 sh(&format!("ip netns exec {NS_GW} nft -f {}", path.display()))?;
             }

@@ -14,10 +14,14 @@
 //! evidence layer. E0 and E1 establish that the schema, writer and verifier work before any of
 //! E2's orchestration is in the picture.
 
+pub mod corroborate;
 pub mod deployment;
 pub mod fake_kernel;
 pub mod faults;
 pub mod intent;
+pub mod netns;
 pub mod observer;
+pub mod plans;
 pub mod runner;
+pub mod scenario;
 pub mod topology;

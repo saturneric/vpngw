@@ -270,7 +270,9 @@ fn tmp_file(name: &str, body: &str) -> Result<String> {
 pub fn build_plan(cfg: &Config, keys: &Keys) -> Result<PolicyPlan> {
     PolicyPlan::from_config(
         cfg,
-        "eth0",
+        // Honour the configured uplink, as the E1 builder does. Hardcoding a name ties the
+        // tier to hosts whose real interface happens to be called something else.
+        &cfg.routing.uplink.clone().unwrap_or_else(|| "eth0".to_string()),
         &crate::net::marks::Marks::preview(cfg),
         &crate::net::tables::Tables::preview(cfg),
         &keys.server.private,
@@ -695,7 +697,8 @@ fn run_traffic(
         dns_port: plan.firewall.dns_port,
     };
     // The counters straddling the forward hook, so a drop can be proved rather than inferred.
-    enter_gateway(|| topo.install_observers(&harness))?;
+    let paths = topo.egress_paths(plan);
+    enter_gateway(|| topo.install_observers(&harness, &paths))?;
 
     // An observation of the converged gateway, corroborated two ways: `ip` for the routing
     // state and `wg` for the devices. This is the only tier where the second one means
@@ -722,26 +725,6 @@ fn gateway_ip(plan: &PolicyPlan) -> std::net::IpAddr {
 /// Building it beforehand would leave those threads in the host namespace, quietly reading the
 /// wrong kernel while everything else read the right one.
 fn enter_gateway<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
-    let previous = std::fs::File::open("/proc/self/ns/net").context("opening our namespace")?;
-    let target = std::fs::File::open(format!("/var/run/netns/{NS_GW}"))
-        .with_context(|| format!("opening the {NS_GW} namespace"))?;
-    setns(&target)?;
-    let out = f();
-    setns(&previous)?;
-    out
+    super::netns::in_netns(NS_GW, f)
 }
 
-fn setns(file: &std::fs::File) -> Result<()> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: a plain syscall with a valid fd; nothing is borrowed across it.
-    let rc = unsafe { libc_setns(file.as_raw_fd(), 0) };
-    if rc != 0 {
-        anyhow::bail!("setns failed: {}", std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-extern "C" {
-    #[link_name = "setns"]
-    fn libc_setns(fd: i32, nstype: i32) -> i32;
-}

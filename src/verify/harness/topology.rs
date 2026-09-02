@@ -30,6 +30,9 @@
 use std::process::Command;
 
 use anyhow::{Context, Result};
+use vpngw_evidence::dataplane::ObserverKind;
+
+use super::observer::EgressPath;
 use vpngw_evidence::control::{NftCmd, NftCmdKind, NftObject, WriteOp, WriteTarget};
 use vpngw_evidence::records::{ReadbackDoc, RouteRecord, RuleRecord, SelectorRecord};
 
@@ -204,7 +207,7 @@ impl Topology {
         let topo = Topology { wg, uplink, tunnel, dns_port };
         topo.install_routing(auth, plan)?;
         topo.install_firewall(auth, plan)?;
-        topo.install_observers(auth)?;
+        topo.install_observers(auth, &topo.egress_paths(plan))?;
         Ok(topo)
     }
 
@@ -268,7 +271,11 @@ impl Topology {
     /// another just after turn "the packet never arrived" into "the packet entered the forward
     /// hook and did not leave it" — which is the difference between an inconclusive run and a
     /// verified one.
-    pub fn install_observers(&self, auth: &MutationAuthority) -> Result<()> {
+    pub fn install_observers(
+        &self,
+        auth: &MutationAuthority,
+        paths: &[EgressPath],
+    ) -> Result<()> {
         auth.record(
             WriteOp::NftApply {
                 cmds: vec![NftCmd {
@@ -279,8 +286,24 @@ impl Topology {
             },
             WriteTarget::NftTable { name: OBSERVE_TABLE.into() },
         )?;
-        let (wg, uplink, tunnel, port) =
-            (&self.wg, &self.uplink, &self.tunnel, self.dns_port);
+        let (wg, port) = (&self.wg, self.dns_port);
+
+        // One counter pair per watched path, both halves gated identically so that `pre` and
+        // `post` for a path can only ever be compared against each other.
+        let mut pre_rules = String::new();
+        let mut post_rules = String::new();
+        let mut decls = String::new();
+        for p in paths {
+            let (oif, slug) = (&p.oif, &p.slug);
+            pre_rules.push_str(&format!(
+                "    iifname \"{wg}\" oifname \"{oif}\" counter name \"{slug}_pre\"\n"
+            ));
+            post_rules.push_str(&format!(
+                "    iifname \"{wg}\" oifname \"{oif}\" counter name \"{slug}_post\"\n"
+            ));
+            decls.push_str(&format!("  counter {slug}_pre {{ }}\n  counter {slug}_post {{ }}\n"));
+        }
+
         let script = format!(
             r#"
 table inet {OBSERVE_TABLE} {{
@@ -289,30 +312,45 @@ table inet {OBSERVE_TABLE} {{
   }}
   chain fwd_pre {{
     type filter hook forward priority -10; policy accept;
-    iifname "{wg}" oifname "{uplink}" counter name "pre_uplink"
-    iifname "{wg}" oifname "{tunnel}" counter name "pre_tunnel"
-  }}
+{pre_rules}  }}
   chain fwd_post {{
     type filter hook forward priority 10; policy accept;
-    iifname "{wg}" oifname "{uplink}" counter name "post_uplink"
-    iifname "{wg}" oifname "{tunnel}" counter name "post_tunnel"
-  }}
+{post_rules}  }}
   chain input {{
     type filter hook input priority 10; policy accept;
     iifname "{wg}" udp dport {port} counter name "to_resolver"
   }}
-  counter pre_uplink {{ }}
-  counter pre_tunnel {{ }}
-  counter post_uplink {{ }}
-  counter post_tunnel {{ }}
-  counter to_resolver {{ }}
+{decls}  counter to_resolver {{ }}
 }}
 "#
         );
-        let path = std::env::temp_dir().join("vpngw-e2e-observe.nft");
+        let path =
+            std::env::temp_dir().join(format!("vpngw-e2e-observe-{}.nft", std::process::id()));
         std::fs::write(&path, script).context("writing the observation table")?;
         sh(&format!("ip netns exec {NS_GW} nft -f {}", path.display()))?;
         Ok(())
+    }
+
+    /// The paths this topology can watch, derived from the plan rather than hardcoded.
+    ///
+    /// `Direct` answers to the uplink here because that is the only non-tunnel link an E1
+    /// topology has; a topology with a LAN bridge adds its own `DirectSystem` path.
+    pub fn egress_paths(&self, plan: &crate::net::plan::PolicyPlan) -> Vec<EgressPath> {
+        let mut paths = vec![EgressPath {
+            oif: self.uplink.clone(),
+            observer: ObserverKind::DirectUplink,
+            slug: "uplink".into(),
+            netns: NS_UPLINK.to_string(),
+        }];
+        for (i, up) in plan.upstreams.iter().enumerate() {
+            paths.push(EgressPath {
+                oif: up.iface.clone(),
+                observer: ObserverKind::Upstream { name: up.name.clone() },
+                slug: format!("tunnel{i}"),
+                netns: NS_UPSTREAM.to_string(),
+            });
+        }
+        paths
     }
 
     /// Stamp a conntrack mark on one client flow, before the daemon's own steering runs.

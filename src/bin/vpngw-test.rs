@@ -285,6 +285,13 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            // Announce the bind, so the harness can wait for a fact instead of sleeping. The
+            // old 200ms guess was the only real race left in the observation path, and when it
+            // lost, a packet that arrived before the socket existed read as a drop.
+            println!("{}", serde_json::json!({"ready": true, "port": port}));
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+
             let mut buf = [0u8; 2048];
             loop {
                 let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };

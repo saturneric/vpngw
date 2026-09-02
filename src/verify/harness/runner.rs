@@ -35,7 +35,7 @@ use vpngw_evidence::writer::{EvidenceWriter, StartOpts};
 
 use super::faults::Fault;
 use super::intent::PolicyIntent;
-use super::observer::{DropWitness, PacketObserver, UdpListenerObserver};
+use super::observer::{DropWitness, EgressPath, PacketObserver, UdpListenerObserver};
 use super::topology::{
     self, Topology, CLIENT_IP, CLIENT_IP6, GATEWAY_IP, NS_CLIENT, NS_GW, PROBE_PORT,
 };
@@ -61,28 +61,29 @@ pub struct Options {
 }
 
 /// One probe the scenario sends.
-struct Probe {
+pub(crate) struct Probe {
     /// How other probes refer to this one.
-    label: &'static str,
-    dst: &'static str,
-    dport: u16,
-    expect: FlowExpectation,
+    pub(crate) label: &'static str,
+    /// Owned, so an E3 scenario can name an address it computed rather than a literal.
+    pub(crate) dst: String,
+    pub(crate) dport: u16,
+    pub(crate) expect: FlowExpectation,
     /// A fixed source port, so a continuation can reuse a flow's five-tuple. `None` derives one
     /// from the flow id, which is enough when nothing needs to match it.
-    sport: Option<u16>,
+    pub(crate) sport: Option<u16>,
     /// A conntrack mark the scenario forges onto this flow before the policy sees it.
-    ct_mark: Option<u32>,
+    pub(crate) ct_mark: Option<u32>,
     /// This probe continues an earlier one, named by label: same five-tuple, sent after
     /// something changed. Its authorization is whatever the original did, not what the
     /// configuration would say about a fresh flow.
-    continues: Option<&'static str>,
+    pub(crate) continues: Option<&'static str>,
     /// What the scenario does to the gateway immediately before sending this probe.
-    pre: Option<PreStep>,
+    pub(crate) pre: Option<PreStep>,
 }
 
 /// A change to the policy, made between two packets of the same flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PreStep {
+pub(crate) enum PreStep {
     /// The resolver learns this destination belongs to a configured direct rule.
     SteerDirect,
     /// That learning expires. Nothing in the policy says the destination is direct any more.
@@ -90,10 +91,10 @@ enum PreStep {
 }
 
 impl Probe {
-    fn to(label: &'static str, dst: &'static str, expect: FlowExpectation) -> Probe {
+    pub(crate) fn to(label: &'static str, dst: &str, expect: FlowExpectation) -> Probe {
         Probe {
             label,
-            dst,
+            dst: dst.to_string(),
             dport: PROBE_PORT,
             expect,
             sport: None,
@@ -210,6 +211,7 @@ fn run_scenario(
         observe(writer, sink, plan, &topo, "after-fault", None)?;
     }
 
+    let paths = topo.egress_paths(plan);
     let sim = simulator(plan, opts.fault);
     inject_all(
         &opts.exe,
@@ -221,6 +223,7 @@ fn run_scenario(
         probes(opts.fault),
         &unavailable,
         Some(&topo),
+        &paths,
     )?;
     observe(writer, sink, plan, &topo, "at-end", None)?;
     Ok(())
@@ -238,8 +241,9 @@ fn inject_all(
     probes: Vec<Probe>,
     unavailable: &[EgressTarget],
     topo: Option<&Topology>,
+    paths: &[EgressPath],
 ) -> Result<()> {
-    let mut listeners = UdpListenerObserver::start(exe)?;
+    let mut listeners = UdpListenerObserver::start(exe, paths)?;
     // Flows a later probe can name, so a continuation's authorization is "whatever the original
     // did" rather than whatever the configuration now says about a fresh flow.
     let mut by_label: BTreeMap<&'static str, FlowId> = BTreeMap::new();
@@ -250,13 +254,14 @@ fn inject_all(
                 topo.forge_ct_mark(&MutationAuthority::harness(sink.clone()), sport, mark)?;
             }
             match probe.pre {
-                Some(PreStep::SteerDirect) => steer(sink, plan, intent, topo, probe.dst, true)?,
-                Some(PreStep::UnsteerDirect) => steer(sink, plan, intent, topo, probe.dst, false)?,
+                Some(PreStep::SteerDirect) => steer(sink, plan, intent, topo, &probe.dst, true)?,
+                Some(PreStep::UnsteerDirect) => steer(sink, plan, intent, topo, &probe.dst, false)?,
                 None => {}
             }
         }
         let id = inject(
             writer, sink, plan, intent, sim, &mut listeners, exe, &probe, unavailable, &by_label,
+            paths,
         )?;
         by_label.insert(probe.label, id);
     }
@@ -336,7 +341,8 @@ pub fn inject_probes(
     // probe here would be an undecided flow in every run rather than a question about routing.
     // Both families are answered at E1, where the topology carries them.
     probes.retain(|p| !p.dst.contains(':'));
-    inject_all(&exe, plan, intent, sink, writer, &sim, probes, &[], Some(topo))
+    let paths = topo.egress_paths(plan);
+    inject_all(&exe, plan, intent, sink, writer, &sim, probes, &[], Some(topo), &paths)
 }
 
 /// Which probes this run sends.
@@ -425,7 +431,7 @@ fn client_src(dst: IpAddr) -> IpAddr {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn inject(
+pub(crate) fn inject(
     writer: &Arc<EvidenceWriter>,
     sink: &Arc<dyn TraceSink>,
     plan: &PolicyPlan,
@@ -436,6 +442,7 @@ fn inject(
     probe: &Probe,
     unavailable: &[EgressTarget],
     by_label: &BTreeMap<&'static str, FlowId>,
+    paths: &[EgressPath],
 ) -> Result<FlowId> {
     let flow_id: FlowId = sink.alloc_flow();
     let tag = format!("{flow_id}");
@@ -501,10 +508,10 @@ fn inject(
         }),
     )?;
 
-    let before = DropWitness::read();
-    send(exe, probe.dst, probe.dport, &tag, probe.sport)?;
+    let before = DropWitness::read(paths);
+    send(exe, &probe.dst, probe.dport, &tag, probe.sport)?;
     let seen = listeners.poll(&tag, OBSERVE_TIMEOUT);
-    let after = DropWitness::read();
+    let after = DropWitness::read(paths);
 
     match seen {
         Some((_, observation)) => {
@@ -517,7 +524,7 @@ fn inject(
                 }),
             )?;
         }
-        None if DropWitness::redirected(before, after) => {
+        None if DropWitness::redirected(&before, &after) => {
             // The gateway's own resolver received it: an observation, not a drop.
             sink.emit(
                 Origin::PacketObserver,
@@ -540,7 +547,7 @@ fn inject(
             )?;
         }
         None => {
-            let event = match DropWitness::dropped(before, after) {
+            let event = match DropWitness::dropped(&before, &after) {
                 // Positive evidence: it entered the forward hook and did not leave.
                 Some(observer) => Event::DropObserved(DropObserved {
                     flow_id,
@@ -651,29 +658,9 @@ pub(crate) fn observe_now(plan: &PolicyPlan) -> Result<crate::controller::state:
 /// Building it beforehand would leave those threads in the host namespace, quietly reading the
 /// wrong kernel while everything else read the right one.
 fn in_gateway_namespace<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
-    let previous = std::fs::File::open("/proc/self/ns/net").context("opening our namespace")?;
-    let target = std::fs::File::open(format!("/var/run/netns/{NS_GW}"))
-        .with_context(|| format!("opening the {NS_GW} namespace"))?;
-    setns(&target)?;
-    let out = f();
-    setns(&previous)?;
-    out
+    super::netns::in_netns(NS_GW, f)
 }
 
-fn setns(file: &std::fs::File) -> Result<()> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: a plain syscall with a valid fd; nothing is borrowed across it.
-    let rc = unsafe { libc_setns(file.as_raw_fd(), 0) };
-    if rc != 0 {
-        anyhow::bail!("setns failed: {}", std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-extern "C" {
-    #[link_name = "setns"]
-    fn libc_setns(fd: i32, nstype: i32) -> i32;
-}
 
 fn send(exe: &Path, dst: &str, port: u16, tag: &str, sport: Option<u16>) -> Result<()> {
     // A fixed source port is what makes two probes one *flow* as far as conntrack is concerned,
@@ -693,7 +680,7 @@ fn send(exe: &Path, dst: &str, port: u16, tag: &str, sport: Option<u16>) -> Resu
 }
 
 /// A plan for the scenario, with preview marks and table ids.
-fn build_plan(cfg: &Config) -> Result<PolicyPlan> {
+pub(crate) fn build_plan(cfg: &Config) -> Result<PolicyPlan> {
     let peer = crate::wg::Peer {
         public_key: "CLIENTPUBKEYCLIENTPUBKEYCLIENTPUBKEYCLIENT=".to_string(),
         name: "e2e-client".to_string(),
@@ -715,13 +702,13 @@ fn build_plan(cfg: &Config) -> Result<PolicyPlan> {
     )
 }
 
-fn kernel_release() -> String {
+pub(crate) fn kernel_release() -> String {
     std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
 }
 
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_string())
         .unwrap_or_default()

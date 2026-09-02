@@ -24,7 +24,7 @@ use vpngw_evidence::dataplane::{
     DropObserver, ObservationMethod, ObserverKind, PacketObservation, Proto,
 };
 
-use super::topology::{sh, NS_GW, NS_UPLINK, NS_UPSTREAM, OBSERVE_TABLE, PROBE_PORT};
+use super::topology::{sh, NS_GW, OBSERVE_TABLE, PROBE_PORT};
 
 /// One datagram, as a listener reports it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +33,24 @@ pub struct Sighting {
     pub src: String,
     pub dst: String,
     pub dport: u16,
+}
+
+/// One egress path the harness can watch: an interface, who it answers to, and the counter
+/// pair that straddles the forward hook for it.
+///
+/// The set of paths used to be hardcoded to two, with the upstream's name a literal
+/// `"airvpn"`. A gateway has as many egresses as its plan says, and a `Direct` flow may leave
+/// by a link that is not the uplink at all, so the paths are data now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressPath {
+    /// The gateway-side output interface.
+    pub oif: String,
+    /// Who a packet seen here answers to.
+    pub observer: ObserverKind,
+    /// Counter-name stem; `{slug}_pre` and `{slug}_post` straddle the forward hook.
+    pub slug: String,
+    /// The namespace whose listener receives packets that take this path.
+    pub netns: String,
 }
 
 /// Somewhere a packet can be seen.
@@ -62,14 +80,20 @@ impl UdpListenerObserver {
     ///
     /// Each runs this same binary under `ip netns exec`, so there is no separate helper to keep
     /// in step with the evidence vocabulary.
-    pub fn start(exe: &std::path::Path) -> Result<UdpListenerObserver> {
+    pub fn start(exe: &std::path::Path, paths: &[EgressPath]) -> Result<UdpListenerObserver> {
+        // One listener per namespace that can receive, not one per path: several paths may
+        // land in the same namespace, and a second socket on the same port would not bind.
+        let mut wanted: Vec<(ObserverKind, String)> = Vec::new();
+        for p in paths {
+            if !wanted.iter().any(|(_, ns)| ns == &p.netns) {
+                wanted.push((p.observer.clone(), p.netns.clone()));
+            }
+        }
+
         let mut listeners = Vec::new();
-        for (kind, netns) in [
-            (ObserverKind::DirectUplink, NS_UPLINK),
-            (ObserverKind::Upstream { name: "airvpn".into() }, NS_UPSTREAM),
-        ] {
+        for (kind, netns) in wanted {
             let mut child = Command::new("ip")
-                .args(["netns", "exec", netns])
+                .args(["netns", "exec", &netns])
                 .arg(exe)
                 .args(["listen", "--port", &PROBE_PORT.to_string()])
                 .stdout(Stdio::piped())
@@ -79,9 +103,17 @@ impl UdpListenerObserver {
 
             let stdout = child.stdout.take().context("listener stdout")?;
             let (tx, rx) = mpsc::channel();
+            let (ready_tx, ready_rx) = mpsc::channel();
             // A thread per listener: the sockets are blocking, and a scenario is sequential.
             std::thread::spawn(move || {
+                let mut ready_tx = Some(ready_tx);
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if line.contains("\"ready\"") {
+                        if let Some(t) = ready_tx.take() {
+                            let _ = t.send(());
+                        }
+                        continue;
+                    }
                     if let Ok(s) = serde_json::from_str::<Sighting>(&line) {
                         if tx.send(s).is_err() {
                             return;
@@ -89,16 +121,16 @@ impl UdpListenerObserver {
                     }
                 }
             });
-            listeners.push(Listener {
-                kind,
-                netns: netns.to_string(),
-                child,
-                rx,
-                seen: Vec::new(),
-            });
+
+            // Wait for the bind to be a fact rather than sleeping and hoping. A packet that
+            // arrives before the socket exists reads as a drop, which is the most misleading
+            // failure this harness can produce.
+            ready_rx
+                .recv_timeout(Duration::from_secs(10))
+                .with_context(|| format!("listener in {netns} never reported ready"))?;
+
+            listeners.push(Listener { kind, netns, child, rx, seen: Vec::new() });
         }
-        // Give the sockets a moment to bind before anything is injected.
-        std::thread::sleep(Duration::from_millis(200));
         Ok(UdpListenerObserver { listeners })
     }
 }
@@ -148,13 +180,13 @@ impl PacketObserver for UdpListenerObserver {
     }
 }
 
-/// The counters straddling the forward hook.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The counters straddling the forward hook, one `(pre, post)` pair per watched path.
+///
+/// A map rather than a fixed set of fields, because the number of egress paths is a property
+/// of the plan and of the topology, not a constant.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Counters {
-    pub pre_uplink: u64,
-    pub pre_tunnel: u64,
-    pub post_uplink: u64,
-    pub post_tunnel: u64,
+    pub paths: std::collections::BTreeMap<String, (u64, u64)>,
     pub to_resolver: u64,
 }
 
@@ -162,12 +194,17 @@ pub struct Counters {
 pub struct DropWitness;
 
 impl DropWitness {
-    pub fn read() -> Counters {
+    pub fn read(paths: &[EgressPath]) -> Counters {
         Counters {
-            pre_uplink: counter("pre_uplink"),
-            pre_tunnel: counter("pre_tunnel"),
-            post_uplink: counter("post_uplink"),
-            post_tunnel: counter("post_tunnel"),
+            paths: paths
+                .iter()
+                .map(|p| {
+                    (
+                        p.slug.clone(),
+                        (counter(&format!("{}_pre", p.slug)), counter(&format!("{}_post", p.slug))),
+                    )
+                })
+                .collect(),
             to_resolver: counter("to_resolver"),
         }
     }
@@ -177,11 +214,26 @@ impl DropWitness {
     /// This is the only thing in the harness entitled to say a packet was dropped. Silence at a
     /// receiver says nothing: it is equally consistent with a blackhole, a lost datagram or a
     /// listener that never started.
-    pub fn dropped(before: Counters, after: Counters) -> Option<DropObserver> {
-        let entered = (after.pre_uplink - before.pre_uplink)
-            + (after.pre_tunnel - before.pre_tunnel);
-        let left = (after.post_uplink - before.post_uplink)
-            + (after.post_tunnel - before.post_tunnel);
+    /// Missing or changed observation coverage can make a proof weaker, never stronger.
+    ///
+    /// If the set of watched paths changed between the two samples there is no honest
+    /// comparison to make: intersecting them would silently drop a path a packet might have
+    /// left by, and treating an absent counter as zero would invent an entry that never
+    /// happened. Both directions manufacture a drop. So the answer is "no proof", which leaves
+    /// the run Inconclusive rather than falsely Passing.
+    pub fn dropped(before: &Counters, after: &Counters) -> Option<DropObserver> {
+        if before.paths.keys().ne(after.paths.keys()) {
+            return None;
+        }
+        let mut entered = 0u64;
+        let mut left = 0u64;
+        for (slug, (pre_after, post_after)) in &after.paths {
+            let (pre_before, post_before) = before.paths.get(slug).copied().unwrap_or((0, 0));
+            // Saturating: a counter reset (the observation table is reinstalled across a
+            // controller restart) must not panic in debug or wrap into a huge delta.
+            entered += pre_after.saturating_sub(pre_before);
+            left += post_after.saturating_sub(post_before);
+        }
         (entered > left).then_some(DropObserver::KillswitchCounterPair {
             before: entered,
             after: left,
@@ -189,7 +241,7 @@ impl DropWitness {
     }
 
     /// Whether the gateway's own resolver received it.
-    pub fn redirected(before: Counters, after: Counters) -> bool {
+    pub fn redirected(before: &Counters, after: &Counters) -> bool {
         after.to_resolver > before.to_resolver
     }
 }
@@ -214,27 +266,74 @@ fn counter(name: &str) -> u64 {
 mod tests {
     use super::*;
 
+    fn c(pairs: &[(&str, u64, u64)]) -> Counters {
+        Counters {
+            paths: pairs.iter().map(|(s, a, b)| ((*s).to_string(), (*a, *b))).collect(),
+            to_resolver: 0,
+        }
+    }
+
     #[test]
     fn a_packet_that_entered_and_did_not_leave_was_dropped() {
-        let before = Counters::default();
-        let after = Counters { pre_uplink: 1, ..Counters::default() };
+        let before = c(&[("uplink", 0, 0)]);
+        let after = c(&[("uplink", 1, 0)]);
         assert!(matches!(
-            DropWitness::dropped(before, after),
+            DropWitness::dropped(&before, &after),
             Some(DropObserver::KillswitchCounterPair { before: 1, after: 0 })
         ));
     }
 
     #[test]
     fn a_packet_that_passed_straight_through_was_not_dropped() {
-        let before = Counters::default();
-        let after = Counters { pre_uplink: 1, post_uplink: 1, ..Counters::default() };
-        assert_eq!(DropWitness::dropped(before, after), None);
+        let before = c(&[("uplink", 0, 0)]);
+        let after = c(&[("uplink", 1, 1)]);
+        assert_eq!(DropWitness::dropped(&before, &after), None);
     }
 
     #[test]
     fn nothing_happening_is_not_evidence_of_a_drop() {
         // The whole point: silence proves nothing, so it must not produce drop evidence.
-        assert_eq!(DropWitness::dropped(Counters::default(), Counters::default()), None);
+        let z = c(&[("uplink", 0, 0), ("tunnel0", 0, 0)]);
+        assert_eq!(DropWitness::dropped(&z, &z), None);
+    }
+
+    /// The regression the N-path refactor could have introduced.
+    ///
+    /// A packet that left by a path nobody counted contributes nothing to either side, so it
+    /// must not look like a drop. Counting `pre` on a watched path against `post` summed over a
+    /// different set would manufacture exactly that.
+    #[test]
+    fn a_packet_that_left_by_an_uncounted_path_is_not_a_proved_drop() {
+        // `uplink` is watched and saw nothing; the packet went out an unwatched link.
+        let before = c(&[("uplink", 0, 0)]);
+        let after = c(&[("uplink", 0, 0)]);
+        assert_eq!(DropWitness::dropped(&before, &after), None);
+    }
+
+    /// Coverage may weaken a proof, never strengthen it.
+    ///
+    /// If the watched set changed between the samples there is no honest comparison: an
+    /// intersection would drop a path the packet might have taken, and treating an absent
+    /// counter as zero would invent an entry. Both manufacture a drop out of a bookkeeping
+    /// change, so the answer is "no proof".
+    #[test]
+    fn a_changed_path_set_yields_no_drop_proof() {
+        let before = c(&[("uplink", 0, 0), ("tunnel0", 0, 0)]);
+        let after = c(&[("uplink", 1, 0)]); // tunnel0 no longer watched
+        assert_eq!(
+            DropWitness::dropped(&before, &after),
+            None,
+            "a drop must not be provable across a change in observation coverage"
+        );
+    }
+
+    /// The observation table is reinstalled across a controller restart, so a counter can go
+    /// backwards. That used to panic in debug via a bare subtraction.
+    #[test]
+    fn a_counter_reset_does_not_panic_or_invent_a_drop() {
+        let before = c(&[("uplink", 9, 9)]);
+        let after = c(&[("uplink", 0, 0)]);
+        assert_eq!(DropWitness::dropped(&before, &after), None);
     }
 
     #[test]
