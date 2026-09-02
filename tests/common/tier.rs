@@ -39,6 +39,8 @@ pub enum Tier {
     E2eEvidence,
     E2eLifecycle,
     E2eScenarios,
+    /// E3 over a fake backend: ordered sequences in an ordinary `cargo test`.
+    E3Scenarios,
 }
 
 impl Tier {
@@ -52,6 +54,7 @@ impl Tier {
             Tier::E2eEvidence => "e2e_evidence",
             Tier::E2eLifecycle => "e2e_lifecycle",
             Tier::E2eScenarios => "e2e_scenarios",
+            Tier::E3Scenarios => "e3_scenarios",
         }
     }
 }

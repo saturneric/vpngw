@@ -24,24 +24,22 @@
 #![allow(dead_code)]
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use vpngw::controller;
 use vpngw::net::plan::PolicyPlan;
 use vpngw_evidence::control::{ActionKind, MutationScope};
-use vpngw_evidence::ids::{ActionId, DecisionId, FaultId, FlowId, MutationId, RunId, ScenarioId, Seed, SnapshotId};
+use vpngw_evidence::ids::{FaultId, RunId, ScenarioId, Seed};
 use vpngw_evidence::invariant::InvariantId;
 use vpngw_evidence::invariants::verify_bundle;
 use vpngw_evidence::reader::LoadedRun;
-use vpngw_evidence::records::PlanRecord;
 use vpngw_evidence::report::{Outcome, Status, VerificationReport};
 use vpngw_evidence::schema::{
     BuildInfo, Event, EvidenceSource, FaultInjected, FaultRecovered, HostInfo, Origin, Phase,
-    ReadbackRecorded, RunOutcome,
+    RunOutcome,
 };
-use vpngw_evidence::sink::{ArtifactRef, PlanRef, SinkResult, SnapshotRequest, TraceSink};
+use vpngw_evidence::sink::TraceSink;
 use vpngw_evidence::testing::PoisonAfter;
 use vpngw_evidence::writer::{EvidenceWriter, StartOpts};
 
@@ -55,74 +53,7 @@ use vpngw::controller::diff::Subsystem;
 use vpngw::controller::state::Phase::Converged;
 use vpngw::net::plan::Family;
 
-/// Records an independent-looking read beside every observation.
-///
-/// The daemon has no such thing: at E1 the readback comes from `ip -j rule` in a namespace, and
-/// there is nothing equivalent for an in-memory kernel. This wraps the sink instead, so every
-/// snapshot the controller takes is immediately paired with what the fake's own state says —
-/// through a different code path from the one the observer used. An observer that fills its
-/// answer in from the plan diverges from that immediately, which is the whole point.
-pub struct CorroboratingSink {
-    inner: Arc<dyn TraceSink>,
-    kernel: Arc<FakeKernel>,
-    n: AtomicU32,
-}
-
-impl CorroboratingSink {
-    pub fn new(inner: Arc<dyn TraceSink>, kernel: Arc<FakeKernel>) -> CorroboratingSink {
-        CorroboratingSink { inner, kernel, n: AtomicU32::new(0) }
-    }
-}
-
-impl TraceSink for CorroboratingSink {
-    fn emit(&self, origin: Origin, generation: Option<u64>, event: Event) -> SinkResult<u64> {
-        self.inner.emit(origin, generation, event)
-    }
-
-    fn snapshot(&self, req: SnapshotRequest<'_>) -> SinkResult<SnapshotId> {
-        let id = self.inner.snapshot(req)?;
-        let doc = self.kernel.readback();
-        let bytes = serde_json::to_vec(&doc)?;
-        let n = self.n.fetch_add(1, Ordering::SeqCst) + 1;
-        let art = self.inner.artifact(&format!("artifacts/readback-{n}.json"), &bytes)?;
-        self.inner.emit(
-            Origin::KernelReadback,
-            None,
-            Event::ReadbackRecorded(ReadbackRecorded {
-                name: "ip-rule-route".into(),
-                path: art.path,
-                sha256: art.sha256,
-                corroborates: Some(id),
-            }),
-        )?;
-        Ok(id)
-    }
-
-    fn plan(&self, generation: u64, record: &dyn Fn() -> PlanRecord) -> SinkResult<PlanRef> {
-        self.inner.plan(generation, record)
-    }
-    fn artifact(&self, name: &str, bytes: &[u8]) -> SinkResult<ArtifactRef> {
-        self.inner.artifact(name, bytes)
-    }
-    fn alloc_decision(&self) -> DecisionId {
-        self.inner.alloc_decision()
-    }
-    fn alloc_action(&self) -> ActionId {
-        self.inner.alloc_action()
-    }
-    fn alloc_flow(&self) -> FlowId {
-        self.inner.alloc_flow()
-    }
-    fn alloc_mutation(&self) -> MutationId {
-        self.inner.alloc_mutation()
-    }
-    fn alloc_fault(&self) -> FaultId {
-        self.inner.alloc_fault()
-    }
-    fn elapsed_ns(&self) -> u64 {
-        self.inner.elapsed_ns()
-    }
-}
+pub use vpngw::verify::harness::corroborate::CorroboratingSink;
 
 /// Which desired state a row starts from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
