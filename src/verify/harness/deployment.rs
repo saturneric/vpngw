@@ -187,7 +187,12 @@ pub fn scenario_config(base: &std::path::Path, keys: &Keys) -> Result<Config> {
     let mut cfg = Config::load(base).context("loading the base configuration")?;
     cfg.server.wg.private_key =
         crate::config::Key::Literal(keys.server.private.clone());
-    cfg.routing.uplink = Some("eth0".to_string());
+    // Default, not an override: a scenario that names its own uplink is usually doing so to
+    // avoid colliding with the host's real interface, and stamping "eth0" over it puts the
+    // collision back.
+    if cfg.routing.uplink.is_none() {
+        cfg.routing.uplink = Some("eth0".to_string());
+    }
     let up = cfg.upstreams.get_mut(0).context("the scenario needs one upstream")?;
     up.private_key = crate::config::Key::Literal(keys.upstream.private.clone());
     up.peer_public_key = keys.provider.public.clone();
@@ -419,7 +424,7 @@ impl Damage {
     }
 
     /// The subsystems this damage belongs to, so a declared fault can own what it broke.
-    fn subsystems(self) -> Vec<vpngw_evidence::control::ActorKind> {
+    pub(crate) fn subsystems(self) -> Vec<vpngw_evidence::control::ActorKind> {
         use vpngw_evidence::control::ActorKind as A;
         match self {
             Damage::Device | Damage::Peer | Damage::PrivateKey => vec![A::Device],
@@ -430,7 +435,7 @@ impl Damage {
         }
     }
 
-    fn detail(self, plan: &PolicyPlan) -> String {
+    pub(crate) fn detail(self, plan: &PolicyPlan) -> String {
         let wg = &plan.device.iface;
         let up = &plan.upstreams[0].iface;
         match self {
@@ -447,7 +452,7 @@ impl Damage {
         }
     }
 
-    fn apply(self, plan: &PolicyPlan) -> Result<()> {
+    pub(crate) fn apply(self, plan: &PolicyPlan) -> Result<()> {
         let wg = &plan.device.iface;
         let up = &plan.upstreams[0];
         match self {

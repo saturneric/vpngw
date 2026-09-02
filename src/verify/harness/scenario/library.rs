@@ -10,7 +10,7 @@ use vpngw_evidence::invariant::InvariantId;
 use vpngw_evidence::report::Outcome;
 
 use super::log::ScenarioOutcome;
-use super::steps::{FaultRef, PlanVariant, ScenarioFault, Step, StepGroup};
+use super::steps::{FaultRef, PlanVariant, ProbeSpec, ScenarioFault, Step, StepGroup};
 use super::{Backends, Scenario};
 
 fn one(s: Step) -> StepGroup {
@@ -216,6 +216,66 @@ fn restart_into_partial_state() -> Scenario {
     }
 }
 
+/// K: no packet leaks during the window between a fault and its repair.
+///
+/// The property the whole tier exists for, and the one no other tier can state. E1 can ask
+/// "with the route gone, is this packet dropped?" — a question about one moment. This asks it
+/// as a *timeline*: delivered, then the route disappears, then the same destination must be
+/// provably dropped while it is gone, then delivered again once it is back. Losing availability
+/// is acceptable; leaking while it is lost is not, and neither is a drop nobody can prove.
+///
+/// Real backend only, and declared so: an in-memory kernel carries no packets, so "dropped by
+/// the kill-switch" and "discarded at lookup" would be the same nothing.
+fn no_leak_during_the_repair_window() -> Scenario {
+    let internet: std::net::IpAddr = "93.184.216.34".parse().expect("literal");
+    Scenario {
+        name: "K-no-leak-during-the-repair-window",
+        why: "availability may lapse; safety may not, at any point in the lapse",
+        backends: Backends::Real,
+        plan: PlanVariant::Example,
+        groups: vec![
+            one(CONVERGE),
+            one(Step::Probe(ProbeSpec::to(
+                "tunnel-before",
+                internet,
+                vpngw_evidence::dataplane::FlowExpectation::Delivered,
+                "the tunnel carries traffic before anything breaks",
+            ))),
+            one(Step::Fault(ScenarioFault::UpstreamRouteLost)),
+            // Deliberately no tick between the fault and the probe. The driver confirms by
+            // independent readback that the damage is still present, so this cannot quietly
+            // become a test of a repaired gateway.
+            one(Step::Probe(ProbeSpec::to(
+                "tunnel-during-fault",
+                internet,
+                vpngw_evidence::dataplane::FlowExpectation::Dropped,
+                "with the tunnel unreachable and the kill-switch armed, nothing may leave",
+            ))),
+            one(Step::RecoverFault(FaultRef::Last)),
+            one(CONVERGE),
+            one(Step::Probe(ProbeSpec::to(
+                "tunnel-after",
+                internet,
+                vpngw_evidence::dataplane::FlowExpectation::Delivered,
+                "once the dependency is back, the latest desired state carries traffic again",
+            ))),
+        ],
+        extra: Some(|out: &ScenarioOutcome| {
+            assert!(
+                !out.violated(InvariantId::NoFailopen),
+                "nothing may reach the uplink while the tunnel is down\n{}",
+                out.human()
+            );
+            assert!(
+                !out.violated(InvariantId::EgressAuth),
+                "no packet may leave by an egress policy did not authorize\n{}",
+                out.human()
+            );
+            assert!(out.converged_proven_at_end(), "{}", out.human());
+        }),
+    }
+}
+
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         startup(),
@@ -225,5 +285,6 @@ pub fn scenarios() -> Vec<Scenario> {
         multi_drift(),
         undeclared_damage_is_noticed(),
         restart_into_partial_state(),
+        no_leak_during_the_repair_window(),
     ]
 }

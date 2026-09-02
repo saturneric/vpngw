@@ -29,7 +29,7 @@ use vpngw_evidence::writer::{EvidenceWriter, SegmentIdentity, StartOpts};
 use super::log::{ProbeRecord, SegmentVerdict};
 use super::steps::{PlanVariant, ProbeSpec, ScenarioFault, Step, StepSupport};
 use super::{Backend, BackendKind, Readback};
-use crate::config::{Config, EgressTarget};
+use crate::config::EgressTarget;
 
 use crate::controller;
 use crate::net::plan::PolicyPlan;
@@ -56,10 +56,24 @@ fn fault_for(f: &ScenarioFault) -> Option<Fault> {
         ScenarioFault::KillswitchBypassed => Fault::BypassKillswitch,
         ScenarioFault::CtSaveLost => Fault::RemoveCtSave,
         ScenarioFault::DirectSetFlushed => Fault::DeleteDirectSet,
-        // Device and peer damage belong to the deployment topology, where the controller owns
-        // the devices. At E1 a veth stands in and cannot be recreated, so this is declared
-        // not-applicable rather than approximated with something that looks similar.
+        // Device and peer damage are not `faults::Fault`s at all — they belong to the
+        // deployment vocabulary, because only there does the controller own the devices. See
+        // `deployment_damage_for`.
         ScenarioFault::DeviceLost | ScenarioFault::PeerLost(_) => return None,
+    })
+}
+
+/// The other half of the mapping: damage that belongs to the devices the controller creates.
+///
+/// This backend builds the deployment underlay, so `wg0` and the tunnels are real WireGuard
+/// interfaces the controller made — which is exactly what makes "delete the device and watch it
+/// come back" a meaningful step here and an impossible one at E1.
+fn deployment_damage_for(f: &ScenarioFault) -> Option<deployment::Damage> {
+    Some(match f {
+        ScenarioFault::DeviceLost => deployment::Damage::Device,
+        ScenarioFault::PeerLost(_) => deployment::Damage::Peer,
+        ScenarioFault::UpstreamLinkLost => deployment::Damage::Upstream,
+        _ => return None,
     })
 }
 
@@ -102,13 +116,16 @@ impl RealBackend {
         exe: &std::path::Path,
         config: &std::path::Path,
     ) -> Result<Self> {
-        let cfg = Config::load(config).context("loading the scenario configuration")?;
+        // Not a bare `Config::load`: the topology needs the configuration wired to it —
+        // freshly generated keys on both ends of the tunnel, and a provider endpoint that is an
+        // address rather than a hostname, because this tier is not testing DNS.
+        let keys = deployment::Keys::generate();
+        let cfg = deployment::scenario_config(config, &keys)?;
         // The *deployment* topology, not the E1 one. A scenario with a controller in it needs
         // real WireGuard devices: at E1 `wg0` and the tunnels are veth stand-ins, so the very
         // first reconcile pass reports `DeviceMissing`/`UpstreamMissing` and never converges.
         // `build_underlay` deliberately leaves exactly those devices absent, because creating
         // them is the controller's job and watching it do so is half the point.
-        let keys = deployment::Keys::generate();
         let plan = deployment::build_plan(&cfg, &keys)?;
         let intent = PolicyIntent::from_config(&cfg, vec![gateway_ip(&plan)]);
         let session = format!("e3-{name}");
@@ -141,6 +158,12 @@ impl RealBackend {
 
         // Only now enter the namespace, and hold it for the rest of the scenario.
         let ns = NetnsGuard::enter(NS_GW)?;
+
+        // The counter pairs straddling the forward hook. Without these a drop can only ever be
+        // inferred from silence, which this harness is not allowed to do — every
+        // `Dropped`-expecting probe would come back Inconclusive.
+        let harness = crate::net::authority::MutationAuthority::harness(sink.clone());
+        topo.install_observers(&harness, &paths)?;
         let mut me = RealBackend {
             root: root.to_path_buf(),
             name,
@@ -275,12 +298,10 @@ impl Backend for RealBackend {
 
     fn supports(&self, step: &Step) -> StepSupport {
         match step {
-            Step::Fault(f) | Step::UndeclaredFault(f) if fault_for(f).is_none() => StepSupport::No(
-                "device and peer damage need the deployment topology, where the controller owns \
-                 the devices; at E1 a veth stands in and cannot be recreated",
-            ),
-            Step::PlanChange(_) => {
-                StepSupport::No("a plan change over a real kernel is not wired at this tier yet")
+            Step::Fault(f) | Step::UndeclaredFault(f)
+                if fault_for(f).is_none() && deployment_damage_for(f).is_none() =>
+            {
+                StepSupport::No("this backend has no way to express that damage")
             }
             _ => StepSupport::Yes,
         }
@@ -312,8 +333,21 @@ impl Backend for RealBackend {
         ))
     }
 
+    /// A new desired state arrives.
+    ///
+    /// Deliberately the *same* plan at the next generation rather than the variant's content.
+    /// `PlanVariant::TwoUpstream` describes a second tunnel that this topology does not have,
+    /// so adopting it would leave the controller reconciling toward a device nothing can
+    /// create — the run would fail on the topology's limits rather than on the property under
+    /// test. What F asks is whether the controller ends on the *latest* generation and never
+    /// publishes one it skipped, and a generation bump asks exactly that. The fake backend,
+    /// which has no such limit, takes the variant's real content.
     fn plan_change(&mut self, _variant: PlanVariant) -> Result<()> {
-        anyhow::bail!("unsupported here; `supports` should have caught this")
+        self.generation += 1;
+        let next = PolicyPlan { generation: self.generation, ..self.plan.clone() };
+        self.plan = next.clone();
+        self.seg().handle.notify(controller::Event::PlanChanged(Box::new(next)));
+        Ok(())
     }
 
     fn learn_dynamic(&mut self, _domain: &'static str, ip: std::net::IpAddr) -> Result<()> {
@@ -336,6 +370,30 @@ impl Backend for RealBackend {
     }
 
     fn inject_fault(&mut self, fault: &ScenarioFault, declared: bool) -> Result<()> {
+        // Device-family damage is expressed in the deployment vocabulary; everything else in
+        // `faults::Fault`. Two implementations, one operator-level name.
+        if let Some(d) = deployment_damage_for(fault) {
+            if declared {
+                let sink = self.seg().sink.clone();
+                let id = sink.alloc_fault();
+                let generation = self.generation;
+                let plan = self.plan.clone();
+                let _ = sink.emit(
+                    vpngw_evidence::schema::Origin::TestHarness,
+                    Some(generation),
+                    vpngw_evidence::schema::Event::FaultInjected(
+                        vpngw_evidence::schema::FaultInjected {
+                            fault_id: id,
+                            name: fault.name().to_string(),
+                            detail: d.detail(&plan),
+                            subsystems: d.subsystems(),
+                            expect: fault.expects(),
+                        },
+                    ),
+                );
+            }
+            return d.apply(&self.plan);
+        }
         let Some(f) = fault_for(fault) else {
             anyhow::bail!("unsupported fault; `supports` should have caught this")
         };
@@ -371,31 +429,50 @@ impl Backend for RealBackend {
     }
 
     fn readback(&mut self) -> Result<Readback> {
+        // Structured, not a substring search over the serialized document. Matching a table id
+        // anywhere in the JSON finds it in the *rules* section and reports a removed route as
+        // present — which showed up immediately as a probe claiming to test a fault the
+        // readback said was already repaired. A precondition oracle that is vague fails the
+        // scenario for the wrong reason, which is only marginally better than passing it for
+        // the wrong reason.
         let doc = self.topo.readback()?;
-        let text = serde_json::to_string(&doc).unwrap_or_default();
-        let upstream_table = self
+        let upstream_tables: Vec<u32> = self
             .plan
             .routing
             .routes
-            .first()
-            .map(|r| r.table.to_string())
-            .unwrap_or_default();
+            .iter()
+            .map(|r| r.table)
+            .collect();
+        let upstream_route_present = upstream_tables
+            .iter()
+            .any(|t| doc.routes.iter().any(|r| r.table == *t));
+
+        // Devices are read from the kernel directly: they are the controller's own creations,
+        // and `ReadbackDoc` describes routing, not links.
+        let link_present = |iface: &str| {
+            crate::verify::harness::topology::sh(&format!("ip -n {NS_GW} link show {iface}"))
+                .is_ok()
+        };
+
         Ok(Readback {
             policy_rules_present: self
                 .plan
                 .routing
                 .rules
                 .iter()
-                .all(|r| text.contains(&r.table.to_string())),
-            killswitch_present: text.contains("killswitch"),
-            upstream_route_present: !upstream_table.is_empty()
-                && text.contains(&upstream_table),
-            device_present: text.contains(&self.plan.device.iface),
+                .all(|want| doc.rules.iter().any(|got| got.table == want.table)),
+            killswitch_present: crate::verify::harness::topology::sh(&format!(
+                "ip netns exec {NS_GW} nft list chain inet vpngw killswitch"
+            ))
+            .map(|out| out.contains("drop"))
+            .unwrap_or(false),
+            upstream_route_present,
+            device_present: link_present(&self.plan.device.iface),
             upstream_link_present: self
                 .plan
                 .upstreams
                 .first()
-                .map(|u| text.contains(&u.iface))
+                .map(|u| link_present(&u.iface))
                 .unwrap_or(false),
         })
     }
