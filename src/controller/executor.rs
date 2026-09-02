@@ -232,7 +232,9 @@ impl Executor {
 pub(crate) fn actor_of(action: &Action) -> ActorKind {
     match action.subsystem() {
         Subsystem::Firewall => ActorKind::Firewall,
-        Subsystem::Routing => ActorKind::Routing,
+        // `EgressRoutes` is an ordering phase, not another actor: the routing actor performs
+        // both, and the evidence schema records who did the work rather than when.
+        Subsystem::Routing | Subsystem::EgressRoutes => ActorKind::Routing,
         Subsystem::Upstream => ActorKind::Upstream,
         Subsystem::Device => ActorKind::Device,
     }

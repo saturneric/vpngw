@@ -68,9 +68,8 @@ impl Action {
             Action::RestoreFirewallTable | Action::UpdateStaticFirewallPolicy => {
                 Subsystem::Firewall
             }
-            Action::AddPolicyRule(_)
-            | Action::RemoveOwnedPolicyRule(_)
-            | Action::AddDefaultRoute(_) => Subsystem::Routing,
+            Action::AddPolicyRule(_) | Action::RemoveOwnedPolicyRule(_) => Subsystem::Routing,
+            Action::AddDefaultRoute(_) => Subsystem::EgressRoutes,
             Action::RestoreUpstream(_) | Action::RedialUpstream(_) => Subsystem::Upstream,
             _ => Subsystem::Device,
         }
@@ -88,6 +87,19 @@ pub enum Subsystem {
     Firewall,
     Routing,
     Upstream,
+    /// Default routes into the per-egress tables.
+    ///
+    /// The routing actor performs these, but they are ordered *after* `Upstream` because a
+    /// route cannot exist before the interface it sends packets out of. On a cold start the
+    /// upstream's tunnel is created by the very pass that installs its route, so grouping
+    /// these with the policy rules made the first pass fail with "interface not found" and
+    /// the daemon exit rather than come up.
+    ///
+    /// Moving them later costs nothing in safety. A table with no default route falls through
+    /// to `main` — the uplink — where the kill-switch installed in the first phase drops
+    /// anything not authorized for the direct path, and `wg0` still comes last, so no client
+    /// packet exists while the gap is open.
+    EgressRoutes,
     Device,
 }
 
@@ -168,9 +180,10 @@ pub fn diff(plan: &PolicyPlan, seen: &KernelSnapshot) -> Diff {
     diff_firewall(plan, seen, &mut d);
     diff_routing(plan, seen, &mut d);
     diff_upstreams(plan, seen, &mut d);
+    diff_egress_routes(plan, seen, &mut d);
     diff_device(plan, seen, &mut d);
-    // The sub-diffs already run firewall -> routing -> upstream -> device, so the actions come
-    // out in subsystem order. This used to be a (stable, and therefore no-op) sort; it is an
+    // The sub-diffs already run firewall -> routing -> upstream -> egress routes -> device, so
+    // the actions come out in subsystem order. This used to be a (stable, and therefore no-op) sort; it is an
     // assertion now because `Diff::links` is positional — a sort would silently detach every
     // action from the drift that justifies it.
     debug_assert!(
@@ -324,7 +337,15 @@ fn diff_routing(plan: &PolicyPlan, seen: &KernelSnapshot, d: &mut Diff) {
             );
         }
     }
-    // Default routes in our per-egress tables.
+}
+
+// --- egress routes ------------------------------------------------------------
+
+/// Default routes in our per-egress tables.
+///
+/// Separate from [`diff_routing`] purely for ordering: see [`Subsystem::EgressRoutes`]. The
+/// comparison itself is the same one it always was.
+fn diff_egress_routes(plan: &PolicyPlan, seen: &KernelSnapshot, d: &mut Diff) {
     for want in &plan.routing.routes {
         if !seen.routing.routes.contains(want) {
             d.repair(
