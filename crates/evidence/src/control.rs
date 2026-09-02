@@ -178,7 +178,18 @@ impl ActionKind {
             ActionKind::AddDefaultRoute { route } => {
                 matches!(op, O::RouteAdd) && target == &WriteTarget::Route(route.clone())
             }
-            ActionKind::RestoreUpstream { iface, .. } | ActionKind::RestoreDevice { iface } => {
+            // Restoring an upstream brings the whole tunnel into existence, and a WireGuard
+            // tunnel with no peer is not one — the provider's key and endpoint go on at
+            // creation, so `WgPeerSet` is part of the job rather than an over-reach.
+            ActionKind::RestoreUpstream { iface, .. } => {
+                matches!(op, O::LinkAdd | O::LinkSet | O::AddrAdd | O::WgDeviceSet | O::WgPeerSet)
+                    && target.iface() == Some(iface.as_str())
+            }
+            // The device is deliberately narrower. Its peers are the user's clients, and each
+            // one is added by its own `AddPeer` so that a peer appearing is always attributable
+            // to the action that meant to add it. Creating `wg0` must not be a licence to
+            // rewrite who can connect to it.
+            ActionKind::RestoreDevice { iface } => {
                 matches!(op, O::LinkAdd | O::LinkSet | O::AddrAdd | O::WgDeviceSet)
                     && target.iface() == Some(iface.as_str())
             }
