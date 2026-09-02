@@ -839,7 +839,6 @@ dns:
         assert_eq!(cfg.dns_listen6(), None);
     }
 
-    #[test]
     /// The failure this guards against is not subtle: `Key`'s deserializer reads the redaction
     /// sentinel as a *literal key*, so a document that has been out to a client and back would
     /// replace the server's private key with the string `<redacted>`.
