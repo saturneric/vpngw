@@ -2,6 +2,10 @@ services:
   vpngw:
     build:
       context: .
+      # Explicit: the Dockerfile has several stages, and a build without a target takes the
+      # last one. `kerneltest` sitting last once made `vpngw:current` a 3 GB cargo image whose
+      # CMD is `bash` — it exited 0 on every start and Docker restart-looped it forever.
+      target: runtime
       # scripts/update.sh passes the git sha here; .dockerignore hides .git from the
       # build, so build.rs can't read it itself. Empty on a plain `docker compose build`.
       args:
@@ -21,7 +25,7 @@ services:
     # (`ssh -L 51821:localhost:51821 host`) or through the tunnel itself.
     ports:
       - "51820:51820/udp"
-      - "51821:8080/tcp"
+      - "0.0.0.0:51821:51821/tcp"
     cap_add:
       - NET_ADMIN
     environment:

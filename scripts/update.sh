@@ -187,7 +187,7 @@ log "current (rollback) tag: ${ROLLBACK_TAG}   candidate: ${NEW_TAG}"
 
 # 1. Build the candidate under its own tag — the running tag is untouched.
 log "building vpngw:${NEW_TAG} …"
-if ! docker build --build-arg "GIT_SHA=${NEW_TAG}" -t "vpngw:${NEW_TAG}" .; then
+if ! docker build --target runtime --build-arg "GIT_SHA=${NEW_TAG}" -t "vpngw:${NEW_TAG}" .; then
   err "build failed — nothing changed, network untouched."
   exit 1
 fi

@@ -50,6 +50,17 @@ ARG GIT_SHA=""
 ENV VPNGW_GIT_SHA=$GIT_SHA
 RUN cargo build --release
 
+# --- kernel-test stage ---
+# The tests that need a real kernel also need the tools to inspect and program one. They are
+# installed into the image rather than by the test command, because the test container runs
+# with `network_mode: none` (see docker-compose.test.yml) and so cannot reach a package mirror
+# at runtime. Nothing here reaches the runtime image.
+FROM build AS kerneltest
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        nftables iproute2 wireguard-tools \
+    && rm -rf /var/lib/apt/lists/*
+
 # --- runtime stage ---
 # trixie (not bookworm): its nftables is v1.1.x. bookworm's nft v1.0.6 SEGFAULTS when it
 # reads a ruleset containing iptables-nft `xt target` compat rules — which is exactly what
@@ -72,14 +83,3 @@ COPY config.example.yaml /etc/vpngw/config.example.yaml
 VOLUME ["/var/lib/vpngw"]
 ENTRYPOINT ["/usr/local/bin/vpngw"]
 CMD ["--config", "/etc/vpngw/config.yaml"]
-
-# --- kernel-test stage ---
-# The tests that need a real kernel also need the tools to inspect and program one. They are
-# installed into the image rather than by the test command, because the test container runs
-# with `network_mode: none` (see docker-compose.test.yml) and so cannot reach a package mirror
-# at runtime. Nothing here reaches the runtime image.
-FROM build AS kerneltest
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        nftables iproute2 wireguard-tools \
-    && rm -rf /var/lib/apt/lists/*
