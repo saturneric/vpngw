@@ -1,0 +1,27 @@
+{"type":"run_started","scenario_id":"golden","seed":42,"build":{"version":"0.1.0","git_sha":"abc123"},"harness_rev":"harness-1","host":{"kernel":"6.1.0","hostname":"gw"}}
+{"type":"capability_snapshot","root":true,"netns":true,"nft":true,"wireguard":true,"kernel":"6.1.0"}
+{"type":"config_loaded","path":"config.yaml","sha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}
+{"type":"scenario_recorded","path":"scenario.json","sha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}
+{"type":"plan_built","generation":1,"path":"policy-plan.json","sha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000","plan_hash":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}
+{"type":"desired_generation_changed","from":1,"to":2,"plan_hash":"sha256:0000000000000000000000000000000000000000000000000000000000000000","trigger":"plan_changed"}
+{"type":"kernel_snapshot_observed","snapshot_id":1,"pass":1,"purpose":"pass_start","caused_by":null,"path":"snapshots/kernel-000001.json","sha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}
+{"type":"observe_failed","pass":1,"purpose":"pass_residual","error":"netlink went away"}
+{"type":"drift_detected","pass":1,"snapshot_id":1,"purpose":"pass_start","drift":[{"id":"drift-6e1c454971671903","kind":"policy_rule_missing","subject":"policy-rule-missing|rule=policy-rule|selector=fwmark|fwmark=0x10000002|table=536870913|priority=100","detail":"fwmark 0x10000002 -> table 536870913 prio 100","informational":false}]}
+{"type":"readback_recorded","name":"ip-rule","path":"artifacts/ip-rule.json","sha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000","corroborates":1}
+{"type":"decision_computed","decision_id":1,"pass":1,"trigger":"startup","desired_generation":1,"observed_snapshot":1,"reasons":[{"reason":"drift","drift":"drift-6e1c454971671903"}],"actions":[1],"no_action_because":null}
+{"type":"action_planned","action_id":1,"decision_id":1,"actor":"routing","kind":{"action":"add_policy_rule","rule":{"selector":{"kind":"fw_mark","mark":268435458},"table":536870913,"priority":100}},"justification":{"because":"drift","drift":["drift-6e1c454971671903"]}}
+{"type":"action_started","action_id":1,"attempt":1}
+{"type":"action_completed","action_id":1,"attempt":1}
+{"type":"action_failed","action_id":1,"attempt":2,"error":"operation not permitted"}
+{"type":"action_skipped","action_id":2,"because":1}
+{"type":"kernel_write","mutation_id":1,"scope":{"scope":"action","action":1},"actor":"routing","op":{"op":"rule_add"},"target":{"target":"rule","selector":{"kind":"fw_mark","mark":268435458},"table":536870913,"priority":100}}
+{"type":"controller_phase_changed","pass":1,"phase":"converged","desired_generation":1,"observed_generation":1,"residual_drift":[],"failed":[],"skipped":[],"after_snapshot":2}
+{"type":"dynamic_steer_applied","set":"ddns4","target":{"kind":"direct"},"ips":["140.82.121.4"],"ttl_secs":600}
+{"type":"flow_injected","flow_id":1,"src":"10.8.0.2","sport":40000,"dst":"10.1.2.3","dport":4444,"proto":{"proto":"udp"},"iif":"wg0","ct_mark":null,"payload_tag":"flow-000001","authorized":{"authorized":"egress","egress":{"kind":"direct"}},"expect":"delivered","generation":1}
+{"type":"flow_decision","flow_id":1,"decision":{"reason":{"reason":"static_set","name":"direct4"},"mark":268435457,"table":254,"egress":{"kind":"direct"},"oif":"eth0","disposition":"forwarded","matched_rule":{"selector":{"kind":"fw_mark","mark":268435458},"table":536870913,"priority":100}},"expected":{"predicted":"observed","observer":{"observer":"direct_uplink"}},"generation":1}
+{"type":"packet_observed","flow_id":1,"observation":{"observer":{"observer":"direct_uplink"},"method":{"method":"udp_listener","netns":"uplink"},"src":"10.8.0.2","dst":"10.1.2.3","proto":{"proto":"udp"},"dport":4444,"count":1}}
+{"type":"drop_observed","flow_id":2,"observer":{"drop_observer":"killswitch_counter_pair","before":1,"after":0},"detail":"counted entering the forward hook, never leaving it"}
+{"type":"flow_timed_out","flow_id":3,"waited_ms":1000}
+{"type":"fault_injected","fault_id":1,"name":"flush-killswitch","detail":"nft flush chain inet vpngw killswitch","subsystems":["firewall"],"expect":["NoFailopen"]}
+{"type":"fault_recovered","fault_id":1}
+{"type":"run_finished","outcome":{"outcome":"completed"},"converged_at_end":true}

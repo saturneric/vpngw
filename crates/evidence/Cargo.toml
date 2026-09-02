@@ -1,0 +1,24 @@
+[package]
+name = "vpngw-evidence"
+version = "0.1.0"
+edition = "2021"
+description = "Versioned verification evidence for vpngw: trace schema, writer, reader and offline invariant verifier"
+license = "MIT"
+
+[lib]
+name = "vpngw_evidence"
+path = "src/lib.rs"
+
+# Deliberately minimal, and deliberately *not* depending on `vpngw`. The verifier must be able
+# to reach a verdict from a saved bundle alone; if it could call into the daemon's routing or
+# reconciliation code it would be checking that code against itself.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+ipnet = { version = "2", features = ["serde"] }
+
+[dev-dependencies]
+tempfile = "3"
+# Malformed-evidence fuzzing: the reader must return a defined error, never panic.
+proptest = "1"

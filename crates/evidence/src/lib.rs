@@ -1,0 +1,69 @@
+//! Verification evidence for `vpngw`: a versioned, machine-checkable record of what the
+//! control plane wanted, what it saw, what it decided, what it changed, and where packets
+//! actually went.
+//!
+//! # Why this is a separate crate
+//!
+//! The dependency direction is the architecture. This crate does not depend on `vpngw`, so the
+//! verifier physically cannot call `diff()`, the simulator, or any other production decision
+//! code. A verifier that could ask the daemon's own planner what should have happened would be
+//! checking that code against itself; instead it reads a saved bundle and applies independently
+//! expressed safety predicates to it.
+//!
+//! `vpngw` owns every conversion into these types (see its `verify::convert`), which keeps the
+//! projection — and the redaction that goes with it — on the side that knows the domain types.
+//!
+//! # The two causal chains
+//!
+//! Both are reconstructable offline from a saved bundle, by identity rather than by timestamp:
+//!
+//! ```text
+//! Config -> PlanBuilt -> KernelSnapshotObserved -> DriftDetected -> DecisionComputed
+//!        -> ActionPlanned -> ActionStarted -> KernelWrite* -> ActionCompleted|Failed
+//!        -> KernelSnapshotObserved(residual) -> ControllerPhaseChanged
+//!
+//! FlowInjected -> FlowDecision -> (kernel forwarding) -> PacketObserved|DropObserved|FlowTimedOut
+//!              -> invariant verdict
+//! ```
+//!
+//! # The contract the invariants enforce
+//!
+//! ```text
+//! Every kernel mutation has an explicit, traced MutationScope.
+//! Every reconciliation mutation -> Action -> Decision -> observed/desired justification.
+//! Every policy-relevant observation -> Flow -> authorization intent (config)
+//!                                   -> implementation decision (plan/simulator)
+//!                                   -> independent observation (kernel/receiver).
+//!
+//! Converged:              policy must be correctly implemented.
+//! Reconciling / Degraded: availability may degrade; unauthorized forwarding must never occur.
+//! Absence of evidence is not evidence of Drop.
+//! ```
+
+pub mod bundle;
+pub mod control;
+pub mod dataplane;
+pub mod hash;
+pub mod ids;
+pub mod invariant;
+pub mod invariants;
+pub mod reader;
+pub mod records;
+pub mod report;
+pub mod schema;
+pub mod sink;
+pub mod testing;
+pub mod writer;
+
+/// The evidence schema version.
+///
+/// Bumped only for a change that alters the meaning or shape of an existing semantic field.
+/// Additive diagnostic material goes in the envelope's `extensions` map, which the verifier
+/// never reads, precisely so ordinary debugging does not force a version bump.
+///
+/// A reader refuses any version it does not know: old evidence either verifies correctly or
+/// fails with an explicit schema error, and never silently reinterprets.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Versions this build can read.
+pub const SUPPORTED_SCHEMAS: &[u32] = &[1];
