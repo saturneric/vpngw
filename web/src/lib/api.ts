@@ -118,6 +118,122 @@ export interface QueryRecord {
   answers: string[];
 }
 
+// --- control plane -----------------------------------------------------------
+
+export type Phase = "converged" | "reconciling" | "degraded";
+export type Subsystem =
+  | "firewall"
+  | "routing"
+  | "upstream"
+  | "egress_routes"
+  | "device";
+
+/** One way the kernel differs from the plan.
+ *
+ *  `kind` and `detail` are a frozen contract; `subsystem` was added when the per-actor view
+ *  landed. `detail` is prose except for FirewallUnknownObjects, which carries a list. */
+export interface Drift {
+  kind: string;
+  detail?: string | string[];
+  subsystem: Subsystem;
+}
+
+/** Per-plane health. Each is a real kernel read, not a derived opinion. */
+export interface Planes {
+  device: boolean;
+  traffic: boolean;
+  routing: boolean;
+  firewall: boolean;
+  resolver: boolean;
+}
+
+export interface UpstreamHealth {
+  name: string;
+  structural_ok: boolean;
+  suspect: boolean;
+  last_handshake_age_secs: number | null;
+  /** Why `suspect` is what it is, in words — the field exists so a red verdict explains itself. */
+  evidence: string;
+  suspect_passes: number;
+}
+
+export interface ControllerRunning {
+  phase: Phase;
+  desired_generation: number;
+  observed_generation: number;
+  last_observed_secs: number | null;
+  /** Absolute unix seconds; preferred over the relative form, which freezes between passes. */
+  last_observed_at: number | null;
+  last_pass_at: number | null;
+  last_converged_at: number | null;
+  last_pass_ms: number | null;
+  pass: number;
+  consecutive_non_converged_passes: number;
+  drift: Drift[];
+  failed: string[];
+  planes: Planes;
+  upstreams: UpstreamHealth[];
+}
+
+/** `--no-kernel`: no kernel state is managed, so there is nothing to be healthy about. */
+export interface ControllerDisabled {
+  phase: "disabled";
+  detail: string;
+}
+
+export type Controller = ControllerRunning | ControllerDisabled;
+
+export const isDisabled = (c: Controller): c is ControllerDisabled =>
+  c.phase === "disabled";
+
+export type EventResult =
+  | "started"
+  | "succeeded"
+  | "failed"
+  | "skipped"
+  | "info"
+  | "warning";
+
+export interface ControllerEvent {
+  seq: number;
+  timestamp: number;
+  actor?: string;
+  kind: string;
+  reason: string;
+  action?: string;
+  result: EventResult;
+  generation?: number;
+  detail?: string;
+}
+
+export type EvidencePhase = "recording" | "degraded" | "disabled";
+
+export interface EvidenceStatus {
+  phase: EvidencePhase;
+  detail?: string;
+  session_id?: string;
+  segment?: number;
+  run_id?: string;
+  /** Path inside the container, which is not the host's filesystem. */
+  dir?: string;
+  root?: string;
+  events: number;
+  bytes: number;
+  artifacts: number;
+  age_secs: number;
+  segment_byte_limit: number;
+  segment_age_limit_secs: number;
+  max_total_bytes: number;
+  keep_segments: number;
+  rotations: number;
+  degraded_since?: number;
+}
+
+export interface Version {
+  version: string;
+  git_sha: string;
+}
+
 /**
  * The API bearer token, kept in localStorage.
  *
@@ -181,6 +297,11 @@ const json = (body: unknown): RequestInit => ({
 
 export const api = {
   status: () => req<Status>("/api/status"),
+  controller: () => req<Controller>("/api/controller"),
+  controllerEvents: () =>
+    req<{ events: ControllerEvent[] }>("/api/controller/events"),
+  evidence: () => req<EvidenceStatus>("/api/evidence"),
+  version: () => req<Version>("/api/version"),
   rules: () => req<Rules>("/api/rules"),
   peers: () => req<Peer[]>("/api/peers"),
   wgStats: () => req<PeerStat[]>("/api/wg/stats"),

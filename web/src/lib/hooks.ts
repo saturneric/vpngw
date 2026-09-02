@@ -23,6 +23,10 @@ export const keys = {
   wgStats: ["wgStats"] as const,
   connections: ["connections"] as const,
   traffic: ["traffic"] as const,
+  controller: ["controller"] as const,
+  controllerEvents: ["controllerEvents"] as const,
+  evidence: ["evidence"] as const,
+  version: ["version"] as const,
   peerDns: (pk: string) => ["peerDns", pk] as const,
 };
 
@@ -55,6 +59,43 @@ export const useConnections = () =>
 
 export const useTraffic = () =>
   useQuery({ queryKey: keys.traffic, queryFn: api.traffic, refetchInterval: 1000 });
+
+// The controller's safety-net tick is 60s and any event short-circuits it, so polling faster
+// than the status view refreshes buys nothing.
+export const useController = () =>
+  useQuery({
+    queryKey: keys.controller,
+    queryFn: api.controller,
+    refetchInterval: 5000,
+    retry,
+  });
+
+export const useControllerEvents = () =>
+  useQuery({
+    queryKey: keys.controllerEvents,
+    queryFn: api.controllerEvents,
+    refetchInterval: 5000,
+    retry,
+  });
+
+// Counters and a byte total, not a live scope.
+export const useEvidence = () =>
+  useQuery({
+    queryKey: keys.evidence,
+    queryFn: api.evidence,
+    refetchInterval: 10000,
+    retry,
+  });
+
+// The build cannot change without a restart, which drops the connection anyway.
+export const useVersion = () =>
+  useQuery({
+    queryKey: keys.version,
+    queryFn: api.version,
+    staleTime: Infinity,
+    refetchInterval: false,
+    retry,
+  });
 
 export const usePeerDns = (pk: string, enabled: boolean) =>
   useQuery({

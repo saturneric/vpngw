@@ -18,10 +18,11 @@ import {
   IconLayoutDashboard,
   IconMoon,
   IconRoute,
+  IconServerCog,
   IconShieldLock,
   IconSun,
 } from "@tabler/icons-react";
-import { useStatus, useTraffic } from "./lib/hooks";
+import { useController, useStatus, useTraffic } from "./lib/hooks";
 import { UnauthorizedError } from "./lib/api";
 import { TokenGate } from "./components/TokenGate";
 import { rate } from "./lib/format";
@@ -29,6 +30,7 @@ import { Overview } from "./components/Overview";
 import { Devices } from "./components/Devices";
 import { Activity } from "./components/Activity";
 import { Rules } from "./components/Rules";
+import { System } from "./components/System";
 
 function ColorSchemeToggle() {
   const { setColorScheme } = useMantineColorScheme();
@@ -69,12 +71,53 @@ function ThroughputPill() {
   );
 }
 
+/** The gateway's real state, not merely whether the API answered.
+ *
+ *  This used to say "online" whenever `/api/status` returned 200, which is a reachability check
+ *  wearing a health badge — a degraded controller and a healthy one looked identical.
+ *
+ *  It reads `/api/controller` rather than `/api/health` on purpose: health answers 503 when
+ *  unhealthy, and the client throws on any non-2xx, so "unhealthy" and "unreachable" would be
+ *  indistinguishable — a worse bug than the one being fixed. */
+function HealthBadge() {
+  const { data, isError } = useController();
+  const [color, label] = (() => {
+    if (isError || !data) return ["red", "unreachable"];
+    switch (data.phase) {
+      case "converged":
+        // Deliberately not "healthy": converged means the kernel matches the plan, which is a
+        // narrower claim than everything being well.
+        return ["teal", "converged"];
+      case "reconciling":
+        return ["yellow", "reconciling"];
+      case "degraded":
+        return ["red", "degraded"];
+      case "disabled":
+        return ["gray", "no kernel"];
+      default:
+        return ["gray", "unknown"];
+    }
+  })();
+
+  const tooltip =
+    data && data.phase !== "disabled"
+      ? `g${data.desired_generation} → g${data.observed_generation}`
+      : "no kernel state is managed";
+
+  return (
+    <Tooltip label={tooltip}>
+      <Badge variant="dot" color={color} visibleFrom="xs">
+        {label}
+      </Badge>
+    </Tooltip>
+  );
+}
+
 export default function App() {
   const status = useStatus();
   // A 401 means the token is missing or wrong — ask for it rather than rendering an app
   // whose every panel would fail to load.
   if (status.error instanceof UnauthorizedError) return <TokenGate />;
-  const reachable = !status.isError;
 
   return (
     <AppShell header={{ height: 60 }} padding="md">
@@ -86,13 +129,7 @@ export default function App() {
               <Title order={1} size="h4">
                 vpngw
               </Title>
-              <Badge
-                variant="dot"
-                color={reachable ? "teal" : "red"}
-                visibleFrom="xs"
-              >
-                {reachable ? "online" : "unreachable"}
-              </Badge>
+              <HealthBadge />
             </Group>
             <Group gap="lg" wrap="nowrap">
               <ThroughputPill />
@@ -115,6 +152,9 @@ export default function App() {
               <Tabs.Tab value="rules" leftSection={<IconRoute size={16} />}>
                 Rules
               </Tabs.Tab>
+              <Tabs.Tab value="system" leftSection={<IconServerCog size={16} />}>
+                System
+              </Tabs.Tab>
             </Tabs.List>
 
             <Tabs.Panel value="dashboard">
@@ -127,6 +167,10 @@ export default function App() {
 
             <Tabs.Panel value="rules">
               <Rules />
+            </Tabs.Panel>
+
+            <Tabs.Panel value="system">
+              <System />
             </Tabs.Panel>
           </Tabs>
         </Container>
