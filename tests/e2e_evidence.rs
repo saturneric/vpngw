@@ -112,18 +112,37 @@ fn the_controller_builds_the_whole_data_plane_from_nothing() {
         "the upstream tunnel should have been created: {created:?}"
     );
 
-    // And every one of those writes was licensed by a planned action.
+    // And every one of those writes was licensed by a planned action. The harness's own
+    // observation table is the one legitimate exception, and it has to stay one: if a
+    // controller write could be waved through as `Harness`, this assertion would prove
+    // nothing. So the exception is named rather than tolerated.
+    use vpngw_evidence::control::{MutationScope, WriteTarget};
+    let mut by_action = 0usize;
     for env in &loaded.events {
-        if let Event::KernelWrite(w) = &env.event {
-            match &w.scope {
-                vpngw_evidence::control::MutationScope::Action { action } => assert!(
+        let Event::KernelWrite(w) = &env.event else { continue };
+        match &w.scope {
+            MutationScope::Action { action } => {
+                assert!(
                     loaded.action_at.contains_key(action),
                     "a write claimed {action}, which was never planned"
-                ),
-                other => panic!("the controller made a write scoped {other:?}"),
+                );
+                by_action += 1;
             }
+            MutationScope::Harness => {
+                let observation = matches!(
+                    &w.target,
+                    WriteTarget::NftTable { name } if name == topology::OBSERVE_TABLE
+                );
+                assert!(
+                    observation,
+                    "the harness wrote {:?}, which is not its observation table",
+                    w.target
+                );
+            }
+            other => panic!("the controller made a write scoped {other:?}"),
         }
     }
+    assert!(by_action > 0, "the controller should have written something under an action");
 }
 
 #[test]

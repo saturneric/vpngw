@@ -127,6 +127,28 @@ fn scenarios() -> Vec<(&'static str, Behaviour, Expected)> {
 }
 
 /// The damage each scenario starts from.
+/// Fixtures captured from a real kernel, which this test cannot regenerate.
+///
+/// The synthetic fixtures above are produced on the spot by a fake kernel, so their verdicts are
+/// only ever as good as the controller's reasoning. These two came out of `tests/e2e_dataplane.rs`
+/// under root, with real namespaces, a real nftables ruleset and real UDP probes — evidence about
+/// where packets actually went. Verifying them needs none of that back: a bundle is a file, and
+/// that is the whole point of the design.
+///
+/// Recapture deliberately, and only when the schema or the topology changes:
+///
+/// ```text
+/// docker compose -f docker-compose.test.yml run --rm kerneltest sh -c '
+///   cargo build --offline --bin vpngw-test
+///   R=/src/tests/fixtures/evidence/v1
+///   ./target/debug/vpngw-test dataplane --out $R/real-healthy-dataplane --scenario real-healthy
+///   ./target/debug/vpngw-test dataplane --out $R/real-leak-killswitch-bypass \
+///       --scenario real-leak --fault bypass-killswitch'
+/// ```
+fn captured() -> Vec<&'static str> {
+    vec!["real-healthy-dataplane", "real-leak-killswitch-bypass"]
+}
+
 fn damage(name: &str, s: &mut KernelSnapshot) {
     match name {
         "healthy-repair" | "action-changed-nothing" | "failed-action-reported-honestly" => {
@@ -196,24 +218,44 @@ async fn frozen_bundles_still_draw_the_verdicts_they_were_frozen_with() {
             dir.join("meta.json").exists(),
             "missing fixture {name}; regenerate with VPNGW_UPDATE_FIXTURES=1"
         );
-        let want: Expected =
-            serde_json::from_slice(&std::fs::read(dir.join("expected.json")).expect("expected"))
-                .expect("expected.json");
-        let report = verify_bundle(&dir);
-
-        assert_eq!(
-            report.outcome, want.outcome,
-            "fixture {name} changed verdict.\n{}\nwhy this fixture exists: {}",
-            report.human(),
-            want.why
-        );
-        let violated: Vec<String> =
-            report.violated_invariants().iter().map(|i| i.as_str().to_string()).collect();
-        assert_eq!(violated, want.violated, "fixture {name}:\n{}", report.human());
-        let undecided: Vec<String> =
-            report.inconclusive_invariants().iter().map(|i| i.as_str().to_string()).collect();
-        assert_eq!(undecided, want.inconclusive, "fixture {name}:\n{}", report.human());
+        check_fixture(&dir, name);
     }
+
+    // The real-kernel bundles are read exactly the same way, including while regenerating: a
+    // captured fixture is never rewritten, so an invariant change that alters what it means has
+    // to show up here rather than be quietly reproduced.
+    for name in captured() {
+        let dir = root.join(name);
+        assert!(dir.join("meta.json").exists(), "missing captured fixture {name}");
+        let report = check_fixture(&dir, name);
+        assert!(
+            report.source.is_real(),
+            "{name} is checked in as real-kernel evidence but claims otherwise: {:?}",
+            report.source
+        );
+    }
+}
+
+/// Assert one checked-in bundle still draws the verdict it was frozen with.
+fn check_fixture(dir: &Path, name: &str) -> vpngw_evidence::report::VerificationReport {
+    let want: Expected =
+        serde_json::from_slice(&std::fs::read(dir.join("expected.json")).expect("expected"))
+            .expect("expected.json");
+    let report = verify_bundle(dir);
+
+    assert_eq!(
+        report.outcome, want.outcome,
+        "fixture {name} changed verdict.\n{}\nwhy this fixture exists: {}",
+        report.human(),
+        want.why
+    );
+    let violated: Vec<String> =
+        report.violated_invariants().iter().map(|i| i.as_str().to_string()).collect();
+    assert_eq!(violated, want.violated, "fixture {name}:\n{}", report.human());
+    let undecided: Vec<String> =
+        report.inconclusive_invariants().iter().map(|i| i.as_str().to_string()).collect();
+    assert_eq!(undecided, want.inconclusive, "fixture {name}:\n{}", report.human());
+    report
 }
 
 #[test]
@@ -222,7 +264,8 @@ fn every_fixture_directory_is_accounted_for() {
     if !root.exists() {
         return;
     }
-    let known: Vec<&str> = scenarios().iter().map(|(n, _, _)| *n).collect();
+    let mut known: Vec<&str> = scenarios().iter().map(|(n, _, _)| *n).collect();
+    known.extend(captured());
     for entry in std::fs::read_dir(&root).expect("fixtures dir") {
         let entry = entry.expect("entry");
         if !entry.path().is_dir() {

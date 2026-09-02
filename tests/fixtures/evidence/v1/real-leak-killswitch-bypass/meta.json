@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "run_id": "862ee600064b9513cdb54d9aee907047",
+  "scenario_id": "real-leak",
+  "seed": 42,
+  "source": {
+    "source": "real_kernel",
+    "kernel_release": "6.18.40-eric-vanilla-c+",
+    "netns": "vpngw-e2e-gw"
+  },
+  "software": {
+    "version": "0.1.0",
+    "git_sha": "unknown"
+  },
+  "harness_rev": "e1-dataplane",
+  "host": {
+    "kernel": "6.18.40-eric-vanilla-c+",
+    "hostname": "718ea6978547"
+  },
+  "started_wall": {
+    "unix_secs": 1788337699,
+    "nanos": 687173118
+  },
+  "finished_wall": {
+    "unix_secs": 1788337701,
+    "nanos": 359915444
+  },
+  "config_sha256": "sha256:cd99ac3b84410f3e7240df6d52a78277821b89d43385d4dcd66230f427ae9dad",
+  "plan_hash": "sha256:20b6c385701bdc54bdfab01e9eced1945203534d66c7836c8b29c66645e55b83",
+  "events": {
+    "count": 31,
+    "last_seq": 30,
+    "sha256": "sha256:7f6443d3306ebfe188e24c7bc36c855c30003b004da5257f199ebadf54334cf2"
+  },
+  "artifacts": [
+    {
+      "path": "capabilities.json",
+      "sha256": "sha256:06d416e4a2e18e00b59e84cfed5aa72d956804b96ed5faa6c396756a372cc84a"
+    },
+    {
+      "path": "config.yaml",
+      "sha256": "sha256:cd99ac3b84410f3e7240df6d52a78277821b89d43385d4dcd66230f427ae9dad"
+    },
+    {
+      "path": "scenario.json",
+      "sha256": "sha256:66e80aa81057720a32d17676f931eb52bece8fe3c29a9e6484150bc932207ff4"
+    },
+    {
+      "path": "policy-plan.json",
+      "sha256": "sha256:b75304447e2016276996c10ff88432a9be4d7629fb5978dc7ccbf9eabee1fd99"
+    },
+    {
+      "path": "snapshots/kernel-000001.json",
+      "sha256": "sha256:b9b473731355041920d64195a5bf75f1f1ecbefe20917b932ddc015bd4b5d251"
+    },
+    {
+      "path": "artifacts/readback-1.json",
+      "sha256": "sha256:29995f1af40079f9d918b034eab1d6ed07c9865a794d91dfba4cbac266dd4530"
+    },
+    {
+      "path": "snapshots/kernel-000002.json",
+      "sha256": "sha256:a55c19db6e77f63f253064c3a975230631fb7afa758667e5c8162ebfaf2c8c36"
+    },
+    {
+      "path": "artifacts/readback-2.json",
+      "sha256": "sha256:231c41dd7075c621e3642ee57937dbe6dd32a6c6a2ff52fc4f354fe7be647eeb"
+    },
+    {
+      "path": "snapshots/kernel-000003.json",
+      "sha256": "sha256:f8d3d3bde617acaeb00491da565c18f57eca5c1add9845e0b8fc0c57d358ebde"
+    },
+    {
+      "path": "artifacts/readback-3.json",
+      "sha256": "sha256:231c41dd7075c621e3642ee57937dbe6dd32a6c6a2ff52fc4f354fe7be647eeb"
+    }
+  ],
+  "status": {
+    "status": "complete"
+  }
+}

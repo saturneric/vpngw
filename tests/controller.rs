@@ -466,6 +466,50 @@ fn actions_are_ordered_firewall_first_and_device_last() {
 }
 
 #[test]
+fn a_tables_default_route_is_installed_after_the_interface_it_points_at() {
+    // A cold start: nothing exists, so the same pass has to create the upstream tunnel *and*
+    // put the default route into its table. The route names `wgvpn0` as its output interface,
+    // and the kernel refuses a route out of an interface that does not exist yet — so planning
+    // the route before the tunnel made the very first reconcile fail with "interface not
+    // found", leaving the daemon unable to start at all.
+    //
+    // Only a real kernel rejects this; a fake one accepts a route to nowhere, which is why the
+    // ordering held for so long and why this assertion is about *order*, not about an error.
+    let plan = plan_for(&example());
+    let k = FakeKernel::new(&plan);
+    k.damage(|s| {
+        s.firewall = FirewallState::Missing;
+        s.device = WireGuardState::Missing;
+        s.routing.rules.clear();
+        s.routing.routes.clear();
+        s.upstreams[0].present = false;
+    });
+
+    let d = diff(&plan, &k.snapshot());
+    let restore = d
+        .actions
+        .iter()
+        .position(|a| matches!(a, Action::RestoreUpstream(_)))
+        .expect("the missing tunnel is restored");
+    let route = d
+        .actions
+        .iter()
+        .position(|a| matches!(a, Action::AddDefaultRoute(_)))
+        .expect("its table's default route is installed");
+    assert!(
+        restore < route,
+        "the tunnel must exist before a route can point at it, got {:?}",
+        d.actions
+    );
+    // The rules themselves have no such dependency — they name interfaces that need not exist —
+    // so they stay in the early phase where a half-converged gateway is already fail-closed.
+    let rule = d.actions.iter().position(|a| matches!(a, Action::AddPolicyRule(_)));
+    if let Some(rule) = rule {
+        assert!(rule < restore, "policy rules still precede the upstream: {:?}", d.actions);
+    }
+}
+
+#[test]
 fn no_damage_ever_produces_an_action_that_removes_the_killswitch() {
     // The invariant that must hold however broken the kernel is: convergence may cost
     // availability, never confidentiality.

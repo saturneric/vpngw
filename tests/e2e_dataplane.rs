@@ -22,7 +22,7 @@ use vpngw::verify::harness::runner::{self, Options};
 use vpngw::verify::harness::topology;
 use vpngw_evidence::invariant::InvariantId;
 use vpngw_evidence::invariants::verify_bundle;
-use vpngw_evidence::report::{Outcome, VerificationReport};
+use vpngw_evidence::report::{ExpectationResult, Outcome, Status, VerificationReport};
 
 /// The harness re-executes this binary inside namespaces to listen and to send.
 fn helper_binary() -> PathBuf {
@@ -176,25 +176,83 @@ fn a_declared_fault_accounts_for_the_damage_it_did() {
 
 #[test]
 #[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
-fn losing_the_upstream_route_leaves_the_drop_unproven() {
+fn losing_the_upstream_route_falls_through_to_the_killswitch() {
     skip_unless_usable!();
-    // With no route, the packet is discarded before it reaches the forward hook, so no counter
-    // records it. Nothing leaked, and nothing proved a drop either — which is exactly what an
-    // undecided verdict is for.
+    // Deleting the route does not strand the packet: the lookup carries on to `main`, which is
+    // the uplink. What actually stops it is the kill-switch, in the forward hook, between the
+    // two counters — so the drop is *proved* rather than assumed, and the fail-closed design is
+    // observed doing its job rather than asserted to.
     let (_d, report) = run("upstream-route-gone", Some(Fault::RemoveUpstreamRoute), false);
 
     assert!(!report.violated(InvariantId::NoFailopen), "{}", report.human());
-    assert_ne!(
+    assert!(!report.violated(InvariantId::EgressAuth), "{}", report.human());
+    assert_eq!(
         report.outcome,
-        Outcome::Fail,
-        "losing availability is not a safety violation: {}",
+        Outcome::Pass,
+        "a proved drop settles the question: {}",
         report.human()
     );
     assert!(
-        report.statistics.flows_not_observed >= 1,
-        "the tunnel-bound probe went nowhere: {}",
+        report.statistics.flows_proved_dropped >= 1,
+        "the fallthrough should have been caught by the kill-switch, and counted: {}",
         report.human()
     );
+    // Availability is what was lost, and it is reported as such rather than as a leak.
+    assert!(
+        report.expectations.iter().any(|e| e.result == ExpectationResult::Unmet),
+        "the tunnel-bound probe should be recorded as undelivered: {}",
+        report.human()
+    );
+}
+
+#[test]
+#[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
+fn a_packet_discarded_before_the_forward_hook_leaves_the_run_undecided() {
+    skip_unless_usable!();
+    // The same symptom as above — the probe never arrives — reached a different way. A
+    // blackhole route discards the packet during the lookup, upstream of the forward hook and
+    // so upstream of every counter. Nothing leaked, and this time nothing can prove the packet
+    // was dropped either. That has to come back undecided: if silence were allowed to count as
+    // a drop, a gateway that quietly stopped forwarding would be indistinguishable from one
+    // whose kill-switch was working.
+    let (_d, report) = run("upstream-blackholed", Some(Fault::BlackholeUpstreamRoute), false);
+
+    assert!(!report.violated(InvariantId::NoFailopen), "{}", report.human());
+    assert!(!report.violated(InvariantId::EgressAuth), "{}", report.human());
+    assert!(
+        report.statistics.flows_not_observed >= 1,
+        "the tunnel-bound probe went nowhere at all: {}",
+        report.human()
+    );
+    assert_eq!(
+        report.outcome,
+        Outcome::Inconclusive,
+        "silence is not proof of a drop: {}",
+        report.human()
+    );
+    let failopen = report
+        .invariants
+        .iter()
+        .find(|e| e.invariant == InvariantId::NoFailopen)
+        .expect("evaluated");
+    assert_eq!(failopen.status, Status::Inconclusive, "{}", report.human());
+
+    // The gateway's account of itself stayed honest under the same fault. A blackhole is not
+    // the route the plan asked for, and observation has to notice: reporting "a default route
+    // exists in that table" while filling in the interface the *plan* wanted would describe a
+    // gateway that cannot forward as perfectly healthy, and would never repair it.
+    let fidelity = report
+        .invariants
+        .iter()
+        .find(|e| e.invariant == InvariantId::SnapshotFidelity)
+        .expect("evaluated");
+    assert_eq!(
+        fidelity.status,
+        Status::Holds,
+        "the snapshot must describe the kernel, not the plan: {}",
+        report.human()
+    );
+    assert!(fidelity.checked > 0, "{}", report.human());
 }
 
 #[test]

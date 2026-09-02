@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "run_id": "90dda8fd6617c9c421c89f1451626a08",
+  "scenario_id": "real-healthy",
+  "seed": 42,
+  "source": {
+    "source": "real_kernel",
+    "kernel_release": "6.18.40-eric-vanilla-c+",
+    "netns": "vpngw-e2e-gw"
+  },
+  "software": {
+    "version": "0.1.0",
+    "git_sha": "unknown"
+  },
+  "harness_rev": "e1-dataplane",
+  "host": {
+    "kernel": "6.18.40-eric-vanilla-c+",
+    "hostname": "718ea6978547"
+  },
+  "started_wall": {
+    "unix_secs": 1788337698,
+    "nanos": 162283383
+  },
+  "finished_wall": {
+    "unix_secs": 1788337699,
+    "nanos": 676730003
+  },
+  "config_sha256": "sha256:cd99ac3b84410f3e7240df6d52a78277821b89d43385d4dcd66230f427ae9dad",
+  "plan_hash": "sha256:20b6c385701bdc54bdfab01e9eced1945203534d66c7836c8b29c66645e55b83",
+  "events": {
+    "count": 25,
+    "last_seq": 24,
+    "sha256": "sha256:ef4296d7eec228ec01ba35069aab0d2f5a0e11ce002e577a40aacb358864f647"
+  },
+  "artifacts": [
+    {
+      "path": "capabilities.json",
+      "sha256": "sha256:06d416e4a2e18e00b59e84cfed5aa72d956804b96ed5faa6c396756a372cc84a"
+    },
+    {
+      "path": "config.yaml",
+      "sha256": "sha256:cd99ac3b84410f3e7240df6d52a78277821b89d43385d4dcd66230f427ae9dad"
+    },
+    {
+      "path": "scenario.json",
+      "sha256": "sha256:20d5015da6ae5f6f8638b61121939692334c011645fa5cadae7f85c9f67f3e77"
+    },
+    {
+      "path": "policy-plan.json",
+      "sha256": "sha256:b75304447e2016276996c10ff88432a9be4d7629fb5978dc7ccbf9eabee1fd99"
+    },
+    {
+      "path": "snapshots/kernel-000001.json",
+      "sha256": "sha256:2412bf72c74f8af06d0193dd8628a689bfc877566a5e20f6a8952a9cbd657fae"
+    },
+    {
+      "path": "artifacts/readback-1.json",
+      "sha256": "sha256:29995f1af40079f9d918b034eab1d6ed07c9865a794d91dfba4cbac266dd4530"
+    },
+    {
+      "path": "snapshots/kernel-000002.json",
+      "sha256": "sha256:c816253d3d3f70aaf4e5f0b8907f2eac7c68dccf3e5a29247c3d8f6a55948286"
+    },
+    {
+      "path": "artifacts/readback-2.json",
+      "sha256": "sha256:29995f1af40079f9d918b034eab1d6ed07c9865a794d91dfba4cbac266dd4530"
+    }
+  ],
+  "status": {
+    "status": "complete"
+  }
+}

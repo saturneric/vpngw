@@ -1,0 +1,10 @@
+{
+  "rules": [],
+  "routes": [
+    {
+      "table": 536870912,
+      "oif": "wgvpn0",
+      "family": "v4"
+    }
+  ]
+}
