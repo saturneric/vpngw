@@ -51,6 +51,8 @@ jobs:
       # the privileged job below is where it is required.
       - name: Integration tests
         env:
+          # Only what this runner can certainly do. Both need nothing of the machine, so a skip
+          # means a filter that stopped matching rather than a machine that could not.
           VPNGW_REQUIRE_TIER: e0,srs_props
         run: |
           # A marker from an earlier run would vouch for a tier that did not run now.
@@ -96,7 +98,7 @@ jobs:
           ./scripts/check-tiers.sh --clean
           sudo -E env "PATH=$PATH" "VPNGW_SKIP_WEB_BUILD=1" "VPNGW_REQUIRE_TIER=all" \
             cargo test --no-fail-fast --test kernel_routing --test kernel_packets \
-            --test e2e_dataplane --test e2e_evidence \
+            --test e2e_dataplane --test e2e_evidence --test e2e_lifecycle \
             -- --include-ignored --test-threads=1 --nocapture
 
       # Separate from whether the assertions held. A tier that skipped itself leaves markers
@@ -105,7 +107,7 @@ jobs:
         if: always()
         run: |
           sudo chown -R "$(id -u)" target/tier-markers 2>/dev/null || true
-          ./scripts/check-tiers.sh kernel_routing kernel_packets e2e_dataplane e2e_evidence
+          ./scripts/check-tiers.sh kernel_routing kernel_packets e2e_dataplane e2e_evidence e2e_lifecycle
 
       # A failing kernel job is hard to diagnose from a log alone; the bundles carry their own
       # verdicts and can be verified again offline.
