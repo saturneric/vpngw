@@ -280,6 +280,80 @@ fn every_fixture_directory_is_accounted_for() {
     }
 }
 
+/// No committed fixture may carry key material.
+///
+/// These bundles are in the repository's history, where a leaked secret cannot be taken back by
+/// deleting the file later. Redaction is structural — `PlanRecord` has nowhere to put a private
+/// key, and `config::Key`/`Secret` render as `<redacted>` — but this checks the bytes on disk
+/// rather than trusting the types, because the bytes are what got committed. Public keys are
+/// deliberately not flagged: they identify a peer and are not secret.
+#[test]
+fn no_fixture_carries_secret_material() {
+    // Values that are an *absence* of a secret rather than one.
+    const SAFE: &[&str] = &["<redacted>", "auto", "null", "true", "false", "~", "\"\"", "''"];
+    // Field names whose value is secret wherever it appears, in YAML or JSON.
+    const SECRET_FIELDS: &[&str] = &["private_key", "preshared_key", "token", "password", "secret"];
+
+    let root = fixtures_root();
+    if !root.exists() {
+        return;
+    }
+    let mut checked = 0usize;
+    for file in walk(&root) {
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        for (n, line) in text.lines().enumerate() {
+            for field in SECRET_FIELDS {
+                for value in field_values(line, field) {
+                    checked += 1;
+                    assert!(
+                        value.is_empty() || SAFE.contains(&value),
+                        "{}:{} exposes `{field}` as {value:?}; fixtures are committed, so this \
+                         would be a published secret",
+                        file.display(),
+                        n + 1
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        checked > 0,
+        "no secret-bearing field was found in any fixture, so this test proved nothing — \
+         has the config projection stopped recording them?"
+    );
+}
+
+/// Every value `field` is given on one line, in either YAML or JSON.
+///
+/// A bundle's JSON is written on a single line, so this has to find each occurrence and read
+/// only that value rather than the rest of the document. Requiring the colon immediately after
+/// the name is what keeps `private_key_matches` — an observed boolean — from being read as the
+/// key it is named after.
+fn field_values<'a>(line: &'a str, field: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for pat in [format!("\"{field}\":"), format!("{field}:")] {
+        let mut from = 0;
+        while let Some(i) = line[from..].find(&pat) {
+            let after = from + i + pat.len();
+            out.push(value_token(&line[after..]));
+            from = after;
+        }
+    }
+    out
+}
+
+/// The single value at the head of `rest`, quoted or bare.
+fn value_token(rest: &str) -> &str {
+    let rest = rest.trim_start();
+    match rest.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next().unwrap_or(""),
+        None => rest
+            .split(|c: char| c == ',' || c == '}' || c == ']' || c.is_whitespace())
+            .next()
+            .unwrap_or(""),
+    }
+}
+
 /// A fixture that has been damaged must be refused, not graded.
 ///
 /// Run against copies, so the checked-in bundles stay intact.

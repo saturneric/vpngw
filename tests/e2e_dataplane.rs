@@ -203,6 +203,19 @@ fn losing_the_upstream_route_falls_through_to_the_killswitch() {
         "the tunnel-bound probe should be recorded as undelivered: {}",
         report.human()
     );
+    // And the drop was the kill-switch's, in the forward hook, between the two counters. That
+    // is the load-bearing part: with the upstream's route gone the lookup continues into `main`
+    // — the uplink — so nothing about the *routing* stops this packet. The fail-closed property
+    // rests entirely on the firewall, and the evidence has to say so by name rather than
+    // leaving "it did not arrive" to stand in for it.
+    assert!(
+        report
+            .expectations
+            .iter()
+            .any(|e| e.result == ExpectationResult::Unmet && e.detail.contains("kill-switch")),
+        "the drop must be attributed to the kill-switch counters: {}",
+        report.human()
+    );
 }
 
 #[test]
