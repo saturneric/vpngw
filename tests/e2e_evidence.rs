@@ -264,7 +264,38 @@ fn a_device_readback_carries_no_key_material() {
 #[ignore = "needs root, nft and the wireguard module; run via scripts/test-kernel.sh"]
 fn drift_in_the_real_devices_is_noticed_and_repaired() {
     require_tier!(Tier::E2eEvidence, probe);
-    for damage in [Damage::Device, Damage::Upstream, Damage::Peer, Damage::Endpoint] {
+    // Not every change to a converged gateway is drift, and the difference is the interesting
+    // part. `Repaired` means the diff must see it and fix it. `LeftAlone` means the controller
+    // is right to do nothing, and a test that demanded a repair would be pinning a bug.
+    #[derive(PartialEq)]
+    enum Expect {
+        Repaired,
+        LeftAlone,
+    }
+    for (damage, expect) in [
+        (Damage::Device, Expect::Repaired),
+        (Damage::Upstream, Expect::Repaired),
+        (Damage::Peer, Expect::Repaired),
+        // A peer endpoint that exists but points elsewhere is *not* diff-level drift, and
+        // deliberately so: kernel WireGuard rewrites a peer's endpoint itself to the source of
+        // the last authenticated packet, which is how a roaming provider keeps working. A
+        // controller that compared the observed endpoint to the configured one would undo that
+        // on every pass and fight the kernel for the rest of the run. Deciding a tunnel is
+        // actually dead needs evidence across several observations, which is what
+        // `controller::liveness` is for. So what this row pins is the restraint: no structural
+        // rebuild of an upstream whose endpoint merely moved.
+        (Damage::Endpoint, Expect::LeftAlone),
+        // The two that are about key material rather than about a link existing. Both of this
+        // tier's known bugs were in exactly this comparison — a private key read back in a
+        // representation the kernel is free to change, and an absent pre-shared key reported
+        // as thirty-two zeroes — so the repairs have to be driven from a real `wg`, not from a
+        // fake that echoes whatever it was told. Both target the client device, because that
+        // is where the desired state says anything about key material: an upstream's
+        // `preshared_key` is carried in the plan and never compared to the kernel, so a row
+        // there would prove only that nobody is looking.
+        (Damage::PrivateKey, Expect::Repaired),
+        (Damage::Psk, Expect::Repaired),
+    ] {
         let (_d, out) = run_with(&format!("repair-{damage:?}"), Some(damage), false);
         let report = verify_bundle(&out);
 
@@ -281,6 +312,38 @@ fn drift_in_the_real_devices_is_noticed_and_repaired() {
             .find(|e| e.invariant == InvariantId::DeviceFidelity)
             .expect("evaluated");
         assert_eq!(e.status, Status::Holds, "{damage:?}:\n{}", report.human());
+
+        // Repaired, not merely survived. A converged run proves nothing on its own here: a
+        // controller that never noticed the damage converges immediately and looks identical
+        // from the outside. The damage is declared, so the fault event is where "after" starts,
+        // and something has to have been planned after it.
+        let loaded = LoadedRun::load(&out).expect("bundle loads");
+        let broke_at = loaded
+            .events
+            .iter()
+            .position(|e| matches!(&e.event, Event::FaultInjected(_)))
+            .unwrap_or_else(|| panic!("{damage:?}: the damage should be declared"));
+        let repairs: Vec<String> = loaded.events[broke_at..]
+            .iter()
+            .filter_map(|e| match &e.event {
+                Event::ActionPlanned(a) => Some(format!("{:?}", a.kind)),
+                _ => None,
+            })
+            .collect();
+        match expect {
+            Expect::Repaired => assert!(
+                !repairs.is_empty(),
+                "{damage:?}: the controller planned nothing after the damage, so it never saw \
+                 it:\n{}",
+                report.human()
+            ),
+            Expect::LeftAlone => assert!(
+                !repairs.iter().any(|a| a.starts_with("RestoreUpstream")),
+                "{damage:?}: the controller rebuilt an upstream whose endpoint merely moved, \
+                 which is what a roaming provider looks like: {repairs:?}\n{}",
+                report.human()
+            ),
+        }
     }
 }
 

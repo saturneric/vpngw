@@ -73,7 +73,7 @@ fn setup_script(plan: &PolicyPlan, cfg: &Config) -> String {
     // The gateway's own addresses, and a plausible uplink with a default route in `main` —
     // that route is the direct path every direct-marked flow must take.
     for a in &plan.device.addrs {
-        s.push_str(&format!("ip addr add {a} dev {}\n", plan.device.iface));
+        s.push_str(&format!("ip addr add {a} dev {} nodad\n", plan.device.iface));
     }
     s.push_str(&format!("ip addr add 192.168.1.50/24 dev {}\n", plan.firewall.uplink));
     s.push_str(&format!(
@@ -121,6 +121,12 @@ const PROBES: &[Probe] = &[
     Probe { dst: "192.168.9.9", from: "10.8.0.2" },
     Probe { dst: "203.0.113.7", from: "10.8.0.2" },
     Probe { dst: "93.184.216.34", from: "10.8.0.2" },
+    // The same questions in the other family. The rules and the per-egress default routes are
+    // installed for both — the daemon adds every policy rule twice — but only v4 was ever
+    // asked, so a v6-only divergence between the kernel's RPDB and the simulator could not
+    // fail anything here.
+    Probe { dst: "2606:4700:4700::1111", from: "fd00:8::2" },
+    Probe { dst: "fc00::5", from: "fd00:8::2" },
 ];
 
 /// What the kernel said for one `ip route get`.
@@ -214,7 +220,18 @@ fn the_kernel_chooses_the_interface_and_table_the_oracle_predicts() {
             eprintln!("skipping: netns unavailable");
             return;
         };
-        assert!(!answers.is_empty(), "the namespace produced no route answers");
+        // Every question answered, not merely some. `ip route get` writes its error to stderr
+        // and produces no JSON line, so a query the namespace cannot answer — a v6 probe with
+        // no v6 address on the client device, say — would otherwise drop out of the comparison
+        // silently and leave the loop below asserting nothing about it.
+        let expected = PROBES.len() * (1 + plan.firewall.known_marks.len());
+        assert_eq!(
+            answers.len(),
+            expected,
+            "the kernel answered {} of {expected} route questions; a probe it could not answer \
+             proves nothing and must not pass as agreement",
+            answers.len()
+        );
 
         for c in &answers {
             let mut flow = Flow::new(&plan.device.iface, c.dst.parse().unwrap());

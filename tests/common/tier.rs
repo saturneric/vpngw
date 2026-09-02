@@ -37,6 +37,7 @@ pub enum Tier {
     KernelPackets,
     E2eDataplane,
     E2eEvidence,
+    E2eLifecycle,
     E2eScenarios,
 }
 
@@ -49,6 +50,7 @@ impl Tier {
             Tier::KernelPackets => "kernel_packets",
             Tier::E2eDataplane => "e2e_dataplane",
             Tier::E2eEvidence => "e2e_evidence",
+            Tier::E2eLifecycle => "e2e_lifecycle",
             Tier::E2eScenarios => "e2e_scenarios",
         }
     }

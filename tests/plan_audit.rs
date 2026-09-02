@@ -184,6 +184,50 @@ fn a_table_missing_its_protection_does_not_satisfy_the_gate() {
     }
 }
 
+/// The kernel returns a set in its own order, not ours.
+///
+/// nftables normalises set elements into ascending order, so `ct mark { direct, upstream }`
+/// comes back ascending however it was written. Compared as an ordered list, a plan whose
+/// direct mark is not the smallest disagrees with its own readback *forever*: the firewall is
+/// reported permanently stale, the repair rewrites exactly what is already there, the pass
+/// never converges, and — because the device is gated on the firewall being effective — `wg0`
+/// is never created. Real fwmarks are allocated at random, so this was a coin flip on every
+/// fresh deployment.
+///
+/// No test could see it: `Marks::preview` hands out the direct mark first *and* lowest, so
+/// every fixture in the tree is already in the kernel's order. It took running the actual
+/// binary twice, with two randomly-allocated mark sets, for the difference to show up.
+/// `known_marks` is now canonically sorted, and this asks the two comparisons that matter to
+/// agree with a readback in the kernel's order rather than the plan's.
+#[test]
+fn neither_comparison_cares_what_order_the_kernel_returns_the_marks_in() {
+    use vpngw::controller::state::FirewallState;
+    use vpngw::net::firewall::effective_protection;
+
+    for (name, cfg) in all_configs() {
+        let plan = plan_for(&cfg);
+        let fw = plan.firewall.clone();
+        assert!(
+            fw.known_marks.windows(2).all(|w| w[0] <= w[1]),
+            "{name}: known_marks must be canonical, got {:?}",
+            fw.known_marks
+        );
+
+        // As if the kernel had handed them back the other way round.
+        let mut p = classify(&ruleset_objects(&fw)).present().expect("table present").clone();
+        if let Some(marks) = p.ct_restore_marks.as_mut() {
+            marks.reverse();
+        }
+        let observed = FirewallState::Present(Box::new(p));
+
+        assert_eq!(
+            effective_protection(&observed, &fw),
+            Ok(()),
+            "{name}: the gate in front of the device read the order as a difference"
+        );
+    }
+}
+
 #[test]
 fn a_foreign_object_in_our_table_is_reported_not_ignored() {
     // An operator's own rule inside `inet vpngw` must show up as unknown — that is what makes
