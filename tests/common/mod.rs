@@ -5,7 +5,9 @@
 //! "add a second upstream" builder was written out verbatim in four places. Both live here
 //! now, resolved through `CARGO_MANIFEST_DIR` so tests run from anywhere.
 
-#![allow(dead_code)] // each test binary uses a different subset
+#![allow(dead_code)]
+
+pub mod fake_kernel; // each test binary uses a different subset
 
 use std::path::PathBuf;
 
