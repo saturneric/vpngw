@@ -29,21 +29,44 @@ async fn app(cfg: Config) -> (axum::Router, String, tempfile::TempDir) {
     let mut cfg = cfg;
     cfg.state_dir = dir.path().to_path_buf();
     let cfg = Arc::new(cfg);
+    let cfg2 = cfg.clone();
 
     let store = Arc::new(tokio::sync::Mutex::new(Store::open(&cfg.state_dir).unwrap()));
     let token = store.lock().await.api_token(&cfg).unwrap().expect("auto token");
     let meter = meter::spawn(cfg.clone());
-    let state = AppState::new(
+    let state = AppState::new(vpngw::api::Services {
         cfg,
         store,
-        Tracker::new(),
+        tracker: Tracker::new(),
         meter,
-        None,
-        None,
-        std::sync::Arc::new(vpngw::controller::events::EventRing::new()),
-    )
+        ctrl: None,
+        evidence: None,
+        events: std::sync::Arc::new(vpngw::controller::events::EventRing::new()),
+        rules: vpngw::net::effective::RulesHandle::new(vpngw::net::effective::EffectiveRules {
+            generation: 1,
+            // A real compiled plan, carrying real key material. Without one, `/api/plan` would
+            // answer "no plan" and the no-secrets sweep below would be passing over an endpoint
+            // it never actually exercised — which is the failure mode that test exists to catch.
+            plan: vpngw::net::plan::PolicyPlan::from_config(
+                &cfg2,
+                "eth0",
+                &vpngw::net::marks::Marks::preview(&cfg2),
+                &vpngw::net::tables::Tables::preview(&cfg2),
+                "cHJpdmF0ZUtleVNlbnRpbmVsMDAwMDAwMDAwMDAwMDA=",
+                &[],
+                1,
+            )
+            .ok()
+            .map(std::sync::Arc::new),
+            routes: std::sync::Arc::new(vpngw::dns::build_routes(&cfg2)),
+            provenance: std::sync::Arc::new(Default::default()),
+            config: cfg2.clone(),
+        }),
+        steer: std::sync::Arc::new(vpngw::dns::steer::SteerRegistry::new()),
+    })
     .await
     .unwrap();
+
     (router(state), token, dir)
 }
 
@@ -82,6 +105,9 @@ const READ_ENDPOINTS: &[&str] = &[
     "/api/controller",
     "/api/evidence",
     "/api/controller/events",
+    "/api/plan",
+    // With a destination: the bare form is a 400 by design, and this list asserts success.
+    "/api/rules/lookup?dst=example.com",
 ];
 
 // --- authentication -----------------------------------------------------------
@@ -138,8 +164,13 @@ async fn no_read_endpoint_ever_returns_key_material() {
     let peer_priv = created["private_key"].as_str().expect("creation returns the key once");
     let peer_psk = created["preshared_key"].as_str().unwrap_or("");
 
-    let secrets: Vec<&str> =
-        [peer_priv, peer_psk, token.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
+    // Includes the server private key the compiled plan was built with: `/api/plan` serializes
+    // a `PlanRecord`, whose whole point is that it has nowhere to put one.
+    const SERVER_KEY: &str = "cHJpdmF0ZUtleVNlbnRpbmVsMDAwMDAwMDAwMDAwMDA=";
+    let secrets: Vec<&str> = [peer_priv, peer_psk, token.as_str(), SERVER_KEY]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
 
     for uri in READ_ENDPOINTS {
         let res = app.clone().oneshot(get(uri, Some(&token))).await.unwrap();
