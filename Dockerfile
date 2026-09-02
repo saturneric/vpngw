@@ -1,8 +1,9 @@
 # --- build stage ---
 FROM rust:1-bookworm AS build
-# binutils provides ld.gold, which .cargo/config.toml selects (bfd mis-links this binary).
 # nodejs+npm build the React UI in web/ — build.rs runs `npm run build` and the
-# resulting web/dist is embedded into the binary via rust-embed.
+# resulting web/dist is embedded into the binary via rust-embed. binutils is kept for the
+# occasional need for a real `objdump`/`nm` when diagnosing a build; the default linker is
+# what this crate builds with (there is no .cargo/config.toml).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends binutils nodejs npm \
     && rm -rf /var/lib/apt/lists/*
@@ -16,17 +17,29 @@ WORKDIR /src
 #    directory already exists (and .dockerignore keeps the later COPY from clobbering it).
 COPY web/package.json web/package-lock.json web/
 RUN npm --prefix web ci
-# 2. cargo deps: compile just the dependency crates against a stub bin/lib. Needs
-#    .cargo/config.toml (linker flags) + the manifests. VPNGW_SKIP_WEB_BUILD avoids
-#    invoking npm here; removing the stub's own artifacts forces a real recompile later.
-COPY .cargo .cargo
+# 2. cargo deps: compile just the dependency crates against a stub bin/lib. Every workspace
+#    member needs a manifest and a source file to exist for cargo to resolve the graph, so the
+#    evidence crate's manifest is copied and its lib stubbed alongside the root's.
+#    VPNGW_SKIP_WEB_BUILD avoids invoking npm here; removing the stubs' own artifacts forces a
+#    real recompile later. The `*vpngw*` glob is deliberate: a library artifact is named
+#    `libvpngw_evidence-*.rlib`, so a `vpngw*` glob would leave the empty stub behind and the
+#    real build would link against it.
+#    `cargo fetch` precedes the build because `build --release` downloads only what the release
+#    binary needs. The `kerneltest` stage compiles the test targets with no network at all, so
+#    the dev-dependencies (proptest, criterion, tempfile and their trees) have to be in the
+#    registry by the time the image is finished, not discovered when the tests run.
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir src benches \
+COPY crates/evidence/Cargo.toml crates/evidence/Cargo.toml
+RUN mkdir -p src/bin benches crates/evidence/src \
     && echo 'fn main() {}' > src/main.rs \
     && : > src/lib.rs \
+    && echo 'fn main() {}' > src/bin/vpngw-test.rs \
+    && : > crates/evidence/src/lib.rs \
     && echo 'fn main() {}' > benches/core.rs \
+    && cargo fetch --locked \
     && VPNGW_SKIP_WEB_BUILD=1 cargo build --release \
-    && rm -rf src benches target/release/deps/vpngw* target/release/vpngw
+    && rm -rf src benches crates/evidence/src \
+       target/release/deps/*vpngw* target/release/vpngw*
 
 # --- real build ---
 COPY . .
@@ -59,3 +72,14 @@ COPY config.example.yaml /etc/vpngw/config.example.yaml
 VOLUME ["/var/lib/vpngw"]
 ENTRYPOINT ["/usr/local/bin/vpngw"]
 CMD ["--config", "/etc/vpngw/config.yaml"]
+
+# --- kernel-test stage ---
+# The tests that need a real kernel also need the tools to inspect and program one. They are
+# installed into the image rather than by the test command, because the test container runs
+# with `network_mode: none` (see docker-compose.test.yml) and so cannot reach a package mirror
+# at runtime. Nothing here reaches the runtime image.
+FROM build AS kerneltest
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        nftables iproute2 netcat-openbsd wireguard-tools \
+    && rm -rf /var/lib/apt/lists/*
