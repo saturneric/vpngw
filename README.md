@@ -138,6 +138,7 @@ vpngw --no-kernel          # run DNS + API only, skip kernel programming (local 
 vpngw --dns-only           # run just the resolver (local dev)
 vpngw --teardown-on-exit   # remove the nftables table on any exit (default: keep it across
                            # SIGTERM restarts/upgrades so forwarding doesn't drop)
+vpngw --evidence-dir DIR   # record a verification evidence bundle for this run (see below)
 ```
 
 The config path defaults to `/etc/vpngw/config.yaml` (`--config`/`-c`, env `VPNGW_CONFIG`).
@@ -191,13 +192,50 @@ cd web && npm install && npm run dev                 # Vite on :5173, proxies /a
 present; set `VPNGW_SKIP_WEB_BUILD=1` to skip it (embeds a placeholder). Point the dev
 proxy elsewhere with `VITE_API=http://host:port`.
 
+## Verification
+
+The gateway can record what it wanted, what it saw, what it decided and what it changed, as a
+versioned evidence bundle. A bundle is verified **offline**, with nothing running:
+
+```
+vpngw --evidence-dir ./evidence/run-1     # record a run
+vpngw-test verify ./evidence/run-1        # reach a verdict, later, anywhere
+```
+
+Exit codes are `0` pass, `1` fail, `2` the bundle is not usable evidence, `3` undecided.
+`--strict` treats undecided as failure (for CI); `--require-real` rejects a pass drawn from a
+simulated kernel.
+
+A bundle is self-contained — the configuration, the desired policy, every observation of the
+kernel, the decisions and actions, and any traffic that was injected — so a CI failure can be
+diagnosed from the artifact without reproducing it:
+
+```
+evidence/<run-id>/
+  meta.json          identity, provenance, hashes, and whether the bundle is complete
+  config.yaml        the configuration (secrets already render as <redacted>)
+  policy-plan.json   the desired state
+  events.jsonl       the trace, one typed JSON object per line
+  snapshots/         observed kernel state, referenced by id from the trace
+  artifacts/         independent readbacks (ip rule, ip route)
+  verdict.json       the verifier's report
+```
+
+What the verifier checks is deliberately narrow and independently expressed: that nothing ever
+reached the physical uplink without authorization, that a generation is only published as
+converged when it really is, that every kernel change had someone entitled to make it, and that
+an action reporting success actually achieved something. It never re-derives which actions the
+controller *should* have chosen — that would just be a second implementation to keep in step.
+
+One asymmetry is worth knowing about: a flow that never arrives anywhere leaves the run
+**undecided** rather than passing. Silence is equally consistent with the kill-switch working
+and with a broken listener, so proving a drop takes positive evidence.
+
 ## Build notes
 
-- `.cargo/config.toml` pins the **bfd** linker with `--no-gc-sections` (gc drops rustls
-  symbols). The binary links fine; the larger **test** binary needs the gold linker override:
-  `RUSTFLAGS="-C link-arg=-fuse-ld=gold" cargo test`. The container installs `binutils` for
-  both linkers.
 - The Docker build stage installs `nodejs`/`npm` so `build.rs` can build the web UI.
 - `cargo bench` needs `-j 4` (`ring`'s C build OOMs under GCC 12 `-O3` at high parallelism).
 - Kernel dataplane requires `NET_ADMIN` and a host `wireguard` module. Compilation, the
   test suite, `--check`, `--dump-nft`, `--no-kernel`, and `--dns-only` run anywhere.
+- `./scripts/test-kernel.sh` runs the tests that need a real kernel — routing and packet
+  conformance, and the data-plane evidence tier — in a privileged container.
