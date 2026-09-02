@@ -32,6 +32,7 @@
 //! watcher — sends an [`Event`] and the pass happens immediately.
 
 pub mod diff;
+pub mod executor;
 pub mod state;
 
 use std::collections::HashMap;
@@ -42,7 +43,21 @@ use anyhow::Result;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
+use vpngw_evidence::control::{DecisionReason, Justification, NoActionReason, Trigger};
+use vpngw_evidence::ids::{DriftId, SnapshotId, StableIdentity};
+use vpngw_evidence::records::DriftRecord;
+// Aliased: this module already has an `Event` — the controller's own wake-up reasons — and the
+// two are unrelated vocabularies that would be confusing to conflate.
+use vpngw_evidence::schema::{
+    ControllerPhaseChanged, DesiredGenerationChanged, DriftDetected, Event as TraceEvent,
+    ObserveFailed, Origin, SnapshotPurpose,
+};
+use vpngw_evidence::sink::{NoopSink, SnapshotRequest, TraceSink};
+
 use crate::actors::Kernel;
+use crate::controller::executor::{Executor, Proposal};
+use crate::net::authority::MutationAuthority;
+use crate::verify::convert;
 use crate::controller::diff::{diff, Action};
 use crate::controller::state::{
     ControllerStatus, Drift, KernelSnapshot, Phase, Planes, UpstreamHealth,
@@ -142,6 +157,13 @@ struct Ctrl<K: Kernel> {
     liveness: HashMap<String, Window>,
     /// How many consecutive passes have ended with drift still present.
     stuck_passes: u32,
+    /// Where evidence goes. `NoopSink` in production; an `EvidenceWriter` when recording.
+    trace: Arc<dyn TraceSink>,
+    executor: Executor,
+    /// Counts reconcile passes, so every event can say which one it belongs to.
+    pass_no: u64,
+    /// What prompted the next pass.
+    next_trigger: Trigger,
 }
 
 /// Rolling evidence for one upstream's liveness.
@@ -162,8 +184,25 @@ pub async fn start<K: Kernel>(
     plan: PolicyPlan,
     build_plan: PlanBuilder,
 ) -> Result<Handle> {
+    start_traced(kernel, plan, build_plan, Arc::new(NoopSink)).await
+}
+
+/// As [`start`], recording everything the controller wants, sees, decides and does.
+///
+/// The daemon takes exactly the same path either way — the sink is the only difference, and a
+/// no-op sink discards. A reconcile that behaved differently when it was being watched would
+/// be a reconcile the evidence could not vouch for.
+pub async fn start_traced<K: Kernel>(
+    kernel: Arc<K>,
+    plan: PolicyPlan,
+    build_plan: PlanBuilder,
+    trace: Arc<dyn TraceSink>,
+) -> Result<Handle> {
     let (events_tx, events_rx) = mpsc::channel(32);
     let (status_tx, status_rx) = watch::channel(ControllerStatus::initial());
+
+    // The desired state is on the record before anything is done about it.
+    trace.plan(plan.generation, &|| convert::plan(&plan))?;
 
     let mut ctrl = Ctrl {
         kernel,
@@ -172,6 +211,10 @@ pub async fn start<K: Kernel>(
         status_tx,
         liveness: HashMap::new(),
         stuck_passes: 0,
+        executor: Executor::new(trace.clone()),
+        trace,
+        pass_no: 0,
+        next_trigger: Trigger::Startup,
     };
 
     // First pass, awaited: this is startup. Ordering inside the pass is what closes the
@@ -190,9 +233,13 @@ pub async fn start<K: Kernel>(
     // Capture teardown before the controller moves into its task.
     let kernel = ctrl.kernel.clone();
     let plan = Arc::new(ctrl.plan.clone());
+    let sink = ctrl.trace.clone();
     let teardown: Arc<TeardownFn> = Arc::new(move || {
-        let (kernel, plan) = (kernel.clone(), plan.clone());
-        Box::pin(async move { kernel.teardown(&plan).await })
+        let (kernel, plan, sink) = (kernel.clone(), plan.clone(), sink.clone());
+        Box::pin(async move {
+            let auth = MutationAuthority::teardown(sink);
+            kernel.teardown(&auth, &plan).await
+        })
     });
 
     let handle = Handle { events: events_tx.clone(), status: status_rx, teardown };
@@ -217,6 +264,11 @@ async fn run<K: Kernel>(
             },
         };
 
+        ctrl.next_trigger = match &ev {
+            Event::PlanChanged(_) => Trigger::PlanChanged,
+            Event::PeersChanged => Trigger::PeersChanged,
+            Event::Periodic => Trigger::Periodic,
+        };
         match ev {
             Event::PlanChanged(p) => ctrl.set_plan(*p),
             Event::PeersChanged => {
@@ -232,6 +284,7 @@ async fn run<K: Kernel>(
         // Coalesce anything that arrived while we were deciding: one pass, not one per event.
         while let Ok(ev) = events.try_recv() {
             if let Event::PlanChanged(p) = ev {
+                ctrl.next_trigger = Trigger::PlanChanged;
                 ctrl.set_plan(*p);
             }
         }
@@ -242,6 +295,7 @@ async fn run<K: Kernel>(
         // resync interval — repair should not be gated on a 60-second timer.
         if !ctrl.status_tx.borrow().healthy_enough() {
             let tx = self_tx.clone();
+            ctrl.next_trigger = Trigger::FollowUp;
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let _ = tx.try_send(Event::Periodic);
@@ -261,22 +315,101 @@ impl<K: Kernel> Ctrl<K> {
             to = plan.generation,
             "desired state changed"
         );
+        let (from, to) = (self.plan.generation, plan.generation);
+        // Record the new desired state before adopting it, so a later observation can always be
+        // compared against the policy that was actually in force at the time.
+        match self.trace.plan(to, &|| convert::plan(&plan)) {
+            Ok(recorded) => {
+                let _ = self.trace.emit(
+                    Origin::Controller,
+                    Some(to),
+                    TraceEvent::DesiredGenerationChanged(DesiredGenerationChanged {
+                        from,
+                        to,
+                        plan_hash: recorded.plan_hash,
+                        trigger: self.next_trigger,
+                    }),
+                );
+            }
+            Err(e) => warn!(error = %e, "could not record the new desired state"),
+        }
         self.plan = plan;
     }
 
-    /// One full reconcile: observe, diff, act, observe again, publish.
+    /// One full reconcile: observe, diff, decide, act, observe again, publish.
     async fn pass(&mut self) {
-        let observed = match self.kernel.observe(&self.plan).await {
-            Ok(s) => s,
-            Err(e) => {
-                warn!(error = %e, "could not observe kernel state");
-                self.publish(None, Vec::new(), vec![format!("observe failed: {e}")], Phase::Degraded);
-                return;
-            }
+        if let Err(e) = self.reconcile().await {
+            // Evidence is not optional in a recorded run. A pass whose record could not be
+            // written has not been verified by anyone, so it is reported as degraded rather
+            // than quietly treated as a success nobody can check.
+            warn!(error = %e, "could not record this pass; the run is no longer verifiable");
+            self.publish(None, Vec::new(), vec![format!("evidence: {e}")], Phase::Degraded);
+        }
+    }
+
+    async fn reconcile(&mut self) -> Result<()> {
+        self.pass_no += 1;
+        let pass = self.pass_no;
+        let generation = self.plan.generation;
+        let trigger = self.next_trigger;
+        self.next_trigger = Trigger::Periodic;
+
+        let Some((observed, before)) =
+            self.observe(pass, SnapshotPurpose::PassStart, None).await?
+        else {
+            return Ok(());
         };
 
         let d = diff(&self.plan, &observed);
-        let mut failed: Vec<String> = Vec::new();
+
+        // Liveness is judged from the observation, not the diff: a quiet tunnel is structurally
+        // perfect, so it can never show up as drift. It is assessed here, before the decision,
+        // so a re-dial is justified by a recorded reason like everything else.
+        let redials = self.assess_liveness(&observed);
+
+        let mut drift: Vec<DriftRecord> = d.drift.iter().map(convert::drift).collect();
+        let mut proposals: Vec<Proposal> = Vec::new();
+        for (i, action) in d.actions.iter().enumerate() {
+            let ids: Vec<DriftId> =
+                d.targets_of(i).map(|x| DriftId::of(&x.stable_key())).collect();
+            proposals.push(Proposal {
+                action: action.clone(),
+                justification: Justification::Drift { drift: ids },
+            });
+        }
+        for name in &redials {
+            // The diff may already have proposed a re-dial for an upstream with no endpoint;
+            // one is enough.
+            if d.actions.iter().any(|a| matches!(a, Action::RedialUpstream(n) if n == name)) {
+                continue;
+            }
+            warn!(upstream = %name, "no return traffic for several passes; re-dialing");
+            // `SUSPECT_PASSES`, not the window's current value: `assess_liveness` re-arms the
+            // counter to zero when it decides to re-dial, so the threshold it reached is the
+            // honest number to record.
+            drift.push(convert::drift(&Drift::UpstreamNotPassingTraffic {
+                name: name.clone(),
+                suspect_passes: SUSPECT_PASSES,
+            }));
+            proposals.push(Proposal {
+                action: Action::RedialUpstream(name.clone()),
+                justification: Justification::Liveness {
+                    upstream: name.clone(),
+                    suspect_passes: SUSPECT_PASSES,
+                },
+            });
+        }
+
+        self.trace.emit(
+            Origin::Controller,
+            Some(generation),
+            TraceEvent::DriftDetected(DriftDetected {
+                pass: Some(pass),
+                snapshot_id: before,
+                purpose: SnapshotPurpose::PassStart,
+                drift,
+            }),
+        )?;
 
         if !d.is_empty() {
             warn!(
@@ -284,29 +417,59 @@ impl<K: Kernel> Ctrl<K> {
                 drift = ?d.drift,
                 "kernel has drifted from the desired policy; repairing"
             );
-            failed = self.perform_ordered(&d.actions).await;
         }
 
-        // Liveness is judged from the observation, not the diff: a quiet tunnel is
-        // structurally perfect, so it can never show up as drift.
-        let redials = self.assess_liveness(&observed);
-        for name in redials {
-            warn!(upstream = %name, "no return traffic for several passes; re-dialing");
-            if let Err(e) = self
-                .kernel
-                .perform(&Action::RedialUpstream(name.clone()), &self.plan)
-                .await
-            {
-                failed.push(format!("redial {name}: {e}"));
-            }
-        }
+        let reasons = reasons_for(&proposals);
+        // Nothing to do has two meanings, and they are not the same claim. Everything matched,
+        // or the only differences are ones we report and deliberately never repair.
+        let no_action_because = proposals.is_empty().then_some(if d.drift.is_empty() {
+            NoActionReason::Converged
+        } else {
+            NoActionReason::OnlyInformationalDrift
+        });
+
+        let round = self.executor.decide(
+            pass,
+            trigger,
+            generation,
+            before,
+            reasons,
+            proposals,
+            no_action_because,
+            &self.plan,
+        )?;
+        let outcome = self.executor.run(self.kernel.as_ref(), &round, generation, &self.plan).await?;
 
         // Re-observe so the published status reflects what the actions achieved, not what we
         // hoped they would. This is what makes `observed_generation` a verified claim.
-        let after = self.kernel.observe(&self.plan).await.ok();
-        let residual = after.as_ref().map(|s| diff(&self.plan, s)).unwrap_or_default();
+        let after = self
+            .observe(pass, SnapshotPurpose::PassResidual, Some(round.decision))
+            .await?;
 
-        let phase = if !failed.is_empty() {
+        let (residual, after_snapshot, seen) = match after {
+            Some((state, id)) => {
+                let residual = diff(&self.plan, &state);
+                self.trace.emit(
+                    Origin::Controller,
+                    Some(generation),
+                    TraceEvent::DriftDetected(DriftDetected {
+                        pass: Some(pass),
+                        snapshot_id: id,
+                        purpose: SnapshotPurpose::PassResidual,
+                        drift: residual.drift.iter().map(convert::drift).collect(),
+                    }),
+                )?;
+                (residual, Some(id), Some(state))
+            }
+            // Observation failed after acting. We do not know what the kernel looks like, and
+            // "I could not look" must never be worth the same as "I looked and it was fine" —
+            // publishing convergence here would advance the observed generation on no evidence
+            // at all.
+            None => (diff::Diff::default(), None, None),
+        };
+        let observe_failed = after_snapshot.is_none();
+
+        let phase = if !outcome.failed.is_empty() || observe_failed {
             Phase::Degraded
         } else if residual.is_empty() {
             self.stuck_passes = 0;
@@ -322,25 +485,77 @@ impl<K: Kernel> Ctrl<K> {
             }
         };
 
-        self.publish(after.as_ref(), residual.drift, failed, phase);
+        let mut failed = outcome.failed.clone();
+        if observe_failed {
+            failed.push("could not observe the kernel after acting".to_string());
+        }
+        let residual_ids: Vec<DriftId> =
+            residual.drift.iter().map(|x| DriftId::of(&x.stable_key())).collect();
+        let status = self.publish(seen.as_ref(), residual.drift, failed, phase);
+
+        self.trace.emit(
+            Origin::Controller,
+            Some(generation),
+            TraceEvent::ControllerPhaseChanged(ControllerPhaseChanged {
+                pass,
+                phase: convert::phase(phase),
+                desired_generation: status.desired_generation,
+                observed_generation: status.observed_generation,
+                residual_drift: residual_ids,
+                failed: outcome.failed_ids,
+                skipped: outcome.skipped_ids,
+                after_snapshot,
+            }),
+        )?;
+        Ok(())
     }
 
-    /// Apply actions in subsystem order. A failure stops that subsystem's remaining actions —
-    /// they are usually dependent — but the later subsystems still get their turn.
-    async fn perform_ordered(&self, actions: &[Action]) -> Vec<String> {
-        let mut failed = Vec::new();
-        let mut skip: Option<diff::Subsystem> = None;
-        for action in actions {
-            if skip == Some(action.subsystem()) {
-                continue;
+    /// Observe the kernel and record what was seen.
+    ///
+    /// `Ok(None)` means observation itself failed, which is recorded and is never the same as
+    /// having seen nothing wrong.
+    async fn observe(
+        &mut self,
+        pass: u64,
+        purpose: SnapshotPurpose,
+        caused_by: Option<vpngw_evidence::ids::DecisionId>,
+    ) -> Result<Option<(KernelSnapshot, SnapshotId)>> {
+        let generation = self.plan.generation;
+        match self.kernel.observe(&self.plan).await {
+            Ok(state) => {
+                // One clock for the whole bundle: the sink's.
+                let now_ns = self.trace.elapsed_ns();
+                let taken_ns = now_ns.saturating_sub(state.taken_at.elapsed().as_nanos() as u64);
+                let id = self.trace.snapshot(SnapshotRequest {
+                    purpose,
+                    pass: Some(pass),
+                    caused_by,
+                    record: &|| convert::snapshot(&state, taken_ns),
+                })?;
+                Ok(Some((state, id)))
             }
-            if let Err(e) = self.kernel.perform(action, &self.plan).await {
-                warn!(action = ?action, error = %e, "reconcile action failed");
-                failed.push(format!("{action:?}: {e}"));
-                skip = Some(action.subsystem());
+            Err(e) => {
+                warn!(error = %e, "could not observe kernel state");
+                self.trace.emit(
+                    Origin::Controller,
+                    Some(generation),
+                    TraceEvent::ObserveFailed(ObserveFailed {
+                        pass: Some(pass),
+                        purpose,
+                        error: e.to_string(),
+                    }),
+                )?;
+                if purpose == SnapshotPurpose::PassStart {
+                    self.publish(
+                        None,
+                        Vec::new(),
+                        vec![format!("observe failed: {e}")],
+                        Phase::Degraded,
+                    );
+                }
+                Ok(None)
             }
         }
-        failed
     }
 
     /// Update each upstream's liveness window and return those needing a re-dial.
@@ -379,7 +594,7 @@ impl<K: Kernel> Ctrl<K> {
         drift: Vec<Drift>,
         failed: Vec<String>,
         phase: Phase,
-    ) {
+    ) -> ControllerStatus {
         let desired = self.plan.generation;
         let observed = if phase == Phase::Converged { desired } else {
             self.status_tx.borrow().observed_generation
@@ -427,7 +642,7 @@ impl<K: Kernel> Ctrl<K> {
             resolver: seen.is_some_and(|s| s.resolver_listening),
         };
 
-        let _ = self.status_tx.send(ControllerStatus {
+        let status = ControllerStatus {
             desired_generation: desired,
             observed_generation: observed,
             last_observed_secs: seen.map(|s| s.taken_at.elapsed().as_secs()),
@@ -436,8 +651,40 @@ impl<K: Kernel> Ctrl<K> {
             failed,
             planes,
             upstreams,
-        });
+        };
+        let _ = self.status_tx.send(status.clone());
+        status
     }
+}
+
+/// The reasons behind a decision, drawn from the actions it selected.
+///
+/// Derived from the proposals rather than assembled separately, so a decision cannot cite a
+/// reason no action acted on, nor schedule an action whose reason it failed to mention.
+fn reasons_for(proposals: &[Proposal]) -> Vec<DecisionReason> {
+    let mut out: Vec<DecisionReason> = Vec::new();
+    for p in proposals {
+        match &p.justification {
+            Justification::Drift { drift } => {
+                for id in drift {
+                    let reason = DecisionReason::Drift { drift: id.clone() };
+                    if !out.contains(&reason) {
+                        out.push(reason);
+                    }
+                }
+            }
+            Justification::Liveness { upstream, suspect_passes } => {
+                let reason = DecisionReason::Liveness {
+                    upstream: upstream.clone(),
+                    suspect_passes: *suspect_passes,
+                };
+                if !out.contains(&reason) {
+                    out.push(reason);
+                }
+            }
+        }
+    }
+    out
 }
 
 impl ControllerStatus {

@@ -10,11 +10,14 @@
 //! [`FirewallState::unknown_objects`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use ipnet::IpNet;
-use serde::Serialize;
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
+use vpngw_evidence::ids::{StableIdentity, StableKey};
 
 use crate::net::plan::RouteSpec;
 use crate::net::routing::PolicyRule;
@@ -143,28 +146,263 @@ impl KernelSnapshot {
     }
 }
 
-/// One way the kernel differs from the desired state. Human-facing: this is what the logs and
-/// `/api/controller` show, while [`crate::controller::diff::Action`] is what gets executed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", content = "detail")]
+/// One way the kernel differs from the desired state.
+///
+/// Typed, not prose. `/api/controller` still renders each variant as `{kind, detail}` where
+/// `detail` is the [`Display`] text (see the hand-written [`Serialize`] impl below), so the
+/// wire shape operators and the UI see is unchanged — but verification joins on
+/// [`StableIdentity`], never on that text. A future rewording of a message must not be able to
+/// break a safety check.
+///
+/// [`crate::controller::diff::Action`] is what actually gets executed; this is what justifies it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Drift {
     FirewallTableMissing,
-    FirewallPolicyStale(String),
+    FirewallPolicyStale(FirewallStale),
     /// Objects in our table that the plan doesn't describe. Reported so an operator can see
-    /// them; never removed automatically.
+    /// them; never removed automatically, and never a reason to act.
     FirewallUnknownObjects(Vec<String>),
-    PolicyRuleMissing(String),
-    PolicyRuleStale(String),
-    DefaultRouteMissing(String),
+    PolicyRuleMissing(PolicyRule),
+    PolicyRuleStale(PolicyRule),
+    DefaultRouteMissing(RouteSpec),
     DeviceMissing(String),
-    DeviceSettingStale(String),
+    DeviceSettingStale(DeviceSetting),
     PeerMissing(String),
     PeerStale(String),
     PeerExtra(String),
     UpstreamMissing(String),
     UpstreamEndpointStale(String),
     /// Structurally fine, but not passing traffic — see the upstream liveness rules.
-    UpstreamNotPassingTraffic(String),
+    UpstreamNotPassingTraffic {
+        name: String,
+        /// How many consecutive passes offered traffic and saw nothing back. Diagnostic only:
+        /// deliberately absent from the stable key, so a climbing counter stays *one* drift
+        /// rather than minting a new identity on every pass.
+        suspect_passes: u32,
+    },
+}
+
+/// Which part of the static firewall policy no longer matches the plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirewallStale {
+    ChainMissing(String),
+    ChainUnexpected(String),
+    StaticSetMissing(String),
+    StaticSetDiffers(String),
+    DynamicSetMissing(String),
+    /// A set matching our naming scheme that the plan no longer wants.
+    SetUnwanted(String),
+    /// `premark` steering rules differ. Order *is* the policy (direct last wins), so a
+    /// reordering is as much a defect as a missing rule.
+    SteeringOrder,
+    /// The conntrack-restore rule trusts a different set of marks than the plan owns.
+    CtRestoreMarks,
+    CtSaveMissing,
+    KillswitchPresence {
+        want: bool,
+    },
+    Masquerade,
+    DnsRedirect,
+}
+
+/// A `wg0` device setting that drifted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceSetting {
+    PrivateKey,
+    ListenPort(u16),
+    Address(IpNet),
+}
+
+impl fmt::Display for FirewallStale {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FirewallStale::ChainMissing(c) => write!(f, "chain {c} missing"),
+            FirewallStale::ChainUnexpected(c) => write!(f, "chain {c} should not exist"),
+            FirewallStale::StaticSetMissing(n) => write!(f, "static set {n} missing"),
+            FirewallStale::StaticSetDiffers(n) => write!(f, "static set {n} contents differ"),
+            FirewallStale::DynamicSetMissing(n) => write!(f, "dynamic set {n} missing"),
+            FirewallStale::SetUnwanted(n) => {
+                write!(f, "set {n} is ours but no longer wanted")
+            }
+            FirewallStale::SteeringOrder => {
+                write!(f, "premark steering rules differ (order is the policy)")
+            }
+            FirewallStale::CtRestoreMarks => write!(f, "conntrack-restore rule differs"),
+            FirewallStale::CtSaveMissing => write!(f, "conntrack-save rule missing"),
+            FirewallStale::KillswitchPresence { .. } => {
+                write!(f, "kill-switch rule presence differs")
+            }
+            FirewallStale::Masquerade => write!(f, "masquerade rules differ"),
+            FirewallStale::DnsRedirect => write!(f, "DNS redirect rules missing"),
+        }
+    }
+}
+
+impl fmt::Display for DeviceSetting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DeviceSetting::PrivateKey => write!(f, "private key"),
+            DeviceSetting::ListenPort(p) => write!(f, "listen port {p}"),
+            DeviceSetting::Address(a) => write!(f, "address {a}"),
+        }
+    }
+}
+
+impl fmt::Display for Drift {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Drift::FirewallTableMissing => write!(f, "firewall table missing"),
+            Drift::FirewallPolicyStale(s) => write!(f, "{s}"),
+            Drift::FirewallUnknownObjects(o) => write!(f, "{}", o.join(", ")),
+            Drift::PolicyRuleMissing(r) | Drift::PolicyRuleStale(r) => write!(f, "{r}"),
+            Drift::DefaultRouteMissing(r) => write!(f, "{r}"),
+            Drift::DeviceMissing(i) => write!(f, "{i}"),
+            Drift::DeviceSettingStale(s) => write!(f, "{s}"),
+            Drift::PeerMissing(k) | Drift::PeerStale(k) | Drift::PeerExtra(k) => write!(f, "{k}"),
+            Drift::UpstreamMissing(n) | Drift::UpstreamEndpointStale(n) => write!(f, "{n}"),
+            Drift::UpstreamNotPassingTraffic { name, suspect_passes } => {
+                write!(f, "{name}: no return traffic for {suspect_passes} passes")
+            }
+        }
+    }
+}
+
+impl Drift {
+    /// The variant name, as `/api/controller` has always reported it.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Drift::FirewallTableMissing => "FirewallTableMissing",
+            Drift::FirewallPolicyStale(_) => "FirewallPolicyStale",
+            Drift::FirewallUnknownObjects(_) => "FirewallUnknownObjects",
+            Drift::PolicyRuleMissing(_) => "PolicyRuleMissing",
+            Drift::PolicyRuleStale(_) => "PolicyRuleStale",
+            Drift::DefaultRouteMissing(_) => "DefaultRouteMissing",
+            Drift::DeviceMissing(_) => "DeviceMissing",
+            Drift::DeviceSettingStale(_) => "DeviceSettingStale",
+            Drift::PeerMissing(_) => "PeerMissing",
+            Drift::PeerStale(_) => "PeerStale",
+            Drift::PeerExtra(_) => "PeerExtra",
+            Drift::UpstreamMissing(_) => "UpstreamMissing",
+            Drift::UpstreamEndpointStale(_) => "UpstreamEndpointStale",
+            Drift::UpstreamNotPassingTraffic { .. } => "UpstreamNotPassingTraffic",
+        }
+    }
+
+    /// Whether this is reported for an operator's benefit but is not a reason to act.
+    ///
+    /// Only unknown objects inside our table qualify: reconciliation is not a licence to make
+    /// the machine equal our snapshot, so they are surfaced and left alone. The distinction is
+    /// load-bearing for `INV-GENERATION`, which must not treat them as unfinished work.
+    pub fn informational(&self) -> bool {
+        matches!(self, Drift::FirewallUnknownObjects(_))
+    }
+}
+
+/// Hand-written to freeze the `/api/controller` wire shape.
+///
+/// Reproduces exactly what `#[serde(tag = "kind", content = "detail")]` produced when the
+/// payloads were plain strings: a unit variant is `{"kind": "..."}`, everything else carries a
+/// `detail` — the [`Display`] text, except `FirewallUnknownObjects`, which keeps its array.
+/// Verification never reads this rendering; it exists so the typed refactor is invisible to the
+/// UI and to anything scripting the API.
+impl Serialize for Drift {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Drift::FirewallTableMissing => {
+                let mut m = s.serialize_map(Some(1))?;
+                m.serialize_entry("kind", self.kind_name())?;
+                m.end()
+            }
+            Drift::FirewallUnknownObjects(objects) => {
+                let mut m = s.serialize_map(Some(2))?;
+                m.serialize_entry("kind", self.kind_name())?;
+                m.serialize_entry("detail", objects)?;
+                m.end()
+            }
+            _ => {
+                let mut m = s.serialize_map(Some(2))?;
+                m.serialize_entry("kind", self.kind_name())?;
+                m.serialize_entry("detail", &self.to_string())?;
+                m.end()
+            }
+        }
+    }
+}
+
+impl StableIdentity for Drift {
+    fn stable_key(&self) -> StableKey {
+        match self {
+            Drift::FirewallTableMissing => StableKey::of("firewall-table-missing").build(),
+            Drift::FirewallPolicyStale(s) => {
+                let k = StableKey::of("firewall-policy-stale");
+                match s {
+                    FirewallStale::ChainMissing(n) => k.field("what", "chain-missing").field("name", n),
+                    FirewallStale::ChainUnexpected(n) => {
+                        k.field("what", "chain-unexpected").field("name", n)
+                    }
+                    FirewallStale::StaticSetMissing(n) => {
+                        k.field("what", "static-set-missing").field("name", n)
+                    }
+                    FirewallStale::StaticSetDiffers(n) => {
+                        k.field("what", "static-set-differs").field("name", n)
+                    }
+                    FirewallStale::DynamicSetMissing(n) => {
+                        k.field("what", "dynamic-set-missing").field("name", n)
+                    }
+                    FirewallStale::SetUnwanted(n) => k.field("what", "set-unwanted").field("name", n),
+                    FirewallStale::SteeringOrder => k.field("what", "steering-order"),
+                    FirewallStale::CtRestoreMarks => k.field("what", "ct-restore-marks"),
+                    FirewallStale::CtSaveMissing => k.field("what", "ct-save-missing"),
+                    FirewallStale::KillswitchPresence { want } => {
+                        k.field("what", "killswitch-presence").field("want", want)
+                    }
+                    FirewallStale::Masquerade => k.field("what", "masquerade"),
+                    FirewallStale::DnsRedirect => k.field("what", "dns-redirect"),
+                }
+                .build()
+            }
+            // Sorted, so the identity of "these objects are unaccounted for" does not depend on
+            // the order nft happened to list them in.
+            Drift::FirewallUnknownObjects(objects) => {
+                let mut o = objects.clone();
+                o.sort();
+                StableKey::of("firewall-unknown-objects").field("objects", o.join(",")).build()
+            }
+            Drift::PolicyRuleMissing(r) => {
+                StableKey::of("policy-rule-missing").field("rule", r.stable_key()).build()
+            }
+            Drift::PolicyRuleStale(r) => {
+                StableKey::of("policy-rule-stale").field("rule", r.stable_key()).build()
+            }
+            Drift::DefaultRouteMissing(r) => {
+                StableKey::of("default-route-missing").field("route", r.stable_key()).build()
+            }
+            Drift::DeviceMissing(iface) => {
+                StableKey::of("device-missing").field("iface", iface).build()
+            }
+            Drift::DeviceSettingStale(s) => {
+                let k = StableKey::of("device-setting-stale");
+                match s {
+                    DeviceSetting::PrivateKey => k.field("setting", "private-key"),
+                    DeviceSetting::ListenPort(p) => {
+                        k.field("setting", "listen-port").field("port", p)
+                    }
+                    DeviceSetting::Address(a) => k.field("setting", "address").field("addr", a),
+                }
+                .build()
+            }
+            Drift::PeerMissing(pk) => StableKey::of("peer-missing").field("public_key", pk).build(),
+            Drift::PeerStale(pk) => StableKey::of("peer-stale").field("public_key", pk).build(),
+            Drift::PeerExtra(pk) => StableKey::of("peer-extra").field("public_key", pk).build(),
+            Drift::UpstreamMissing(n) => StableKey::of("upstream-missing").field("name", n).build(),
+            Drift::UpstreamEndpointStale(n) => {
+                StableKey::of("upstream-endpoint-stale").field("name", n).build()
+            }
+            Drift::UpstreamNotPassingTraffic { name, .. } => {
+                StableKey::of("upstream-not-passing-traffic").field("name", name).build()
+            }
+        }
+    }
 }
 
 /// Where the controller currently stands.
@@ -253,5 +491,124 @@ impl ControllerStatus {
             && self.planes.routing
             && self.planes.firewall
             && self.planes.resolver
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::plan::Family;
+    use crate::net::routing::Selector;
+
+    fn rule() -> PolicyRule {
+        PolicyRule { selector: Selector::FwMark(0x1000_0001), table: 254, priority: 100 }
+    }
+
+    /// The `/api/controller` rendering is a public contract: the web UI and anything scripting
+    /// the API read `{kind, detail}`. Drift became typed underneath; this pins the fact that
+    /// nothing observable changed, including the one variant whose detail is an array.
+    #[test]
+    fn the_api_rendering_of_drift_is_unchanged_by_the_typed_refactor() {
+        let cases: Vec<(Drift, &str)> = vec![
+            (Drift::FirewallTableMissing, r#"{"kind":"FirewallTableMissing"}"#),
+            (
+                Drift::FirewallPolicyStale(FirewallStale::ChainMissing("premark".into())),
+                r#"{"kind":"FirewallPolicyStale","detail":"chain premark missing"}"#,
+            ),
+            (
+                Drift::FirewallPolicyStale(FirewallStale::SteeringOrder),
+                r#"{"kind":"FirewallPolicyStale","detail":"premark steering rules differ (order is the policy)"}"#,
+            ),
+            (
+                Drift::FirewallUnknownObjects(vec!["rule in premark".into()]),
+                r#"{"kind":"FirewallUnknownObjects","detail":["rule in premark"]}"#,
+            ),
+            (
+                Drift::PolicyRuleMissing(rule()),
+                r#"{"kind":"PolicyRuleMissing","detail":"fwmark 0x10000001 -> table 254 prio 100"}"#,
+            ),
+            (
+                Drift::PolicyRuleStale(PolicyRule {
+                    selector: Selector::Iif("wg0".into()),
+                    table: 7,
+                    priority: 200,
+                }),
+                r#"{"kind":"PolicyRuleStale","detail":"iif wg0 -> table 7 prio 200"}"#,
+            ),
+            (
+                Drift::DefaultRouteMissing(RouteSpec {
+                    table: 7,
+                    oif: "wgvpn0".into(),
+                    family: Family::V4,
+                }),
+                r#"{"kind":"DefaultRouteMissing","detail":"table 7 dev wgvpn0 (V4)"}"#,
+            ),
+            (Drift::DeviceMissing("wg0".into()), r#"{"kind":"DeviceMissing","detail":"wg0"}"#),
+            (
+                Drift::DeviceSettingStale(DeviceSetting::PrivateKey),
+                r#"{"kind":"DeviceSettingStale","detail":"private key"}"#,
+            ),
+            (
+                Drift::DeviceSettingStale(DeviceSetting::ListenPort(51820)),
+                r#"{"kind":"DeviceSettingStale","detail":"listen port 51820"}"#,
+            ),
+            (
+                Drift::DeviceSettingStale(DeviceSetting::Address("10.8.0.1/24".parse().unwrap())),
+                r#"{"kind":"DeviceSettingStale","detail":"address 10.8.0.1/24"}"#,
+            ),
+            (Drift::PeerMissing("PK".into()), r#"{"kind":"PeerMissing","detail":"PK"}"#),
+            (Drift::PeerStale("PK".into()), r#"{"kind":"PeerStale","detail":"PK"}"#),
+            (Drift::PeerExtra("PK".into()), r#"{"kind":"PeerExtra","detail":"PK"}"#),
+            (
+                Drift::UpstreamMissing("airvpn".into()),
+                r#"{"kind":"UpstreamMissing","detail":"airvpn"}"#,
+            ),
+            (
+                Drift::UpstreamEndpointStale("airvpn".into()),
+                r#"{"kind":"UpstreamEndpointStale","detail":"airvpn"}"#,
+            ),
+            (
+                Drift::UpstreamNotPassingTraffic { name: "airvpn".into(), suspect_passes: 3 },
+                r#"{"kind":"UpstreamNotPassingTraffic","detail":"airvpn: no return traffic for 3 passes"}"#,
+            ),
+        ];
+        for (drift, want) in cases {
+            assert_eq!(serde_json::to_string(&drift).unwrap(), want, "for {drift:?}");
+        }
+    }
+
+    /// The same problem observed twice is one drift, so an action claiming to have repaired it
+    /// can be checked against the next observation.
+    #[test]
+    fn drift_identity_is_stable_across_observations() {
+        assert_eq!(
+            Drift::PolicyRuleMissing(rule()).stable_key(),
+            Drift::PolicyRuleMissing(rule()).stable_key()
+        );
+        // A climbing suspect counter is diagnostic, not a new problem.
+        let a = Drift::UpstreamNotPassingTraffic { name: "us".into(), suspect_passes: 1 };
+        let b = Drift::UpstreamNotPassingTraffic { name: "us".into(), suspect_passes: 9 };
+        assert_eq!(a.stable_key(), b.stable_key());
+    }
+
+    #[test]
+    fn different_problems_have_different_identities() {
+        let missing = Drift::PolicyRuleMissing(rule());
+        let stale = Drift::PolicyRuleStale(rule());
+        let other_table =
+            Drift::PolicyRuleMissing(PolicyRule { table: 7, ..rule() });
+        assert_ne!(missing.stable_key(), stale.stable_key());
+        assert_ne!(missing.stable_key(), other_table.stable_key());
+        // Unknown-object order is nft's, not policy: the same set of objects is one drift.
+        let x = Drift::FirewallUnknownObjects(vec!["a".into(), "b".into()]);
+        let y = Drift::FirewallUnknownObjects(vec!["b".into(), "a".into()]);
+        assert_eq!(x.stable_key(), y.stable_key());
+    }
+
+    #[test]
+    fn only_unknown_objects_are_informational() {
+        assert!(Drift::FirewallUnknownObjects(vec![]).informational());
+        assert!(!Drift::FirewallTableMissing.informational());
+        assert!(!Drift::PolicyRuleMissing(rule()).informational());
     }
 }

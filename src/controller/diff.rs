@@ -19,7 +19,9 @@
 
 use std::collections::BTreeSet;
 
-use crate::controller::state::{Drift, KernelSnapshot, WireGuardState};
+use crate::controller::state::{
+    DeviceSetting, Drift, FirewallStale, KernelSnapshot, WireGuardState,
+};
 use crate::net::plan::{PeerSpec, PolicyPlan, RouteSpec, SetKind};
 use crate::net::routing::{PolicyRule, Selector};
 
@@ -90,17 +92,54 @@ pub enum Subsystem {
 }
 
 /// The result of comparing desired against observed.
+///
+/// Actions and drift are recorded together rather than as two independent lists: `links` says
+/// which drift each action was proposed to repair. That relation is what lets an evidence
+/// verifier check "this action was justified" and "the thing it claimed to fix went away"
+/// without re-deriving the comparison — and it is why actions must stay in the order they were
+/// added (see the assertion in [`diff`]), since the links are positional.
 #[derive(Debug, Clone, Default)]
 pub struct Diff {
     /// Actions in subsystem order, ready to perform.
     pub actions: Vec<Action>,
     /// Human-facing description of what was wrong.
     pub drift: Vec<Drift>,
+    /// `(action index, drift index)` pairs: why each action is in the list.
+    links: Vec<(usize, usize)>,
 }
 
 impl Diff {
     pub fn is_empty(&self) -> bool {
         self.actions.is_empty()
+    }
+
+    /// Record drift and the single action proposed to repair it.
+    fn repair(&mut self, drift: Drift, action: Action) {
+        self.repair_many(vec![drift], action);
+    }
+
+    /// Record several drifts that one action repairs together.
+    ///
+    /// The firewall's static policy is the motivating case: a dozen mismatched objects are
+    /// fixed by one in-place update, and each of them justifies it.
+    fn repair_many(&mut self, drift: Vec<Drift>, action: Action) {
+        let a = self.actions.len();
+        self.actions.push(action);
+        for d in drift {
+            let i = self.drift.len();
+            self.drift.push(d);
+            self.links.push((a, i));
+        }
+    }
+
+    /// Record drift that is *not* a reason to act.
+    fn report(&mut self, drift: Drift) {
+        self.drift.push(drift);
+    }
+
+    /// The drift the action at `index` was proposed to repair.
+    pub fn targets_of(&self, index: usize) -> impl Iterator<Item = &Drift> {
+        self.links.iter().filter(move |(a, _)| *a == index).map(|(_, d)| &self.drift[*d])
     }
 
     /// Panics (debug builds and tests) if the diff proposes anything that would leave client
@@ -130,7 +169,15 @@ pub fn diff(plan: &PolicyPlan, seen: &KernelSnapshot) -> Diff {
     diff_routing(plan, seen, &mut d);
     diff_upstreams(plan, seen, &mut d);
     diff_device(plan, seen, &mut d);
-    d.actions.sort_by_key(|a| a.subsystem());
+    // The sub-diffs already run firewall -> routing -> upstream -> device, so the actions come
+    // out in subsystem order. This used to be a (stable, and therefore no-op) sort; it is an
+    // assertion now because `Diff::links` is positional — a sort would silently detach every
+    // action from the drift that justifies it.
+    debug_assert!(
+        d.actions.windows(2).all(|w| w[0].subsystem() <= w[1].subsystem()),
+        "diff must emit actions in subsystem order: {:?}",
+        d.actions
+    );
     d.assert_fail_closed(plan);
     d
 }
@@ -140,17 +187,16 @@ pub fn diff(plan: &PolicyPlan, seen: &KernelSnapshot) -> Diff {
 fn diff_firewall(plan: &PolicyPlan, seen: &KernelSnapshot, d: &mut Diff) {
     let fw = &plan.firewall;
     let Some(live) = seen.firewall.present() else {
-        d.drift.push(Drift::FirewallTableMissing);
-        d.actions.push(Action::RestoreFirewallTable);
+        d.repair(Drift::FirewallTableMissing, Action::RestoreFirewallTable);
         return;
     };
 
     // Unknown objects are informational only — see the module docs on ownership.
     if !live.unknown_objects.is_empty() {
-        d.drift.push(Drift::FirewallUnknownObjects(live.unknown_objects.clone()));
+        d.report(Drift::FirewallUnknownObjects(live.unknown_objects.clone()));
     }
 
-    let mut stale: Vec<String> = Vec::new();
+    let mut stale: Vec<Drift> = Vec::new();
 
     // Chains. A missing one means the ruleset was partially torn down.
     let mut want_chains: BTreeSet<&str> = ["premark", "postnat", "dnsnat"].into_iter().collect();
@@ -162,12 +208,12 @@ fn diff_firewall(plan: &PolicyPlan, seen: &KernelSnapshot, d: &mut Diff) {
     }
     for c in &want_chains {
         if !live.chains.contains(*c) {
-            stale.push(format!("chain {c} missing"));
+            stale.push(fw_stale(FirewallStale::ChainMissing((*c).to_string())));
         }
     }
     for c in &live.chains {
         if !want_chains.contains(c.as_str()) {
-            stale.push(format!("chain {c} should not exist"));
+            stale.push(fw_stale(FirewallStale::ChainUnexpected(c.clone())));
         }
     }
 
@@ -178,9 +224,11 @@ fn diff_firewall(plan: &PolicyPlan, seen: &KernelSnapshot, d: &mut Diff) {
             SetKind::Static(nets) => {
                 let want: BTreeSet<_> = nets.iter().copied().collect();
                 match live.static_sets.get(&spec.name) {
-                    None => stale.push(format!("static set {} missing", spec.name)),
+                    None => {
+                        stale.push(fw_stale(FirewallStale::StaticSetMissing(spec.name.clone())))
+                    }
                     Some(have) if *have != want => {
-                        stale.push(format!("static set {} contents differ", spec.name))
+                        stale.push(fw_stale(FirewallStale::StaticSetDiffers(spec.name.clone())))
                     }
                     Some(_) => {}
                 }
@@ -189,7 +237,7 @@ fn diff_firewall(plan: &PolicyPlan, seen: &KernelSnapshot, d: &mut Diff) {
                 if !live.dynamic_sets.contains(&spec.name) {
                     // This is the failure that used to be silent: the resolver steers into a
                     // set that was never created and errors on every query, forever.
-                    stale.push(format!("dynamic set {} missing", spec.name));
+                    stale.push(fw_stale(FirewallStale::DynamicSetMissing(spec.name.clone())));
                 }
             }
         }
@@ -199,7 +247,7 @@ fn diff_firewall(plan: &PolicyPlan, seen: &KernelSnapshot, d: &mut Diff) {
         if fw.sets.iter().all(|s| &s.name != name)
             && crate::net::firewall::is_our_set_name(name)
         {
-            stale.push(format!("set {name} is ours but no longer wanted"));
+            stale.push(fw_stale(FirewallStale::SetUnwanted(name.clone())));
         }
     }
 
@@ -210,31 +258,32 @@ fn diff_firewall(plan: &PolicyPlan, seen: &KernelSnapshot, d: &mut Diff) {
         .filter_map(|n| fw.sets.iter().find(|s| &s.name == n).map(|s| (n.clone(), s.mark)))
         .collect();
     if live.premark_steering != want_steering {
-        stale.push("premark steering rules differ (order is the policy)".to_string());
+        stale.push(fw_stale(FirewallStale::SteeringOrder));
     }
     if live.ct_restore_marks.as_deref() != Some(fw.known_marks.as_slice()) {
-        stale.push("conntrack-restore rule differs".to_string());
+        stale.push(fw_stale(FirewallStale::CtRestoreMarks));
     }
     if !live.ct_save {
-        stale.push("conntrack-save rule missing".to_string());
+        stale.push(fw_stale(FirewallStale::CtSaveMissing));
     }
     if live.killswitch_rule != fw.killswitch {
-        stale.push("kill-switch rule presence differs".to_string());
+        stale.push(fw_stale(FirewallStale::KillswitchPresence { want: fw.killswitch }));
     }
     if live.masquerade != fw.masquerade {
-        stale.push("masquerade rules differ".to_string());
+        stale.push(fw_stale(FirewallStale::Masquerade));
     }
     if !live.dns_redirect {
-        stale.push("DNS redirect rules missing".to_string());
+        stale.push(fw_stale(FirewallStale::DnsRedirect));
     }
 
     if !stale.is_empty() {
-        for s in &stale {
-            d.drift.push(Drift::FirewallPolicyStale(s.clone()));
-        }
         // In-place update, never a table reset: resolver-learned elements must survive.
-        d.actions.push(Action::UpdateStaticFirewallPolicy);
+        d.repair_many(stale, Action::UpdateStaticFirewallPolicy);
     }
+}
+
+fn fw_stale(s: FirewallStale) -> Drift {
+    Drift::FirewallPolicyStale(s)
 }
 
 // --- routing ------------------------------------------------------------------
@@ -258,8 +307,10 @@ fn diff_routing(plan: &PolicyPlan, seen: &KernelSnapshot, d: &mut Diff) {
     // Missing rules.
     for want in &plan.routing.rules {
         if !seen.routing.rules.contains(want) {
-            d.drift.push(Drift::PolicyRuleMissing(describe_rule(want)));
-            d.actions.push(Action::AddPolicyRule(want.clone()));
+            d.repair(
+                Drift::PolicyRuleMissing(want.clone()),
+                Action::AddPolicyRule(want.clone()),
+            );
         }
     }
     // Stale rules we own — e.g. a mark rule left pointing at an upstream's previous table id.
@@ -267,26 +318,20 @@ fn diff_routing(plan: &PolicyPlan, seen: &KernelSnapshot, d: &mut Diff) {
     // first) so two rules never coexist at the same priority.
     for have in &seen.routing.rules {
         if owns_rule(plan, have) && !plan.routing.rules.contains(have) {
-            d.drift.push(Drift::PolicyRuleStale(describe_rule(have)));
-            d.actions.push(Action::RemoveOwnedPolicyRule(have.clone()));
+            d.repair(
+                Drift::PolicyRuleStale(have.clone()),
+                Action::RemoveOwnedPolicyRule(have.clone()),
+            );
         }
     }
     // Default routes in our per-egress tables.
     for want in &plan.routing.routes {
         if !seen.routing.routes.contains(want) {
-            d.drift.push(Drift::DefaultRouteMissing(format!(
-                "table {} dev {} ({:?})",
-                want.table, want.oif, want.family
-            )));
-            d.actions.push(Action::AddDefaultRoute(want.clone()));
+            d.repair(
+                Drift::DefaultRouteMissing(want.clone()),
+                Action::AddDefaultRoute(want.clone()),
+            );
         }
-    }
-}
-
-fn describe_rule(r: &PolicyRule) -> String {
-    match &r.selector {
-        Selector::FwMark(m) => format!("fwmark {m:#x} -> table {} prio {}", r.table, r.priority),
-        Selector::Iif(i) => format!("iif {i} -> table {} prio {}", r.table, r.priority),
     }
 }
 
@@ -295,8 +340,10 @@ fn describe_rule(r: &PolicyRule) -> String {
 fn diff_upstreams(plan: &PolicyPlan, seen: &KernelSnapshot, d: &mut Diff) {
     for want in &plan.upstreams {
         let Some(live) = seen.upstream(&want.name) else {
-            d.drift.push(Drift::UpstreamMissing(want.name.clone()));
-            d.actions.push(Action::RestoreUpstream(want.name.clone()));
+            d.repair(
+                Drift::UpstreamMissing(want.name.clone()),
+                Action::RestoreUpstream(want.name.clone()),
+            );
             continue;
         };
         // Structural: interface, addresses and the provider peer.
@@ -305,14 +352,18 @@ fn diff_upstreams(plan: &PolicyPlan, seen: &KernelSnapshot, d: &mut Diff) {
             || live.peer_public_key.as_deref() != Some(want.peer_public_key.as_str())
             || live.addrs != addrs
         {
-            d.drift.push(Drift::UpstreamMissing(want.name.clone()));
-            d.actions.push(Action::RestoreUpstream(want.name.clone()));
+            d.repair(
+                Drift::UpstreamMissing(want.name.clone()),
+                Action::RestoreUpstream(want.name.clone()),
+            );
             continue;
         }
         // An interface with a peer but no endpoint cannot dial at all.
         if live.endpoint.is_none() {
-            d.drift.push(Drift::UpstreamEndpointStale(want.name.clone()));
-            d.actions.push(Action::RedialUpstream(want.name.clone()));
+            d.repair(
+                Drift::UpstreamEndpointStale(want.name.clone()),
+                Action::RedialUpstream(want.name.clone()),
+            );
         }
     }
     // Note: liveness ("it exists but nothing comes back") is **not** diffed here. A quiet
@@ -327,14 +378,12 @@ fn diff_device(plan: &PolicyPlan, seen: &KernelSnapshot, d: &mut Diff) {
     let dev = &plan.device;
     let live = match &seen.device {
         WireGuardState::Missing => {
-            d.drift.push(Drift::DeviceMissing(dev.iface.clone()));
-            d.actions.push(Action::RestoreDevice);
+            d.repair(Drift::DeviceMissing(dev.iface.clone()), Action::RestoreDevice);
             // Every peer is "missing" too, but `RestoreDevice` installs the interface and its
             // addresses; the peers are added by the same pass's peer actions below, against a
             // now-empty device.
             for p in &dev.peers {
-                d.drift.push(Drift::PeerMissing(p.public_key.clone()));
-                d.actions.push(Action::AddPeer(p.clone()));
+                d.repair(Drift::PeerMissing(p.public_key.clone()), Action::AddPeer(p.clone()));
             }
             return;
         }
@@ -342,17 +391,20 @@ fn diff_device(plan: &PolicyPlan, seen: &KernelSnapshot, d: &mut Diff) {
     };
 
     if !live.private_key_matches {
-        d.drift.push(Drift::DeviceSettingStale("private key".into()));
-        d.actions.push(Action::SetDeviceKey);
+        d.repair(Drift::DeviceSettingStale(DeviceSetting::PrivateKey), Action::SetDeviceKey);
     }
     if live.listen_port != Some(dev.listen_port) {
-        d.drift.push(Drift::DeviceSettingStale(format!("listen port {}", dev.listen_port)));
-        d.actions.push(Action::SetListenPort(dev.listen_port));
+        d.repair(
+            Drift::DeviceSettingStale(DeviceSetting::ListenPort(dev.listen_port)),
+            Action::SetListenPort(dev.listen_port),
+        );
     }
     for a in &dev.addrs {
         if !live.addrs.contains(a) {
-            d.drift.push(Drift::DeviceSettingStale(format!("address {a}")));
-            d.actions.push(Action::EnsureDeviceAddress(*a));
+            d.repair(
+                Drift::DeviceSettingStale(DeviceSetting::Address(*a)),
+                Action::EnsureDeviceAddress(*a),
+            );
         }
     }
 
@@ -362,20 +414,26 @@ fn diff_device(plan: &PolicyPlan, seen: &KernelSnapshot, d: &mut Diff) {
     for want in &dev.peers {
         match live.peers.iter().find(|p| p.public_key == want.public_key) {
             None => {
-                d.drift.push(Drift::PeerMissing(want.public_key.clone()));
-                d.actions.push(Action::AddPeer(want.clone()));
+                d.repair(
+                    Drift::PeerMissing(want.public_key.clone()),
+                    Action::AddPeer(want.clone()),
+                );
             }
             Some(have) if !peer_matches(have, want) => {
-                d.drift.push(Drift::PeerStale(want.public_key.clone()));
-                d.actions.push(Action::UpdatePeer(want.clone()));
+                d.repair(
+                    Drift::PeerStale(want.public_key.clone()),
+                    Action::UpdatePeer(want.clone()),
+                );
             }
             Some(_) => {}
         }
     }
     for have in &live.peers {
         if !dev.peers.iter().any(|p| p.public_key == have.public_key) {
-            d.drift.push(Drift::PeerExtra(have.public_key.clone()));
-            d.actions.push(Action::RemovePeer(have.public_key.clone()));
+            d.repair(
+                Drift::PeerExtra(have.public_key.clone()),
+                Action::RemovePeer(have.public_key.clone()),
+            );
         }
     }
 }
