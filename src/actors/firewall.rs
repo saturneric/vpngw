@@ -341,3 +341,44 @@ pub async fn teardown(auth: &MutationAuthority) -> Result<()> {
     let auth = auth.clone();
     tokio::task::spawn_blocking(move || firewall::teardown(&auth)).await?
 }
+
+/// Put resolver-learned set elements back after a full re-apply.
+///
+/// `firewall::apply` renders the table from scratch, which cascades away `ddns*` and `dom_*` —
+/// every address the resolver has steered since boot. Established flows survive on their
+/// conntrack mark, but a *new* connection to an address a client still has cached would silently
+/// revert to the default egress until that client happens to re-resolve. For a `direct`
+/// carve-out like a bank or a campus range that is a visible break, and the fix has been
+/// documented in this module since before there was anything able to perform it.
+///
+/// Best-effort by design: this restores availability, never safety. A failure leaves the same
+/// state a re-apply used to leave unconditionally, and the next answer for the same name repairs
+/// it, so it is logged rather than propagated into the reconcile pass.
+pub async fn reseed(
+    sink: std::sync::Arc<dyn vpngw_evidence::sink::TraceSink>,
+    registry: &crate::dns::steer::SteerRegistry,
+) {
+    let live = registry.membership();
+    if live.is_empty() {
+        return;
+    }
+    let mut restored = 0usize;
+    for m in live {
+        let set = firewall::domain_set_label(&m.target);
+        let auth = MutationAuthority::resolver(set, sink.clone());
+        let (target, ips, ttl) = (m.target.clone(), m.ips.clone(), m.ttl);
+        let count = ips.len();
+        let done = tokio::task::spawn_blocking(move || {
+            firewall::add_domain_ips(&auth, &target, &ips, ttl)
+        })
+        .await;
+        match done {
+            Ok(Ok(())) => restored += count,
+            Ok(Err(e)) => tracing::warn!(target = %m.target.as_str(), error = %e, "could not re-seed steered addresses"),
+            Err(e) => tracing::warn!(error = %e, "re-seed task failed"),
+        }
+    }
+    if restored > 0 {
+        tracing::info!(addresses = restored, "re-seeded resolver-learned addresses after a firewall rebuild");
+    }
+}

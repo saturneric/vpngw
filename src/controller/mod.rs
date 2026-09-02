@@ -32,6 +32,7 @@
 //! watcher — sends an [`Event`] and the pass happens immediately.
 
 pub mod diff;
+pub mod events;
 pub mod executor;
 pub mod state;
 
@@ -182,6 +183,11 @@ struct Ctrl<K: Kernel> {
     executor: Executor,
     /// Counts reconcile passes, so every event can say which one it belongs to.
     pass_no: u64,
+    /// When the pass currently running began, so its duration can be published.
+    pass_started: Option<Instant>,
+    last_pass_ms: Option<u64>,
+    last_pass_at: Option<u64>,
+    last_converged_at: Option<u64>,
     /// What prompted the next pass.
     next_trigger: Trigger,
 }
@@ -234,6 +240,10 @@ pub async fn start_traced<K: Kernel>(
         executor: Executor::new(trace.clone()),
         trace,
         pass_no: 0,
+        pass_started: None,
+        last_pass_ms: None,
+        last_pass_at: None,
+        last_converged_at: None,
         next_trigger: Trigger::Startup,
     };
 
@@ -370,6 +380,8 @@ impl<K: Kernel> Ctrl<K> {
 
     async fn reconcile(&mut self) -> Result<()> {
         self.pass_no += 1;
+        let started = Instant::now();
+        self.pass_started = Some(started);
         let pass = self.pass_no;
         let generation = self.plan.generation;
         let trigger = self.next_trigger;
@@ -513,6 +525,15 @@ impl<K: Kernel> Ctrl<K> {
         }
         let residual_ids: Vec<DriftId> =
             residual.drift.iter().map(|x| DriftId::of(&x.stable_key())).collect();
+
+        // Timing, captured before publishing so the status a poller reads describes the pass
+        // that just ended rather than the one before it.
+        let now = unix_secs();
+        self.last_pass_ms = Some(started.elapsed().as_millis() as u64);
+        self.last_pass_at = Some(now);
+        if phase == Phase::Converged {
+            self.last_converged_at = Some(now);
+        }
         let status = self.publish(seen.as_ref(), residual.drift, failed, phase);
 
         self.trace.emit(
@@ -640,6 +661,7 @@ impl<K: Kernel> Ctrl<K> {
                     last_handshake_age_secs: live
                         .and_then(|u| u.handshake_age)
                         .map(|d| d.as_secs()),
+                    suspect_passes: w.suspect_passes,
                     evidence: if !structural_ok {
                         "interface, peer or endpoint missing".to_string()
                     } else if suspect {
@@ -664,10 +686,17 @@ impl<K: Kernel> Ctrl<K> {
             resolver: seen.is_some_and(|s| s.resolver_listening),
         };
 
+        let now = unix_secs();
         let status = ControllerStatus {
             desired_generation: desired,
             observed_generation: observed,
             last_observed_secs: seen.map(|s| s.taken_at.elapsed().as_secs()),
+            last_observed_at: seen.map(|s| now.saturating_sub(s.taken_at.elapsed().as_secs())),
+            last_pass_at: self.last_pass_at,
+            last_converged_at: self.last_converged_at,
+            last_pass_ms: self.last_pass_ms,
+            pass: self.pass_no,
+            consecutive_non_converged_passes: self.stuck_passes,
             phase,
             drift,
             failed,
@@ -677,6 +706,14 @@ impl<K: Kernel> Ctrl<K> {
         let _ = self.status_tx.send(status.clone());
         status
     }
+}
+
+/// Wall-clock seconds, for timestamps a client can turn into an age itself.
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// The reasons behind a decision, drawn from the actions it selected.

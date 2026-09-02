@@ -69,11 +69,16 @@ pub struct RealKernel {
     /// Set by the resolver task once its sockets are bound. Reading a flag beats opening a TCP
     /// connection to ourselves on every health check.
     pub resolver_up: Arc<AtomicBool>,
+    /// What the resolver has steered, so a full firewall re-apply can put it back.
+    pub steer: Arc<crate::dns::steer::SteerRegistry>,
 }
 
 impl RealKernel {
-    pub fn new(resolver_up: Arc<AtomicBool>) -> RealKernel {
-        RealKernel { resolver_up }
+    pub fn new(
+        resolver_up: Arc<AtomicBool>,
+        steer: Arc<crate::dns::steer::SteerRegistry>,
+    ) -> RealKernel {
+        RealKernel { resolver_up, steer }
     }
 }
 
@@ -98,7 +103,16 @@ impl Kernel for RealKernel {
         let auth = ctx.authority();
         match action.subsystem() {
             crate::controller::diff::Subsystem::Firewall => {
-                firewall::perform(&auth, action, plan).await
+                firewall::perform(&auth, action, plan).await?;
+                // A full re-apply resets the table, taking every resolver-learned element with
+                // it. Put back whatever is still justified — with the *resolver's* authority,
+                // not this action's: these elements are answers the resolver learned, and
+                // laundering them through reconciliation authority would misdescribe who owns
+                // them and quietly widen what a reconciliation is allowed to write.
+                if matches!(action, Action::RestoreFirewallTable) {
+                    firewall::reseed(auth.sink().clone(), &self.steer).await;
+                }
+                Ok(())
             }
             // Both go to the routing actor; they differ only in when they run.
             crate::controller::diff::Subsystem::Routing

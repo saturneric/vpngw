@@ -100,6 +100,44 @@ struct Cli {
     #[arg(long, value_name = "DIR", env = "VPNGW_EVIDENCE_DIR")]
     evidence_dir: Option<PathBuf>,
 
+    /// Record rotating operational evidence under this *parent* directory.
+    ///
+    /// Unlike `--evidence-dir`, which names one exact bundle and refuses to start if it already
+    /// holds a run, this mints a fresh segment per boot and rotates while the process runs — so
+    /// a container with `restart: unless-stopped` does not crash-loop on its second start. It is
+    /// also fail-open: if recording breaks, the gateway carries on and says so.
+    ///
+    /// Declared as a `String` with an empty default rather than `Option<PathBuf>` because clap
+    /// treats a set-but-empty environment variable as a missing value and *exits*. Under Docker
+    /// that would be a crash loop; here an empty value plainly means "off".
+    #[arg(long, value_name = "DIR", env = "VPNGW_EVIDENCE_ROOT", default_value = "")]
+    evidence_root: String,
+
+    /// Seal the current segment and start a new one once it reaches this many bytes.
+    #[arg(long, value_name = "BYTES", env = "VPNGW_EVIDENCE_SEGMENT_BYTES", default_value_t = 128 * 1024 * 1024)]
+    evidence_segment_bytes: u64,
+
+    /// …or once it is this many seconds old, whichever comes first.
+    #[arg(long, value_name = "SECS", env = "VPNGW_EVIDENCE_SEGMENT_AGE", default_value_t = 86_400)]
+    evidence_segment_age: u64,
+
+    /// Retention target for stored evidence, in bytes.
+    ///
+    /// A target, not a filesystem quota: a segment can overshoot before reaching a safe rotation
+    /// boundary, compression transiently needs the raw bundle and its archive at once, and
+    /// anything whose ownership cannot be proven is deliberately kept.
+    #[arg(long, value_name = "BYTES", env = "VPNGW_EVIDENCE_MAX_TOTAL_BYTES", default_value_t = 2 * 1024 * 1024 * 1024)]
+    evidence_max_total_bytes: u64,
+
+    /// Upper bound on retained sealed segments. Never a guaranteed minimum — two retention
+    /// promises that can contradict each other is one too many.
+    #[arg(long, value_name = "N", env = "VPNGW_EVIDENCE_KEEP_SEGMENTS", default_value_t = 16)]
+    evidence_keep_segments: usize,
+
+    /// Keep sealed segments as plain directories instead of `.tar.zst` archives.
+    #[arg(long, env = "VPNGW_EVIDENCE_NO_COMPRESS")]
+    evidence_no_compress: bool,
+
     /// Scenario name recorded in the evidence bundle.
     #[arg(long, value_name = "NAME", default_value = "daemon")]
     scenario_id: String,
@@ -124,21 +162,6 @@ async fn main() -> Result<()> {
 
     info!(path = %cli.config.display(), "loaded configuration");
     log_summary(&cfg);
-
-    // Evidence, if this run is being recorded. `NoopSink` otherwise, and the daemon cannot
-    // tell the difference: every code path below is the same either way.
-    let evidence_writer = match &cli.evidence_dir {
-        Some(dir) => {
-            let writer = Arc::new(start_evidence(dir, &cli, &cfg)?);
-            info!(dir = %dir.display(), run = %writer.run_id(), "recording verification evidence");
-            Some(writer)
-        }
-        None => None,
-    };
-    let evidence: Arc<dyn TraceSink> = match &evidence_writer {
-        Some(w) => w.clone(),
-        None => Arc::new(NoopSink),
-    };
 
     // `--check` stays offline and fast (used in CI/pre-flight): validate only, no rule-set
     // fetch.
@@ -179,6 +202,36 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Evidence, if this run is being recorded. `NoopSink` otherwise, and the daemon cannot
+    // tell the difference: every code path below is the same either way.
+    //
+    // Created *here*, after `--check`/`--explain-route`/`--doctor`/`--dump-nft` have returned.
+    // Earlier, each of those opened a bundle and exited without sealing it, leaving an
+    // `InProgress` directory that then blocked the next run — so `--evidence-dir` plus a single
+    // `--doctor` was enough to wedge the next start. It stays *before* `--dns-only`, which does
+    // record. `--health-check` returns long before any of this, so the container's 30-second
+    // probe never opens a bundle.
+    //
+    // The config recorded is the *unmerged* one: by now `ruleset::resolve_into` has folded in
+    // every `.srs` rule-set, and re-serialising tens of thousands of merged CIDRs into every
+    // segment would bloat each bundle for no information the plan does not already carry.
+    let evidence_mode = evidence_mode(&cli, &base_cfg)?;
+
+    // Recent controller activity, for the System tab. Wrapped *around* the recorder rather than
+    // fed beside it: every controller and executor event already funnels through one `emit`, so
+    // the ring and the bundle cannot disagree about what happened. And because it sits above,
+    // controller history keeps working when recording is off or has broken — an evidence problem
+    // should not also cost the operator their view of the control loop.
+    let events = Arc::new(controller::events::EventRing::new());
+    let evidence: Arc<dyn TraceSink> =
+        Arc::new(controller::events::RingSink::new(evidence_mode.sink(), events.clone()));
+
+    // What the resolver has steered, so a firewall re-apply can put it back. `firewall::apply`
+    // resets the table and takes every resolver-learned element with it; without this a client
+    // holding a cached answer keeps opening connections to an address that has quietly lost its
+    // egress until it happens to re-resolve.
+    let steer = Arc::new(dns::steer::SteerRegistry::new());
+
     // Rule-sets are merged in; freeze the config as the shared, read-only runtime view.
     let cfg = Arc::new(cfg);
 
@@ -186,7 +239,7 @@ async fn main() -> Result<()> {
     let tracker = trace::Tracker::new();
 
     if cli.dns_only {
-        let routes = dns::spawn(&cfg, tracker.clone(), evidence.clone()).await?;
+        let routes = dns::spawn(&cfg, tracker.clone(), evidence.clone(), steer.clone()).await?;
         spawn_ruleset_refresh(base_cfg.clone(), cfg.clone(), routes, None, None);
         info!("resolver-only mode; Ctrl-C or SIGTERM to exit");
         // SIGTERM as well as SIGINT: under Docker this mode was killed ungracefully, since
@@ -231,11 +284,9 @@ async fn main() -> Result<()> {
         //
         // Recorded into the bundle first, so a run that refused to start still explains why.
         let platform = platform::probe(&cfg);
-        if let Some(w) = evidence_writer.as_ref() {
-            if let Ok(bytes) = serde_json::to_vec_pretty(&platform) {
-                if let Err(e) = w.artifact("platform.json", &bytes) {
-                    warn!(error = %e, "could not record the platform report");
-                }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&platform) {
+            if let Err(e) = evidence.artifact("platform.json", &bytes) {
+                warn!(error = %e, "could not record the platform report");
             }
         }
         if let Some(block) = platform.blocking() {
@@ -281,7 +332,7 @@ async fn main() -> Result<()> {
                 &cfg, &uplink, &marks, &tables, &key, &peers, 1,
             )?
         };
-        let kernel = Arc::new(actors::RealKernel::new(resolver_up.clone()));
+        let kernel = Arc::new(actors::RealKernel::new(resolver_up.clone(), steer.clone()));
         Some(controller::start_traced(kernel, plan, build, evidence.clone()).await?)
     };
 
@@ -294,7 +345,7 @@ async fn main() -> Result<()> {
     // anything. Nothing in the reverse direction wants the resolver early: `resolver_listening`
     // is reported in health, and gates nothing. `start_traced` has already failed the process
     // if the pass did not converge, so by this line the address is there.
-    let routes = dns::spawn(&cfg, tracker.clone(), evidence.clone()).await?;
+    let routes = dns::spawn(&cfg, tracker.clone(), evidence.clone(), steer.clone()).await?;
     resolver_up.store(true, std::sync::atomic::Ordering::Relaxed);
 
     // Periodically re-fetch rule-sets, hot-swap the DNS steering table, and hand the
@@ -305,7 +356,17 @@ async fn main() -> Result<()> {
     let meter = trace::meter::spawn(cfg.clone());
 
     // Management API + web UI (serves until SIGINT/SIGTERM; reports which one).
-    let reason = api::serve(cfg.clone(), store, tracker, meter, ctrl.clone()).await?;
+    let reason =
+        api::serve(
+            cfg.clone(),
+            store,
+            tracker,
+            meter,
+            ctrl.clone(),
+            evidence_mode.recorder(),
+            events.clone(),
+        )
+            .await?;
 
     // Tear the kernel data plane down only when we are really going away: an interactive
     // Ctrl-C, or an explicit --teardown-on-exit. A SIGTERM restart or upgrade leaves it in
@@ -313,6 +374,11 @@ async fn main() -> Result<()> {
     // Read while the controller still has something to report: after a teardown its status
     // describes a gateway that no longer exists.
     let converged = ctrl.as_ref().is_some_and(|c| c.status().healthy());
+
+    // From here on the recorder stops rotating. What follows is the teardown, and it is the one
+    // sequence a bundle must show whole: split across two segments, neither could show the order
+    // the data plane came down in, which is the entire content of `INV-TEARDOWN-ORDER`.
+    evidence_mode.begin_final_segment();
 
     if let Some(ctrl) = &ctrl {
         if cli.teardown_on_exit || reason == api::ShutdownReason::Interactive {
@@ -329,16 +395,12 @@ async fn main() -> Result<()> {
     // writer is already poisoned when the removals happen, and the bundle silently ends one
     // step before the most safety-critical sequence in it: the order the data plane comes down
     // in. `INV-TEARDOWN-ORDER` had nothing to read from a real daemon until this moved.
-    if let Some(w) = evidence_writer.as_ref() {
-        if let Err(e) = w.finish(RunOutcome::Completed, converged) {
-            warn!(error = %e, "could not seal the evidence bundle");
-        } else if let Some(dir) = &cli.evidence_dir {
-            // Verify what was just written, and print the verdict beside the operational
-            // result. A `PASS` on its own would read as "the daemon succeeded", which is a
-            // different claim: a run that failed safely and never converged is an honest pass.
-            let report = vpngw_evidence::invariants::verify_bundle(dir);
-            info!("evidence sealed at {}\n{}", dir.display(), report.summary_block());
-        }
+    if let Some(dir) = evidence_mode.finish(converged) {
+        // Verify what was just written, and print the verdict beside the operational result. A
+        // `PASS` on its own would read as "the daemon succeeded", which is a different claim: a
+        // run that failed safely and never converged is an honest pass.
+        let report = vpngw_evidence::invariants::verify_bundle(&dir);
+        info!("evidence sealed at {}\n{}", dir.display(), report.summary_block());
     }
     info!("shutting down");
     Ok(())
@@ -519,17 +581,138 @@ fn log_summary(cfg: &Config) {
 ///
 /// Records identity, what the environment can actually do, and the configuration the run was
 /// driven by — before anything is programmed, so a bundle explains itself even if the daemon
+/// How this run records, if at all.
+///
+/// Two modes with two names, deliberately not one flag with a mode bit: nothing a strict caller
+/// passes can silently acquire rotation, and nothing operational can silently acquire the strict
+/// writer's habit of failing the gateway when a disk fills.
+enum EvidenceMode {
+    /// Not recording.
+    Off,
+    /// `--evidence-dir`: one exact bundle, strict writer, failure fatal. Unchanged, and the
+    /// existing kernel tiers depend on it being unchanged.
+    Strict { writer: Arc<EvidenceWriter>, dir: PathBuf },
+    /// `--evidence-root`: rotating segments, bounded on disk, fail-open.
+    Operational(Arc<vpngw::verify::operational::OperationalSink>),
+}
+
+impl EvidenceMode {
+    /// The operational recorder, for `/api/evidence`. `None` in strict mode, which has nothing
+    /// to report: one bundle, no rotation, no retention.
+    fn recorder(&self) -> Option<Arc<vpngw::verify::operational::OperationalSink>> {
+        match self {
+            EvidenceMode::Operational(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    fn sink(&self) -> Arc<dyn TraceSink> {
+        match self {
+            EvidenceMode::Off => Arc::new(NoopSink),
+            EvidenceMode::Strict { writer, .. } => writer.clone(),
+            EvidenceMode::Operational(s) => s.clone(),
+        }
+    }
+
+    /// Stop rotating: what follows is the teardown, and it belongs in one file.
+    fn begin_final_segment(&self) {
+        if let EvidenceMode::Operational(s) = self {
+            s.begin_final_segment();
+        }
+    }
+
+    /// Seal, returning the bundle worth verifying inline, if any.
+    fn finish(&self, converged: bool) -> Option<PathBuf> {
+        match self {
+            EvidenceMode::Off => None,
+            EvidenceMode::Strict { writer, dir } => match writer.finish(RunOutcome::Completed, converged) {
+                Ok(_) => Some(dir.clone()),
+                Err(e) => {
+                    warn!(error = %e, "could not seal the evidence bundle");
+                    None
+                }
+            },
+            EvidenceMode::Operational(s) => {
+                let dir = s.bundle_dir();
+                s.finish(RunOutcome::Completed, converged);
+                // Deliberately not verified inline. The final segment is one of many, and a
+                // verdict on it alone would say little about the session; sealing must also stay
+                // well inside the container's stop grace period.
+                let _ = dir;
+                None
+            }
+        }
+    }
+}
+
+/// Decide which recorder this run gets.
+///
+/// An empty `--evidence-root` means off. That is the *only* disable mechanism, because clap
+/// exits outright on a set-but-empty environment variable bound to an `Option<PathBuf>` — under
+/// Docker that is a crash loop rather than a configuration choice.
+fn evidence_mode(cli: &Cli, cfg: &Config) -> Result<EvidenceMode> {
+    if let Some(dir) = &cli.evidence_dir {
+        let writer = Arc::new(start_evidence(dir, cli, cfg)?);
+        info!(dir = %dir.display(), run = %writer.run_id(), "recording verification evidence");
+        return Ok(EvidenceMode::Strict { writer, dir: dir.clone() });
+    }
+    let root = cli.evidence_root.trim();
+    if root.is_empty() {
+        return Ok(EvidenceMode::Off);
+    }
+
+    use vpngw::verify::operational::{Compression, Limits, OperationalSink, SegmentSeed};
+    use vpngw::verify::segments::Retention;
+    let seed = SegmentSeed {
+        root: PathBuf::from(root),
+        session_id: format!("{:032x}", rand::random::<u128>()),
+        opts: start_opts(cli),
+        capabilities: capabilities(),
+        config_yaml: serde_yaml::to_string(cfg)?,
+        retention: Retention {
+            max_total_bytes: cli.evidence_max_total_bytes,
+            keep_segments: cli.evidence_keep_segments,
+        },
+        limits: Limits {
+            segment_bytes: cli.evidence_segment_bytes,
+            segment_age: std::time::Duration::from_secs(cli.evidence_segment_age),
+        },
+        compression: if cli.evidence_no_compress {
+            Compression::Disabled
+        } else {
+            Compression::Enabled
+        },
+    };
+    Ok(EvidenceMode::Operational(OperationalSink::start(seed)))
+}
+
 /// falls over on its first pass.
 fn start_evidence(dir: &std::path::Path, cli: &Cli, cfg: &Config) -> Result<EvidenceWriter> {
-    let kernel_release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+    let _ = BundleLayout::new(dir);
+    let writer = EvidenceWriter::start(dir, start_opts(cli))?;
+    writer.record_capabilities(&capabilities())?;
+    // `Key` and `Secret` render as `<redacted>` wherever they serialize, so this carries no
+    // key material by construction rather than by remembering to strip it.
+    writer.record_config(&serde_yaml::to_string(cfg)?)?;
+    Ok(writer)
+}
+
+fn kernel_release() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let opts = StartOpts {
+        .unwrap_or_default()
+}
+
+/// What both recorders stamp on a bundle. Shared so the strict and operational modes cannot
+/// drift into describing the same daemon differently.
+fn start_opts(cli: &Cli) -> StartOpts {
+    let kernel = kernel_release();
+    StartOpts {
         run_id: RunId(format!("{:032x}", rand::random::<u128>())),
         scenario_id: ScenarioId::new(&cli.scenario_id),
         seed: Seed(cli.seed),
         source: EvidenceSource::RealKernel {
-            kernel_release: kernel_release.clone(),
+            kernel_release: kernel.clone(),
             netns: std::fs::read_link("/proc/self/ns/net")
                 .ok()
                 .map(|p| p.display().to_string()),
@@ -540,26 +723,24 @@ fn start_evidence(dir: &std::path::Path, cli: &Cli, cfg: &Config) -> Result<Evid
         },
         harness_rev: String::from("daemon"),
         host: HostInfo {
-            kernel: kernel_release.clone(),
+            kernel,
             hostname: std::fs::read_to_string("/proc/sys/kernel/hostname")
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default(),
         },
         stream: String::from("main"),
-    };
-    let _ = BundleLayout::new(dir);
-    let writer = EvidenceWriter::start(dir, opts)?;
-    writer.record_capabilities(&CapabilitySnapshot {
+        segment: None,
+    }
+}
+
+fn capabilities() -> CapabilitySnapshot {
+    CapabilitySnapshot {
         root: nix_geteuid_is_root(),
         netns: true,
         nft: which("nft"),
         wireguard: std::path::Path::new("/sys/module/wireguard").exists(),
-        kernel: kernel_release,
-    })?;
-    // `Key` and `Secret` render as `<redacted>` wherever they serialize, so this carries no
-    // key material by construction rather than by remembering to strip it.
-    writer.record_config(&serde_yaml::to_string(cfg)?)?;
-    Ok(writer)
+        kernel: kernel_release(),
+    }
 }
 
 /// Whether this process is running as root, without pulling in a crate for one syscall.

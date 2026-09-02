@@ -36,7 +36,13 @@ type Res = Resolver<TokioConnectionProvider>;
 /// hinge between the resolver and traffic planes, and was previously only reachable by
 /// running a real DNS query against a real `nft`.
 pub trait EgressSink: Send + Sync + 'static {
-    fn steer(&self, target: &EgressTarget, ips: &[IpAddr], ttl: Duration);
+    /// Pin `ips` to `target` for `ttl`, on behalf of `host`.
+    ///
+    /// `host` is carried because the kernel set cannot: an element is an address with a timeout
+    /// and no idea which name put it there. Without the name a re-seed after a firewall re-apply
+    /// cannot tell whether an address is still justified, and one name expiring would withdraw
+    /// an address other names are still entitled to.
+    fn steer(&self, host: &str, target: &EgressTarget, ips: &[IpAddr], ttl: Duration);
 }
 
 /// The production sink: add the IPs to the egress's nftables set.
@@ -48,16 +54,21 @@ pub trait EgressSink: Send + Sync + 'static {
 /// being mistaken for reconciliation.
 pub struct NftSink {
     trace: Arc<dyn TraceSink>,
+    /// What has been steered and until when, so the sets can be rebuilt after a re-apply.
+    registry: Arc<crate::dns::steer::SteerRegistry>,
 }
 
 impl NftSink {
-    pub fn new(trace: Arc<dyn TraceSink>) -> NftSink {
-        NftSink { trace }
+    pub fn new(trace: Arc<dyn TraceSink>, registry: Arc<crate::dns::steer::SteerRegistry>) -> NftSink {
+        NftSink { trace, registry }
     }
 }
 
 impl EgressSink for NftSink {
-    fn steer(&self, target: &EgressTarget, ips: &[IpAddr], ttl: Duration) {
+    fn steer(&self, host: &str, target: &EgressTarget, ips: &[IpAddr], ttl: Duration) {
+        // Remembered before the write, so what we believe is steered can never claim more than
+        // what we tried to program.
+        self.registry.record(host, target, ips, ttl);
         let (target, ips) = (target.clone(), ips.to_vec());
         let trace = self.trace.clone();
         let set = crate::net::firewall::domain_set_label(&target);
@@ -173,8 +184,9 @@ pub async fn spawn(
     cfg: &Config,
     tracker: Arc<Tracker>,
     trace: Arc<dyn TraceSink>,
+    registry: Arc<crate::dns::steer::SteerRegistry>,
 ) -> Result<RouteHandle> {
-    spawn_with_sink(cfg, tracker, Arc::new(NftSink::new(trace))).await
+    spawn_with_sink(cfg, tracker, Arc::new(NftSink::new(trace, registry))).await
 }
 
 /// As [`spawn`], but with an explicit [`EgressSink`]. Lets tests observe exactly which IPs
@@ -279,7 +291,7 @@ impl Handler {
 
         // 3. Steering: mark answer IPs into the egress set for this domain, if any.
         if let Some(target) = self.route_for(&fqdn) {
-            self.mark_route(target, &records);
+            self.mark_route(&fqdn, target, &records);
         }
 
         let mut header = Header::response_from_request(request.header());
@@ -323,9 +335,9 @@ impl Handler {
     }
 
     /// Publish the A/AAAA answer IPs to the egress set for `target` (best-effort).
-    fn mark_route(&self, target: EgressTarget, records: &[Record]) {
+    fn mark_route(&self, host: &str, target: EgressTarget, records: &[Record]) {
         if let Some((ips, ttl)) = steer_plan(records, self.steer_ttl) {
-            self.sink.steer(&target, &ips, ttl);
+            self.sink.steer(host, &target, &ips, ttl);
         }
     }
 }

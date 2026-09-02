@@ -7,3 +7,5 @@
 
 pub mod convert;
 pub mod harness;
+pub mod operational;
+pub mod segments;

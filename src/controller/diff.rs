@@ -82,7 +82,8 @@ impl Action {
 /// startup *is* a reconcile pass. The firewall goes in before anything can forward, so a
 /// half-converged gateway drops client traffic rather than leaking it; the device comes last,
 /// so `wg0` only exists once every layer that decides where its packets go is in place.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Subsystem {
     Firewall,
     Routing,

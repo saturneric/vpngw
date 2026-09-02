@@ -128,6 +128,7 @@ pub fn dataplane(opts: Options) -> Result<PathBuf> {
             harness_rev: "e1-dataplane".to_string(),
             host: Host { kernel: kernel_release(), hostname: hostname() },
             stream: "main".to_string(),
+        segment: None,
         },
     )?);
     let sink: Arc<dyn TraceSink> = writer.clone();

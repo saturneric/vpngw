@@ -28,6 +28,11 @@ pub struct AppState {
     meter: Meter,
     /// The controller, when the kernel planes are running. `None` under `--no-kernel`.
     ctrl: Option<crate::controller::Handle>,
+    /// The operational recorder, when one is running. `None` for `--evidence-dir` and for a run
+    /// that is not recording at all.
+    evidence: Option<Arc<crate::verify::operational::OperationalSink>>,
+    /// Recent controller activity. Always present: it does not depend on evidence recording.
+    events: Arc<crate::controller::events::EventRing>,
     /// Bearer token required on `/api/*`, or `None` when auth is explicitly disabled.
     token: Option<Arc<str>>,
 }
@@ -41,9 +46,11 @@ impl AppState {
         tracker: Arc<Tracker>,
         meter: Meter,
         ctrl: Option<crate::controller::Handle>,
+        evidence: Option<Arc<crate::verify::operational::OperationalSink>>,
+        events: Arc<crate::controller::events::EventRing>,
     ) -> anyhow::Result<AppState> {
         let token = store.lock().await.api_token(&cfg)?.map(Arc::from);
-        Ok(AppState { cfg, store, tracker, meter, ctrl, token })
+        Ok(AppState { cfg, store, tracker, meter, ctrl, evidence, events, token })
     }
 }
 
@@ -68,9 +75,11 @@ pub async fn serve(
     tracker: Arc<Tracker>,
     meter: Meter,
     ctrl: Option<crate::controller::Handle>,
+    evidence: Option<Arc<crate::verify::operational::OperationalSink>>,
+    events: Arc<crate::controller::events::EventRing>,
 ) -> anyhow::Result<ShutdownReason> {
     let listen = cfg.ui.listen;
-    let state = AppState::new(cfg, store, tracker, meter, ctrl).await?;
+    let state = AppState::new(cfg, store, tracker, meter, ctrl, evidence, events).await?;
     match &state.token {
         Some(t) => info!(token = %t, "API bearer token (send as `Authorization: Bearer <token>`)"),
         None => warn!(
@@ -153,6 +162,8 @@ pub fn router(state: AppState) -> Router {
     let guarded = Router::new()
         .route("/api/version", get(version))
         .route("/api/controller", get(controller_status))
+        .route("/api/evidence", get(evidence_status))
+        .route("/api/controller/events", get(controller_events))
         .route("/api/status", get(status))
         .route("/api/rules", get(rules))
         .route("/api/peers", get(list_peers).post(create_peer))
@@ -307,6 +318,35 @@ async fn controller_status(State(st): State<AppState>) -> ApiResult<Json<serde_j
         None => Ok(Json(serde_json::json!({
             "phase": "disabled",
             "detail": "running with --no-kernel; no kernel state is managed",
+        }))),
+    }
+}
+
+/// Recent controller activity, oldest first.
+///
+/// A bounded in-memory ring, not a log and not the evidence bundle: it answers "why does the
+/// gateway look like this" over the last few minutes. Independent of recording, so it keeps
+/// working when evidence is disabled or has degraded.
+async fn controller_events(State(st): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "events": st.events.recent(200) }))
+}
+
+/// Live recording state.
+///
+/// Read from the recorder's own counters, never from the bundle's `meta.json` — that file is
+/// written once when a segment opens and describes it at t=0 until the segment is sealed, so
+/// anything reading it mid-run reports a bundle that no longer exists.
+///
+/// Authenticated: it exposes container paths and a run id. And it is deliberately *not* wired
+/// into `/api/health` — a disk problem must not make the container healthcheck restart a gateway
+/// that is otherwise converged and forwarding.
+async fn evidence_status(State(st): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    match st.evidence.as_ref() {
+        Some(sink) => Ok(Json(serde_json::to_value(sink.status())?)),
+        None => Ok(Json(serde_json::json!({
+            "phase": "disabled",
+            "detail": "not recording; set --evidence-root (VPNGW_EVIDENCE_ROOT) to record \
+                       rotating verification evidence",
         }))),
     }
 }

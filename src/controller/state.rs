@@ -312,24 +312,61 @@ impl Drift {
 /// `detail` — the [`Display`] text, except `FirewallUnknownObjects`, which keeps its array.
 /// Verification never reads this rendering; it exists so the typed refactor is invisible to the
 /// UI and to anything scripting the API.
+impl Drift {
+    /// Which subsystem owns this drift.
+    ///
+    /// The same `Subsystem` the executor orders actions by, so a per-actor view and the
+    /// fail-closed ordering cannot disagree. Attributed here rather than in the client for one
+    /// reason: this `match` is exhaustive, so a fifteenth variant will not compile until somebody
+    /// decides which actor owns it, whereas a mapping duplicated in TypeScript would simply
+    /// start returning "unknown" and nothing would fail.
+    pub fn subsystem(&self) -> crate::controller::diff::Subsystem {
+        use crate::controller::diff::Subsystem;
+        match self {
+            Drift::FirewallTableMissing
+            | Drift::FirewallPolicyStale(_)
+            | Drift::FirewallUnknownObjects(_) => Subsystem::Firewall,
+            Drift::PolicyRuleMissing(_) | Drift::PolicyRuleStale(_) => Subsystem::Routing,
+            // Performed by the routing actor, but ordered after the upstream exists — a default
+            // route cannot point at an interface that has not been created yet.
+            Drift::DefaultRouteMissing(_) => Subsystem::EgressRoutes,
+            Drift::UpstreamMissing(_)
+            | Drift::UpstreamEndpointStale(_)
+            | Drift::UpstreamNotPassingTraffic { .. } => Subsystem::Upstream,
+            Drift::DeviceMissing(_)
+            | Drift::DeviceSettingStale(_)
+            | Drift::PeerMissing(_)
+            | Drift::PeerStale(_)
+            | Drift::PeerExtra(_) => Subsystem::Device,
+        }
+    }
+}
+
 impl Serialize for Drift {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        // `kind` and `detail` are the stable part of this contract; `subsystem` was added
+        // afterwards. Keys may be added, and existing readers keep working because they read
+        // named fields rather than comparing whole objects.
+        let subsystem = self.subsystem();
         match self {
             Drift::FirewallTableMissing => {
-                let mut m = s.serialize_map(Some(1))?;
+                let mut m = s.serialize_map(Some(2))?;
                 m.serialize_entry("kind", self.kind_name())?;
+                m.serialize_entry("subsystem", &subsystem)?;
                 m.end()
             }
             Drift::FirewallUnknownObjects(objects) => {
-                let mut m = s.serialize_map(Some(2))?;
+                let mut m = s.serialize_map(Some(3))?;
                 m.serialize_entry("kind", self.kind_name())?;
                 m.serialize_entry("detail", objects)?;
+                m.serialize_entry("subsystem", &subsystem)?;
                 m.end()
             }
             _ => {
-                let mut m = s.serialize_map(Some(2))?;
+                let mut m = s.serialize_map(Some(3))?;
                 m.serialize_entry("kind", self.kind_name())?;
                 m.serialize_entry("detail", &self.to_string())?;
+                m.serialize_entry("subsystem", &subsystem)?;
                 m.end()
             }
         }
@@ -435,6 +472,8 @@ pub struct UpstreamHealth {
     pub last_handshake_age_secs: Option<u64>,
     /// Why `suspect` is what it is, in words — so a red health check explains itself.
     pub evidence: String,
+    /// Consecutive passes that offered traffic and saw nothing back.
+    pub suspect_passes: u32,
 }
 
 /// Liveness of each plane, as the API reports it.
@@ -460,6 +499,27 @@ pub struct ControllerStatus {
     pub observed_generation: u64,
     /// Seconds since the last observation, or `None` before the first pass.
     pub last_observed_secs: Option<u64>,
+    /// Unix seconds when the last observation was taken.
+    ///
+    /// Published alongside the relative form, and preferred by anything that polls: a
+    /// `*_secs_ago` value is computed when the status is published and then frozen until the
+    /// next pass, so a UI refreshing every five seconds against a sixty-second tick would show
+    /// an age that is wrong for most of the interval.
+    pub last_observed_at: Option<u64>,
+    /// Unix seconds when the last pass finished.
+    pub last_pass_at: Option<u64>,
+    /// Unix seconds when the controller last reached `Converged`.
+    pub last_converged_at: Option<u64>,
+    /// How long the last pass took.
+    pub last_pass_ms: Option<u64>,
+    /// Passes run since the process started.
+    pub pass: u64,
+    /// Consecutive passes that ended with drift still outstanding.
+    ///
+    /// Named for what it counts. It was `stuck_passes`, which reads as a verdict the controller
+    /// is not in a position to reach: a subsystem repeatedly repairing real drift is busy, not
+    /// stuck, and telling those apart needs a progress detector that does not exist yet.
+    pub consecutive_non_converged_passes: u32,
     pub phase: Phase,
     pub drift: Vec<Drift>,
     /// Actions that failed on the last pass, with their error text.
@@ -475,6 +535,12 @@ impl ControllerStatus {
             desired_generation: 0,
             observed_generation: 0,
             last_observed_secs: None,
+            last_observed_at: None,
+            last_pass_at: None,
+            last_converged_at: None,
+            last_pass_ms: None,
+            pass: 0,
+            consecutive_non_converged_passes: 0,
             phase: Phase::Reconciling,
             drift: Vec::new(),
             failed: Vec::new(),
@@ -512,27 +578,31 @@ mod tests {
     }
 
     /// The `/api/controller` rendering is a public contract: the web UI and anything scripting
-    /// the API read `{kind, detail}`. Drift became typed underneath; this pins the fact that
+    /// the API read `{kind, detail}`, and `subsystem` since the per-actor view was added.
+    ///
+    /// `kind` and `detail` are the frozen part. Keys may be added — every reader looks up named
+    /// fields rather than comparing whole objects — but neither of those two may change spelling
+    /// or meaning. Drift became typed underneath; this pins the fact that
     /// nothing observable changed, including the one variant whose detail is an array.
     #[test]
     fn the_api_rendering_of_drift_is_unchanged_by_the_typed_refactor() {
         let cases: Vec<(Drift, &str)> = vec![
-            (Drift::FirewallTableMissing, r#"{"kind":"FirewallTableMissing"}"#),
+            (Drift::FirewallTableMissing, r#"{"kind":"FirewallTableMissing","subsystem":"firewall"}"#),
             (
                 Drift::FirewallPolicyStale(FirewallStale::ChainMissing("premark".into())),
-                r#"{"kind":"FirewallPolicyStale","detail":"chain premark missing"}"#,
+                r#"{"kind":"FirewallPolicyStale","detail":"chain premark missing","subsystem":"firewall"}"#,
             ),
             (
                 Drift::FirewallPolicyStale(FirewallStale::SteeringOrder),
-                r#"{"kind":"FirewallPolicyStale","detail":"premark steering rules differ (order is the policy)"}"#,
+                r#"{"kind":"FirewallPolicyStale","detail":"premark steering rules differ (order is the policy)","subsystem":"firewall"}"#,
             ),
             (
                 Drift::FirewallUnknownObjects(vec!["rule in premark".into()]),
-                r#"{"kind":"FirewallUnknownObjects","detail":["rule in premark"]}"#,
+                r#"{"kind":"FirewallUnknownObjects","detail":["rule in premark"],"subsystem":"firewall"}"#,
             ),
             (
                 Drift::PolicyRuleMissing(rule()),
-                r#"{"kind":"PolicyRuleMissing","detail":"fwmark 0x10000001 -> table 254 prio 100"}"#,
+                r#"{"kind":"PolicyRuleMissing","detail":"fwmark 0x10000001 -> table 254 prio 100","subsystem":"routing"}"#,
             ),
             (
                 Drift::PolicyRuleStale(PolicyRule {
@@ -540,7 +610,7 @@ mod tests {
                     table: 7,
                     priority: 200,
                 }),
-                r#"{"kind":"PolicyRuleStale","detail":"iif wg0 -> table 7 prio 200"}"#,
+                r#"{"kind":"PolicyRuleStale","detail":"iif wg0 -> table 7 prio 200","subsystem":"routing"}"#,
             ),
             (
                 Drift::DefaultRouteMissing(RouteSpec {
@@ -548,35 +618,35 @@ mod tests {
                     oif: "wgvpn0".into(),
                     family: Family::V4,
                 }),
-                r#"{"kind":"DefaultRouteMissing","detail":"table 7 dev wgvpn0 (V4)"}"#,
+                r#"{"kind":"DefaultRouteMissing","detail":"table 7 dev wgvpn0 (V4)","subsystem":"egress_routes"}"#,
             ),
-            (Drift::DeviceMissing("wg0".into()), r#"{"kind":"DeviceMissing","detail":"wg0"}"#),
+            (Drift::DeviceMissing("wg0".into()), r#"{"kind":"DeviceMissing","detail":"wg0","subsystem":"device"}"#),
             (
                 Drift::DeviceSettingStale(DeviceSetting::PrivateKey),
-                r#"{"kind":"DeviceSettingStale","detail":"private key"}"#,
+                r#"{"kind":"DeviceSettingStale","detail":"private key","subsystem":"device"}"#,
             ),
             (
                 Drift::DeviceSettingStale(DeviceSetting::ListenPort(51820)),
-                r#"{"kind":"DeviceSettingStale","detail":"listen port 51820"}"#,
+                r#"{"kind":"DeviceSettingStale","detail":"listen port 51820","subsystem":"device"}"#,
             ),
             (
                 Drift::DeviceSettingStale(DeviceSetting::Address("10.8.0.1/24".parse().unwrap())),
-                r#"{"kind":"DeviceSettingStale","detail":"address 10.8.0.1/24"}"#,
+                r#"{"kind":"DeviceSettingStale","detail":"address 10.8.0.1/24","subsystem":"device"}"#,
             ),
-            (Drift::PeerMissing("PK".into()), r#"{"kind":"PeerMissing","detail":"PK"}"#),
-            (Drift::PeerStale("PK".into()), r#"{"kind":"PeerStale","detail":"PK"}"#),
-            (Drift::PeerExtra("PK".into()), r#"{"kind":"PeerExtra","detail":"PK"}"#),
+            (Drift::PeerMissing("PK".into()), r#"{"kind":"PeerMissing","detail":"PK","subsystem":"device"}"#),
+            (Drift::PeerStale("PK".into()), r#"{"kind":"PeerStale","detail":"PK","subsystem":"device"}"#),
+            (Drift::PeerExtra("PK".into()), r#"{"kind":"PeerExtra","detail":"PK","subsystem":"device"}"#),
             (
                 Drift::UpstreamMissing("airvpn".into()),
-                r#"{"kind":"UpstreamMissing","detail":"airvpn"}"#,
+                r#"{"kind":"UpstreamMissing","detail":"airvpn","subsystem":"upstream"}"#,
             ),
             (
                 Drift::UpstreamEndpointStale("airvpn".into()),
-                r#"{"kind":"UpstreamEndpointStale","detail":"airvpn"}"#,
+                r#"{"kind":"UpstreamEndpointStale","detail":"airvpn","subsystem":"upstream"}"#,
             ),
             (
                 Drift::UpstreamNotPassingTraffic { name: "airvpn".into(), suspect_passes: 3 },
-                r#"{"kind":"UpstreamNotPassingTraffic","detail":"airvpn: no return traffic for 3 passes"}"#,
+                r#"{"kind":"UpstreamNotPassingTraffic","detail":"airvpn: no return traffic for 3 passes","subsystem":"upstream"}"#,
             ),
         ];
         for (drift, want) in cases {

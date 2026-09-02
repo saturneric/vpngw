@@ -238,6 +238,7 @@ pub fn start_bundle(opts: &Options, cfg: &Config) -> Result<Arc<EvidenceWriter>>
                     .unwrap_or_default(),
             },
             stream: "main".to_string(),
+        segment: None,
         },
     )?);
 
@@ -517,9 +518,10 @@ fn drive_controller(
     // be created while this thread is already in the gateway namespace.
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async {
-        let kernel = Arc::new(crate::actors::RealKernel::new(Arc::new(
-            std::sync::atomic::AtomicBool::new(true),
-        )));
+        let kernel = Arc::new(crate::actors::RealKernel::new(
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            Arc::new(crate::dns::steer::SteerRegistry::new()),
+        ));
         let build: crate::controller::PlanBuilder = {
             let plan = plan.clone();
             Arc::new(move |generation| Ok(PolicyPlan { generation, ..plan.clone() }))
@@ -584,7 +586,10 @@ fn tear_down(plan: &PolicyPlan, sink: &Arc<dyn TraceSink>) -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async {
         let kernel =
-            crate::actors::RealKernel::new(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+            crate::actors::RealKernel::new(
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                Arc::new(crate::dns::steer::SteerRegistry::new()),
+            );
         let auth = crate::net::authority::MutationAuthority::teardown(sink.clone());
         crate::actors::Kernel::teardown(&kernel, &auth, plan).await
     })
