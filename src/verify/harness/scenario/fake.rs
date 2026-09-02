@@ -185,6 +185,11 @@ impl FakeBackend {
             violated: report.violated_invariants(),
             inconclusive: report.inconclusive_invariants(),
             converged_proven: report.summary.converged_proven_at_end,
+            coverage: report.summary.coverage,
+            flows_injected: report.statistics.flows_injected,
+            flows_proved_forwarded: report.statistics.flows_proved_forwarded,
+            flows_proved_dropped: report.statistics.flows_proved_dropped,
+            flows_not_observed: report.statistics.flows_not_observed,
             unmet: Vec::new(),
             human: report.human(),
         });

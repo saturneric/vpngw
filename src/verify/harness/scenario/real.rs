@@ -96,6 +96,10 @@ pub struct RealBackend {
     generation: u64,
     paths: Vec<EgressPath>,
     listeners: Option<UdpListenerObserver>,
+    /// Whether the client's tunnel has been brought up. See `deployment::await_client_tunnel`:
+    /// the client end is configured before the controller creates `wg0`, so the first probe of
+    /// a scenario has to wait for the handshake that race lost.
+    client_tunnel_ready: bool,
     topo: Topology,
     segment: Option<Segment>,
     verdicts: Vec<SegmentVerdict>,
@@ -174,6 +178,7 @@ impl RealBackend {
             generation: 1,
             paths,
             listeners: Some(listeners),
+            client_tunnel_ready: false,
             topo,
             segment: None,
             verdicts: Vec::new(),
@@ -279,6 +284,11 @@ impl RealBackend {
             violated: report.violated_invariants(),
             inconclusive: report.inconclusive_invariants(),
             converged_proven: report.summary.converged_proven_at_end,
+            coverage: report.summary.coverage,
+            flows_injected: report.statistics.flows_injected,
+            flows_proved_forwarded: report.statistics.flows_proved_forwarded,
+            flows_proved_dropped: report.statistics.flows_proved_dropped,
+            flows_not_observed: report.statistics.flows_not_observed,
             unmet: report
                 .expectations
                 .iter()
@@ -493,6 +503,25 @@ impl Backend for RealBackend {
             continues: spec.continues,
             pre: None,
         };
+        // Once per scenario, and deliberately here rather than at construction: `wg0` does not
+        // exist until the controller has made it, so there is nothing to handshake with until a
+        // pass has run. Every scenario that probes converges first, so this waits in a healthy
+        // window rather than during an injected fault.
+        if !self.client_tunnel_ready {
+            self.client_tunnel_ready = deployment::await_client_tunnel(
+                &self.plan,
+                &self.exe,
+                Duration::from_secs(15),
+            )?;
+            if !self.client_tunnel_ready {
+                anyhow::bail!(
+                    "the client tunnel never completed a handshake, so no probe can arrive — \
+                     every flow would be recorded as unobserved and the scenario would report \
+                     Inconclusive for a reason that has nothing to do with the gateway"
+                );
+            }
+        }
+
         let sim = Simulator::new(self.plan.clone());
         let mut listeners = self.listeners.take().context("listeners are running")?;
         let (writer, sink) = {

@@ -9,7 +9,7 @@ use std::fmt;
 use vpngw_evidence::dataplane::{AuthorizedEgress, FlowExpectation, TargetClass};
 use vpngw_evidence::ids::FlowId;
 use vpngw_evidence::invariant::InvariantId;
-use vpngw_evidence::report::Outcome;
+use vpngw_evidence::report::{Coverage, Outcome};
 use vpngw_evidence::schema::Phase;
 
 /// What a probe was authorized to do, and what actually happened to it.
@@ -117,6 +117,18 @@ pub struct SegmentVerdict {
     pub violated: Vec<InvariantId>,
     pub inconclusive: Vec<InvariantId>,
     pub converged_proven: bool,
+    /// Whether this segment's evidence saw a packet at all, and what it made of the ones it did.
+    ///
+    /// Carried beside the verdict because the two answer different questions: a scenario that
+    /// probes can `Pass` having observed nothing (every flow undecided is `Inconclusive`, but a
+    /// scenario with no `Dropped` expectation would simply be silent), and a tier that prints
+    /// only the verdict cannot tell that from one that proved its property. This is what makes
+    /// "did it actually exercise the data plane?" readable without opening the bundle.
+    pub coverage: Coverage,
+    pub flows_injected: u64,
+    pub flows_proved_forwarded: u64,
+    pub flows_proved_dropped: u64,
+    pub flows_not_observed: u64,
     pub unmet: Vec<String>,
     pub human: String,
 }
@@ -148,6 +160,28 @@ impl ScenarioOutcome {
     /// Convergence is a property of the *last* segment; earlier ones ended by rotating.
     pub fn converged_proven_at_end(&self) -> bool {
         self.segments.last().map(|s| s.converged_proven).unwrap_or(false)
+    }
+
+    /// What the data plane contributed, summed over every segment.
+    ///
+    /// `(injected, proved forwarded, proved dropped, not observed)`. A drop is only ever counted
+    /// from positive evidence — counters straddling the forward hook — so `proved dropped` is the
+    /// number that distinguishes a scenario that demonstrated the kill-switch from one that
+    /// merely never saw the packet.
+    pub fn flows(&self) -> (u64, u64, u64, u64) {
+        self.segments.iter().fold((0, 0, 0, 0), |a, s| {
+            (
+                a.0 + s.flows_injected,
+                a.1 + s.flows_proved_forwarded,
+                a.2 + s.flows_proved_dropped,
+                a.3 + s.flows_not_observed,
+            )
+        })
+    }
+
+    /// Whether any segment's evidence can speak for the data plane.
+    pub fn saw_packets(&self) -> bool {
+        self.segments.iter().any(|s| s.coverage == Coverage::DataPlane)
     }
 
     pub fn violated(&self, id: InvariantId) -> bool {

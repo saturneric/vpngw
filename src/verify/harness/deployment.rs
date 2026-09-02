@@ -202,6 +202,65 @@ pub fn scenario_config(base: &std::path::Path, keys: &Keys) -> Result<Config> {
     Ok(cfg)
 }
 
+/// Wait until the client's tunnel has actually handshaked, nudging it along.
+///
+/// `build_underlay` configures the client end of the tunnel *before* the controller has created
+/// `wg0`, because creating `wg0` is the controller's job and watching it do so is half the point
+/// of this tier. So the client's first handshake initiation arrives at a port nothing is
+/// listening on yet, and WireGuard then backs off for `REKEY_TIMEOUT` (5 s) before trying again.
+/// Every scenario finishes well inside that window.
+///
+/// The failure that produces is invisible to every control-plane assertion: the gateway
+/// converges, `wg show` reports a structurally perfect peer with the right key and the right
+/// allowed-ips, and the only symptom is that no packet ever arrives — each probe dies in the
+/// client's own encryption queue with `0 B received, 148 B sent`, one unanswered handshake
+/// initiation. `INV-NO-FAILOPEN` then reports `0 checked, 1 undecided` and the run is
+/// `Inconclusive`, which is the fail-safe behaving correctly and says nothing about the gateway.
+/// E1 never had the problem because its `wg0` is a veth with no handshake to miss.
+///
+/// The warm-up packet is addressed to the gateway itself on a port nothing serves, so it is
+/// invisible to every observer this harness installs: the egress counters match on an `oifname`
+/// of the uplink or a tunnel, and the resolver counter needs port 53. This is neither, so it
+/// perturbs no counter that any invariant reads.
+///
+/// Returns whether the tunnel came up. A tunnel that never handshakes is an availability
+/// failure of the *harness*, not of the gateway, and the caller says so — turning it into an
+/// error here would report a broken fixture as a broken daemon.
+pub fn await_client_tunnel(
+    plan: &PolicyPlan,
+    exe: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Result<bool> {
+    let iface = format!("{}c", plan.device.iface);
+    let gw = gateway_ip(plan);
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if client_handshaked(&iface)? {
+            return Ok(true);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        // Give WireGuard a reason to (re)try: it initiates a handshake when it has something to
+        // send, not on a timer of its own.
+        let _ = sh(&format!(
+            "ip netns exec {NS_CLIENT} {} send --to {gw}:9 --payload tunnel-warmup",
+            exe.display()
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+/// Whether the client tunnel has ever completed a handshake.
+///
+/// `wg show <dev> latest-handshakes` prints `<public key>\t<unix seconds>`, and zero means never.
+/// The key is base64 and cannot parse as a number, so scanning for a non-zero integer reads the
+/// timestamp column without splitting on a tab that may or may not survive the shell.
+fn client_handshaked(iface: &str) -> Result<bool> {
+    let out = sh(&format!("ip netns exec {NS_CLIENT} wg show {iface} latest-handshakes"))?;
+    Ok(out.split_whitespace().filter_map(|f| f.parse::<u64>().ok()).any(|t| t > 0))
+}
+
 /// The client peer the controller should install on `wg0`.
 pub fn client_peer(keys: &Keys) -> crate::wg::Peer {
     crate::wg::Peer {
@@ -710,6 +769,15 @@ fn run_traffic(
     // anything, and it is the tier whose bugs have all been misreadings.
     if let Err(e) = corroborate(writer, sink, plan, "converged") {
         tracing::warn!(error = %e, "could not corroborate the converged gateway");
+    }
+
+    // Nothing can be observed through a tunnel that never came up, and the client's first
+    // handshake attempt raced the creation of `wg0`. See `await_client_tunnel`.
+    if !await_client_tunnel(plan, &opts.exe, std::time::Duration::from_secs(15))? {
+        tracing::warn!(
+            "the client tunnel never completed a handshake; probes cannot arrive and every \
+             flow will be recorded as unobserved"
+        );
     }
 
     super::runner::inject_probes(opts.exe.clone(), plan, intent, sink, writer, &topo)

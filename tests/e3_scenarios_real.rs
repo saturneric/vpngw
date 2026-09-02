@@ -76,12 +76,21 @@ fn scenarios_hold_over_a_real_kernel() {
                 // Say what ran and what it concluded. A tier that prints only "ok" makes a
                 // scenario that quietly stopped exercising anything indistinguishable from one
                 // that still proves its property.
+                // Coverage, not just the verdict. A scenario that probes can report `Pass`
+                // having observed no packet at all, and for a long while K did exactly that:
+                // the client tunnel raced the creation of `wg0`, never handshaked, and every
+                // flow was silently lost in the client's own encryption queue while the
+                // gateway converged perfectly. Printing the flow counts is what makes that
+                // visible from the log instead of from a forensic dig through the bundle.
+                let (injected, fwd, dropped, unseen) = out.flows();
                 println!(
-                    "E3r {:<34} {:?}  segments={} converged_at_end={}",
+                    "E3r {:<34} {:?}  segments={} converged_at_end={} \
+                     flows={injected} fwd={fwd} dropped={dropped} unseen={unseen} dataplane={}",
                     s.name,
                     out.outcome(),
                     out.segments.len(),
-                    out.converged_proven_at_end()
+                    out.converged_proven_at_end(),
+                    out.saw_packets(),
                 );
                 if out.outcome() != vpngw_evidence::report::Outcome::Pass {
                     for seg in &out.segments {
