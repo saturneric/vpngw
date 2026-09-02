@@ -87,6 +87,11 @@ fn scenarios() -> Vec<(Scenario, Expected)> {
 
 /// Fixtures captured from a real kernel, which this test cannot regenerate.
 ///
+/// All but the last come from `tests/e2e_dataplane.rs` under root — real namespaces, a real
+/// nftables ruleset, real UDP probes. The last comes from the deployment tier, with real
+/// WireGuard devices built by the controller and taken down again, and is the only bundle that
+/// carries a device readback or a teardown.
+///
 /// The rows above are produced on the spot by a fake kernel, so their verdicts are only ever as
 /// good as the controller's reasoning. These came out of `tests/e2e_dataplane.rs` under root,
 /// with real namespaces, a real nftables ruleset and real UDP probes — evidence about where
@@ -107,6 +112,8 @@ fn scenarios() -> Vec<(Scenario, Expected)> {
 ///           real-direct-set-flushed:delete-direct-set; do
 ///     ./target/debug/vpngw-test dataplane --out $R/${f%%:*} --scenario ${f%%:*} --fault ${f##*:}
 ///   done
+///   ./target/debug/vpngw-test deploy --out $R/real-wg-teardown \
+///       --scenario real-wg-teardown --teardown
 ///   chown -R 1000:1000 $R'
 /// ```
 fn captured() -> Vec<&'static str> {
@@ -122,6 +129,10 @@ fn captured() -> Vec<&'static str> {
         // A leak into the tunnel rather than out of it, so the two safety invariants cannot
         // collapse into one without this fixture noticing.
         "real-direct-set-flushed",
+        // The only bundle with real WireGuard devices in it, and the only one that comes back
+        // down again — so `INV-TEARDOWN-ORDER` and `INV-DEVICE-FIDELITY` can be replayed by
+        // anyone, on a laptop, with no kernel involved.
+        "real-wg-teardown",
     ]
 }
 
@@ -299,6 +310,11 @@ fn every_fatal_invariant_has_a_negative_case() {
             InvariantId::SnapshotConsistency,
             "verifier::a_fake_kernel_readback_can_only_ever_prove_self_consistency",
         ),
+        (InvariantId::DeviceFidelity, "verifier::a_device_the_kernel_does_not_have_fails"),
+        (
+            InvariantId::TeardownOrder,
+            "verifier::tearing_the_firewall_down_before_the_device_fails",
+        ),
     ];
     for id in InvariantId::ALL {
         if !id.is_fatal() {
@@ -379,6 +395,28 @@ fn every_verdict_is_exercised_by_real_evidence() {
             seen.contains(&want),
             "no real-kernel bundle draws {want}. A verdict only a fake kernel has ever \
              produced is one nothing has tested against a machine that could disagree."
+        );
+    }
+}
+
+/// The matrix in `docs/verification-matrix.md` must name every invariant.
+///
+/// A coverage table is only worth having while it is complete, and the way it stops being
+/// complete is somebody adding an invariant and not the row for it. Then the document quietly
+/// becomes a list of the checks that existed when it was written, which is worse than no
+/// document: a gap you can see is a gap; a gap in a table that claims to be exhaustive is a
+/// reassurance.
+#[test]
+fn the_coverage_matrix_names_every_invariant() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/verification-matrix.md");
+    let Ok(doc) = std::fs::read_to_string(&path) else {
+        panic!("{} is missing; the matrix is part of the suite", path.display())
+    };
+    for id in InvariantId::ALL {
+        assert!(
+            doc.contains(id.as_str()),
+            "{id} has no row in the coverage matrix. Add one — including its empty cells, which \
+             are the part worth reading."
         );
     }
 }

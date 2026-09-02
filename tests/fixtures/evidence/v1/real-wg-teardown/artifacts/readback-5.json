@@ -1,0 +1,15 @@
+{
+  "rules": [],
+  "routes": [
+    {
+      "table": 536870912,
+      "oif": "wgvpn0",
+      "family": "v4"
+    },
+    {
+      "table": 536870912,
+      "oif": "wgvpn0",
+      "family": "v6"
+    }
+  ]
+}

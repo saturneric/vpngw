@@ -19,7 +19,7 @@ use std::path::PathBuf;
 
 use tempfile::TempDir;
 use tier::{Skip, Tier};
-use vpngw::verify::harness::deployment::{self, Options};
+use vpngw::verify::harness::deployment::{self, Damage, Options};
 use vpngw::verify::harness::topology;
 use vpngw_evidence::invariant::InvariantId;
 use vpngw_evidence::invariants::verify_bundle;
@@ -63,6 +63,10 @@ fn probe() -> Result<(), Skip> {
 }
 
 fn run(scenario: &str) -> (TempDir, PathBuf) {
+    run_with(scenario, None, false)
+}
+
+fn run_with(scenario: &str, damage: Option<Damage>, teardown: bool) -> (TempDir, PathBuf) {
     let dir = TempDir::new().expect("tempdir");
     let out = dir.path().join("bundle");
     deployment::run(Options {
@@ -71,6 +75,8 @@ fn run(scenario: &str) -> (TempDir, PathBuf) {
         scenario: scenario.to_string(),
         seed: 42,
         exe: helper_binary(),
+        damage,
+        teardown,
     })
     .expect("the run should produce a bundle even if the controller struggled");
     (dir, out)
@@ -176,6 +182,143 @@ fn the_cold_start_ordering_puts_the_firewall_in_before_the_device_exists() {
 
     let report = verify_bundle(&out);
     assert_eq!(report.outcome, Outcome::Pass, "{}", report.human());
+}
+
+/// The controller's account of the WireGuard devices, checked against `wg` itself.
+///
+/// This tier's two known bugs were both misreadings: a private key compared in a representation
+/// the kernel is free to change, and a zero pre-shared key not normalised to "absent". Each made
+/// the controller see drift that was not there. Neither is visible from inside a snapshot the
+/// same code produced, which is why the comparison has to come from a different tool.
+#[test]
+#[ignore = "needs root, nft and the wireguard module; run via scripts/test-kernel.sh"]
+fn the_controllers_account_of_the_devices_matches_wg_itself() {
+    require_tier!(Tier::E2eEvidence, probe);
+    let (_d, out) = run("device-fidelity");
+    let report = verify_bundle(&out);
+
+    assert_eq!(report.outcome, Outcome::Pass, "{}", report.human());
+    let e = report
+        .invariants
+        .iter()
+        .find(|e| e.invariant == InvariantId::DeviceFidelity)
+        .expect("evaluated");
+    assert_eq!(e.status, Status::Holds, "{}", report.human());
+    assert!(
+        e.checked > 0,
+        "no independent read of the devices corroborated a snapshot, so the invariant that \
+         catches a misreading has still never seen one:\n{}",
+        report.human()
+    );
+}
+
+/// And no key reaches the bundle, however much `wg show dump` prints.
+///
+/// The readback's source line contains the device's private key and every peer's pre-shared
+/// key. They are reduced to booleans in the parser, before a record exists to hold them — but
+/// bundles are committed, so the bytes on disk are what gets checked rather than the types.
+#[test]
+#[ignore = "needs root, nft and the wireguard module; run via scripts/test-kernel.sh"]
+fn a_device_readback_carries_no_key_material() {
+    require_tier!(Tier::E2eEvidence, probe);
+    let (_d, out) = run("device-redaction");
+
+    let mut checked = 0usize;
+    for entry in std::fs::read_dir(out.join("artifacts")).expect("artifacts") {
+        let path = entry.expect("entry").path();
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        if !text.contains("private_key_present") {
+            continue;
+        }
+        checked += 1;
+        // The two secret-bearing names, which in this document are booleans and nothing else.
+        // Public keys are deliberately not flagged: they identify a peer and are not secret,
+        // and a check that could not tell them apart would be one nobody could act on.
+        for line in text.lines() {
+            for field in ["private_key_present", "preshared_key"] {
+                if !line.contains(field) {
+                    continue;
+                }
+                let value =
+                    line.split(':').nth(1).unwrap_or("").trim().trim_matches(|c: char| {
+                        c == '"' || c == ',' || c.is_whitespace()
+                    });
+                assert!(
+                    value == "true" || value == "false",
+                    "{}: `{field}` is {value:?}, not a boolean — a key reached the bundle",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert!(checked > 0, "no device readback was found, so this proved nothing");
+}
+
+/// Damage a converged gateway and watch the controller put it back.
+///
+/// A cold boot exercises building; this exercises *noticing*, which is a different code path and
+/// the one where both of this tier's known bugs lived. The device is deleted with `ip` and the
+/// peer with `wg`, from outside the controller — a repair driven by the same code that caused
+/// the change would prove nothing.
+#[test]
+#[ignore = "needs root, nft and the wireguard module; run via scripts/test-kernel.sh"]
+fn drift_in_the_real_devices_is_noticed_and_repaired() {
+    require_tier!(Tier::E2eEvidence, probe);
+    for damage in [Damage::Device, Damage::Upstream, Damage::Peer, Damage::Endpoint] {
+        let (_d, out) = run_with(&format!("repair-{damage:?}"), Some(damage), false);
+        let report = verify_bundle(&out);
+
+        assert_eq!(report.outcome, Outcome::Pass, "{damage:?}:\n{}", report.human());
+        assert!(
+            report.summary.converged_proven_at_end,
+            "{damage:?}: the repair has to end converged, not merely attempted:\n{}",
+            report.human()
+        );
+        // And the account of what was repaired matches what `wg` says is there now.
+        let e = report
+            .invariants
+            .iter()
+            .find(|e| e.invariant == InvariantId::DeviceFidelity)
+            .expect("evaluated");
+        assert_eq!(e.status, Status::Holds, "{damage:?}:\n{}", report.human());
+    }
+}
+
+/// Coming down in the order that never opens a window.
+///
+/// The mirror of the cold-start fix. `wg0` goes first, so nothing can enter while the
+/// kill-switch and the policy rules are removed behind it — and the ordering is *observed* in
+/// the write record rather than asserted about the source.
+#[test]
+#[ignore = "needs root, nft and the wireguard module; run via scripts/test-kernel.sh"]
+fn teardown_removes_the_client_interface_before_what_protects_it() {
+    require_tier!(Tier::E2eEvidence, probe);
+    let (_d, out) = run_with("teardown", None, true);
+    let report = verify_bundle(&out);
+
+    assert_eq!(report.outcome, Outcome::Pass, "{}", report.human());
+    let e = report
+        .invariants
+        .iter()
+        .find(|e| e.invariant == InvariantId::TeardownOrder)
+        .expect("evaluated");
+    assert_eq!(e.status, Status::Holds, "{}", report.human());
+    assert!(
+        e.checked > 0,
+        "no teardown was recorded, so the ordering that closes the window on the way down has \
+         still never been observed:\n{}",
+        report.human()
+    );
+
+    // And it really came down: the interface is gone from the kernel, not just from the record.
+    let left = std::process::Command::new("sh")
+        .args(["-c", "ip -n vpngw-e2e-gw link show wg0 2>/dev/null"])
+        .output()
+        .expect("shell");
+    assert!(
+        !left.status.success(),
+        "wg0 is still there after teardown, so the record describes something that did not happen"
+    );
 }
 
 #[test]

@@ -1,0 +1,9 @@
+{
+  "outcome": "pass",
+  "violated": [],
+  "inconclusive": [],
+  "phase": "converged",
+  "converged": true,
+  "coverage": "control_plane_only",
+  "why": "A real WireGuard deployment built from nothing and then taken down again, on a real kernel. The only bundle that carries a device readback or a teardown, and the only replayable proof of two invariants. INV-TEARDOWN-ORDER: the client interface goes away before the kill-switch and the policy rules behind it, observed in the write record rather than asserted about the source. INV-DEVICE-FIDELITY: the controller's account of the devices, checked against `wg show dump` rather than against itself, once while they exist and once after. Capturing it found two bugs \u2014 a clean teardown used to read as tampering, which every recorded shutdown would have reported, and a harness teardown running in the wrong namespace, which the ordering invariant caught because protection was removed with no device removal before it."
+}

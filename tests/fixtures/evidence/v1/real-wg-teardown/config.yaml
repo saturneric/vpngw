@@ -1,0 +1,61 @@
+server:
+  wg:
+    interface: wg0
+    address: 10.8.0.0/24
+    address6: fd00:8::/64
+    listen_port: 51820
+    private_key: <redacted>
+    public_endpoint: vpn.example.com
+    mtu: null
+upstreams:
+- name: airvpn
+  interface: wgvpn0
+  private_key: <redacted>
+  peer_public_key: oMMQ4b9INWpvYsTOqNUHq/B1rJKsKpczKenzDj1SlEE=
+  preshared_key: null
+  endpoint: 192.168.2.2:51821
+  address: 10.16.1.1/32
+  address6: fd00:8::1/128
+  persistent_keepalive: 25
+  mtu: null
+routing:
+  default: airvpn
+  rules:
+  - to: direct
+    cidrs:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - fc00::/7
+    domains: []
+    domain_keywords: []
+    domain_regexes: []
+    rule_sets: []
+  - to: direct
+    cidrs: []
+    domains:
+    - github.com
+    - githubusercontent.com
+    - githubassets.com
+    - github.io
+    - crates.io
+    - deb.debian.org
+    - debian.org
+    - files.pythonhosted.org
+    domain_keywords: []
+    domain_regexes: []
+    rule_sets: []
+  uplink: eth0
+  steer_ttl_secs: 7200
+dns:
+  port: 53
+  upstreams:
+  - https://base.dns.mullvad.net/dns-query
+  - https://dns10.quad9.net/dns-query
+  - https://cloudflare-dns.com/dns-query
+ui:
+  listen: 0.0.0.0:51821
+  token: auto
+performance:
+  mss_clamp: true
+state_dir: /var/lib/vpngw

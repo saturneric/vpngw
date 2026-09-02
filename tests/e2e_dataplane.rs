@@ -105,6 +105,30 @@ fn a_healthy_gateway_routes_every_probe_where_the_configuration_says() {
     assert!(fidelity.checked > 0, "no readback corroborated a snapshot:\n{}", report.human());
 }
 
+/// The two invariants that only a real conntrack can exercise.
+///
+/// Both were previously checkable against hand-built evidence and nothing else, which makes them
+/// statements about a data structure rather than about a gateway. Here a real flow arrives
+/// carrying a mark no egress owns, and a real established flow keeps its egress after the policy
+/// underneath it changes — and both hold rather than being not-applicable.
+#[test]
+#[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
+fn conntrack_marks_are_honoured_and_unrecognised_ones_are_not() {
+    require_tier!(Tier::E2eDataplane, probe);
+    let (_d, report) = run("conntrack", None, false);
+
+    assert_eq!(report.outcome, Outcome::Pass, "{}", report.human());
+    for id in [InvariantId::CtPin, InvariantId::StaleMark] {
+        let e = report.invariants.iter().find(|e| e.invariant == id).expect("evaluated");
+        assert_eq!(e.status, Status::Holds, "{id}:\n{}", report.human());
+        assert!(
+            e.checked > 0,
+            "{id} has still never seen a packet, so nothing has tested it against a kernel:\n{}",
+            report.human()
+        );
+    }
+}
+
 #[test]
 #[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
 fn a_deliberate_leak_is_caught_by_the_safety_invariants() {
@@ -391,6 +415,56 @@ fn no_fault_can_change_the_gateway_without_being_noticed() {
             report.human()
         );
     }
+}
+
+/// A misconfigured host is told which line to change, and nothing is programmed.
+///
+/// The distinction that matters to whoever is on call at the time: `ip_forward=0` is not a
+/// kernel that cannot forward, it is a host that has been told not to. Reporting it as a
+/// platform limit sends somebody looking for a kernel option that is already there — and
+/// starting anyway would build half a gateway before discovering the problem.
+#[test]
+#[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
+fn a_host_that_is_not_set_up_is_refused_with_the_fix_rather_than_a_shrug() {
+    require_tier!(Tier::E2eDataplane, probe);
+    let ns = "vpngw-doctor";
+    let sh = |s: &str| {
+        std::process::Command::new("sh").args(["-c", s]).output().expect("shell")
+    };
+    let _ = sh(&format!("ip netns del {ns} 2>/dev/null"));
+    assert!(sh(&format!("ip netns add {ns}")).status.success(), "namespace");
+
+    let daemon = helper_binary().parent().expect("target dir").join("vpngw");
+    if !daemon.exists() {
+        let _ = sh(&format!("ip netns del {ns}"));
+        eprintln!("skipping: the daemon binary is not built");
+        return;
+    }
+    let cfg = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.example.yaml");
+    let doctor = format!("ip netns exec {ns} {} --config {} --doctor", daemon.display(), cfg.display());
+
+    // A fresh namespace has forwarding off, which is exactly the case under test.
+    let out = sh(&doctor);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(out.status.code(), Some(5), "a settable sysctl must exit 5, not 4:\n{text}");
+    assert!(text.contains("ip_forward"), "{text}");
+    assert!(text.contains("sysctls:"), "the report must say what to change:\n{text}");
+    assert!(
+        !text.contains("UNSUPPORTED (this platform cannot):\n  net.ipv4"),
+        "a settable sysctl must never be filed as a platform limit:\n{text}"
+    );
+
+    // Set it, and the same machine is fine.
+    sh(&format!("ip netns exec {ns} sysctl -qw net.ipv4.ip_forward=1"));
+    sh(&format!("ip netns exec {ns} sysctl -qw net.ipv6.conf.all.forwarding=1"));
+    let out = sh(&doctor);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "after the one change it names, it must be satisfied:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = sh(&format!("ip netns del {ns}"));
 }
 
 #[test]

@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "run_id": "6fd3bf207ab32ed74628617d68595df4",
+  "scenario_id": "real-wg-teardown",
+  "seed": 42,
+  "source": {
+    "source": "real_kernel",
+    "kernel_release": "6.18.40-eric-vanilla-c+",
+    "netns": "vpngw-e2e-gw"
+  },
+  "software": {
+    "version": "0.1.0",
+    "git_sha": "unknown"
+  },
+  "harness_rev": "e2-deployment",
+  "host": {
+    "kernel": "6.18.40-eric-vanilla-c+",
+    "hostname": "b45d5029c52b"
+  },
+  "started_wall": {
+    "unix_secs": 1788352448,
+    "nanos": 449999418
+  },
+  "finished_wall": {
+    "unix_secs": 1788352452,
+    "nanos": 799582624
+  },
+  "config_sha256": "sha256:b55ee97312fa2aa818e8a3d15c38668616fe30fdd59974f9f911026ab8ae52d3",
+  "plan_hash": "sha256:9192b08534490fc869a10c086a81c89c8ad3fda57ff45e852facd4a01ddb0db9",
+  "events": {
+    "count": 87,
+    "last_seq": 86,
+    "sha256": "sha256:f294493f72b1d2479d02825b95adb4d60394ea3a2e6b1e6b986196b71a164515"
+  },
+  "artifacts": [
+    {
+      "path": "capabilities.json",
+      "sha256": "sha256:d138135752f26446029120f65005e120e61d6e50263a2567c67ce81bfe6efb17"
+    },
+    {
+      "path": "config.yaml",
+      "sha256": "sha256:b55ee97312fa2aa818e8a3d15c38668616fe30fdd59974f9f911026ab8ae52d3"
+    },
+    {
+      "path": "scenario.json",
+      "sha256": "sha256:8f840dbedfc9c1d1343546d71ad6890eac83c601351dbec63adf6c8bcb6b22c6"
+    },
+    {
+      "path": "policy-plan.json",
+      "sha256": "sha256:2b4004bfbb26a4afa5a605ff3b87276617928404cfbbc6ed2b100c9918cb4a38"
+    },
+    {
+      "path": "snapshots/kernel-000001.json",
+      "sha256": "sha256:630a85813ce23b8e0a7fef3a4eeb4e22e21668a11dbeae5b412cc2dad611b6cd"
+    },
+    {
+      "path": "snapshots/kernel-000002.json",
+      "sha256": "sha256:f67317132d4c7f49d6deafc876e4831bf171cc5e1b3d02f775fb7dd6b4b723eb"
+    },
+    {
+      "path": "snapshots/kernel-000003.json",
+      "sha256": "sha256:0a1663dc1023a9d36ab4ffff196cb59007cb8d316421c04290aa738ef972b902"
+    },
+    {
+      "path": "snapshots/kernel-000004.json",
+      "sha256": "sha256:622215221cca58fe54849ea2e43d43e69f9200fc82c9c8dc7ca7ea0c9a0dc6d4"
+    },
+    {
+      "path": "artifacts/readback-4.json",
+      "sha256": "sha256:cb0ab99283a1b146da2768182840b0bffbd69e5c5cf3893079b0b7f28c0706f0"
+    },
+    {
+      "path": "artifacts/wg-4.json",
+      "sha256": "sha256:a0b94040851d94190daeebd9f9f3555d91d52e696f1e8dcfbbe6efea2ea6a682"
+    },
+    {
+      "path": "snapshots/kernel-000005.json",
+      "sha256": "sha256:a1a8bade1f0ea280311c3a3ff613aaca00ab08b2e31d25c0f5563249ab1891cf"
+    },
+    {
+      "path": "artifacts/readback-5.json",
+      "sha256": "sha256:ff659acfe45b69d85c6d05e6bf58cd6264880f4c70c995760127e6cb4714afd3"
+    },
+    {
+      "path": "artifacts/wg-5.json",
+      "sha256": "sha256:1b5325d1834f4aa5266130c2f8f26e6246610147abec3b7d2f507f634fa1c556"
+    }
+  ],
+  "status": {
+    "status": "complete"
+  }
+}

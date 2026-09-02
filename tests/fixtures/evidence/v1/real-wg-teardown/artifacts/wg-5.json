@@ -1,0 +1,21 @@
+{
+  "devices": [
+    {
+      "name": "wgvpn0",
+      "listen_port": 52254,
+      "public_key": "tJJkT0j3PjqaXsN4bQv1FlRZBxycln3EK83bab/ntHQ=",
+      "private_key_present": true,
+      "peers": [
+        {
+          "public_key": "oMMQ4b9INWpvYsTOqNUHq/B1rJKsKpczKenzDj1SlEE=",
+          "endpoint": "192.168.2.2:51821",
+          "allowed_ips": [
+            "0.0.0.0/0",
+            "::/0"
+          ],
+          "preshared_key": false
+        }
+      ]
+    }
+  ]
+}

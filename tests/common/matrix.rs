@@ -38,7 +38,8 @@ use vpngw_evidence::reader::LoadedRun;
 use vpngw_evidence::records::PlanRecord;
 use vpngw_evidence::report::{Outcome, Status, VerificationReport};
 use vpngw_evidence::schema::{
-    BuildInfo, Event, EvidenceSource, HostInfo, Origin, Phase, ReadbackRecorded, RunOutcome,
+    BuildInfo, Event, EvidenceSource, FaultInjected, FaultRecovered, HostInfo, Origin, Phase,
+    ReadbackRecorded, RunOutcome,
 };
 use vpngw_evidence::sink::{ArtifactRef, PlanRef, SinkResult, SnapshotRequest, TraceSink};
 use vpngw_evidence::testing::PoisonAfter;
@@ -51,6 +52,7 @@ use vpngw_evidence::schema::SnapshotPurpose;
 use super::fake_kernel::{Behaviour, Damage, FakeKernel, FaultPoint, InitialState};
 use super::{example, peer, plan_for, plan_with_peers, two_upstream};
 use vpngw::controller::diff::Subsystem;
+use vpngw::controller::state::Phase::Converged;
 use vpngw::net::plan::Family;
 
 /// Records an independent-looking read beside every observation.
@@ -177,16 +179,32 @@ pub struct Expect {
     pub extra: Option<fn(&LoadedRun, &VerificationReport)>,
 }
 
-/// What happens after the initial reconcile, for rows that need more than a cold start.
+/// What happens after the initial reconcile.
 ///
-/// A minimal vocabulary on purpose: enough for "the desired state changed while the kernel was
-/// still catching up", which is the case a single startup pass structurally cannot reach.
+/// Deliberately small, and deliberately *sequential*: the cases a single startup pass cannot
+/// reach are all about order — something breaking while the controller is still catching up,
+/// a new desired state arriving before the last one converged, the same subsystem failing and
+/// recovering repeatedly. A step happens because the scenario said so, at a known point, so
+/// none of it depends on a timer and a failure is reproducible from the list alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     /// Hand the controller a different desired state.
     PlanChange(PlanChoice),
     /// Run one pass and wait for it to publish.
     Tick,
+    /// Run passes until the controller says it has converged, or give up.
+    TickUntilConverged { max: u32 },
+    /// Break something and say so, naming the subsystems the damage belongs to.
+    ///
+    /// A declared fault accounts for the state it wrecked. Without that, every deliberate break
+    /// would also trip `INV-NO-UNTRACED-MUTATION` and a scenario could never show which
+    /// invariant it actually proves.
+    Fault(&'static str, Vec<Damage>),
+    /// The damage is repaired and the fault is over.
+    RecoverFault,
+    /// Break something and tell nobody. The case that, by construction, leaves no trace in the
+    /// event stream and can only be caught by comparing observations.
+    Damage(Vec<Damage>),
 }
 
 pub struct Scenario {
@@ -282,6 +300,8 @@ pub async fn run_case(
         None => writer.clone(),
     };
     let sink: Arc<dyn TraceSink> = Arc::new(CorroboratingSink::new(base, kernel.clone()));
+    let steps_sink = sink.clone();
+    let steps_kernel = kernel.clone();
 
     let build: controller::PlanBuilder = {
         let plan = plan.clone();
@@ -304,6 +324,7 @@ pub async fn run_case(
                 // Steps are driven, never waited for: a pass happens because a step said so, at
                 // a known point, so nothing here depends on the resync timer.
                 let mut generation = 1u64;
+                let mut active: Option<FaultId> = None;
                 for step in steps {
                     match step {
                         Step::PlanChange(next_choice) => {
@@ -313,6 +334,53 @@ pub async fn run_case(
                         }
                         Step::Tick => {
                             let _ = handle.tick(Duration::from_secs(5)).await;
+                        }
+                        Step::TickUntilConverged { max } => {
+                            // Bounded, and the bound is the point: a scenario that ticked until
+                            // it converged would hang rather than fail on a controller that
+                            // never does, and the assertions afterwards are what decide whether
+                            // giving up here was acceptable.
+                            for _ in 0..*max {
+                                match handle.tick(Duration::from_secs(5)).await {
+                                    Ok(s) if s.phase == Converged => break,
+                                    Ok(_) => continue,
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        Step::Fault(name, damage) => {
+                            let id = steps_sink.alloc_fault();
+                            let subsystems: Vec<ActorKind> =
+                                damage.iter().map(|d| d.subsystem()).collect();
+                            let _ = steps_sink.emit(
+                                Origin::TestHarness,
+                                Some(generation),
+                                Event::FaultInjected(FaultInjected {
+                                    fault_id: id,
+                                    name: (*name).to_string(),
+                                    detail: format!("{damage:?}"),
+                                    subsystems,
+                                    expect: Vec::new(),
+                                }),
+                            );
+                            for d in damage {
+                                steps_kernel.apply_damage(d);
+                            }
+                            active = Some(id);
+                        }
+                        Step::RecoverFault => {
+                            if let Some(id) = active.take() {
+                                let _ = steps_sink.emit(
+                                    Origin::TestHarness,
+                                    Some(generation),
+                                    Event::FaultRecovered(FaultRecovered { fault_id: id }),
+                                );
+                            }
+                        }
+                        Step::Damage(damage) => {
+                            for d in damage {
+                                steps_kernel.apply_damage(d);
+                            }
                         }
                     }
                 }
