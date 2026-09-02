@@ -543,23 +543,42 @@ fn rule_objects(fw: &FirewallSpec) -> Vec<NfObject<'static>> {
         objs.push(add(NfListObject::Rule(rule("mssclamp", clamp_mss()))));
     }
 
-    // Kill-switch — client traffic must never reach the uplink unless it is direct. Matched on
-    // the packet mark, not destination-set membership: premark (prio -150) has already settled
-    // or restored `meta mark` before this forward hook (prio 0), so a pinned-direct flow
-    // carries the direct mark even after its `ddns` element expires; a set-membership check
-    // would wrongly drop it. Fail-closed holds either way: an undecided or upstream-marked
-    // flow that somehow reaches the uplink is dropped. Family-agnostic, since `meta mark` is
+    // Kill-switch — client traffic that is not direct-authorized must not leave by anything
+    // that is not an authorized managed attachment.
+    //
+    // Scoped by *exclusion*, not by naming the uplink. `Direct` egress is `table main`, which
+    // the daemon does not own, so `main` can route a client packet out a link this rule has
+    // never heard of: a LAN bridge, a VLAN, a second WAN, a management interface, a bond added
+    // later. Keying on `oifname == uplink` examined exactly one of those and let the rest
+    // through — a fail-open hole. Excluding the managed attachments instead means a new
+    // interface is protected by default rather than by having been enumerated.
+    //
+    // `wg` is exempt because client<->client hairpin forwarding is not an egress at all;
+    // without it this rule would silently break peer-to-peer traffic.
+    //
+    // Matched on the packet mark, not destination-set membership: premark (prio -150) has
+    // already settled or restored `meta mark` before this forward hook (prio 0), so a
+    // pinned-direct flow carries the direct mark even after its `ddns` element expires; a
+    // set-membership check would wrongly drop it. Family-agnostic, since `meta mark` is
     // L3-independent, so one rule covers v4 and v6.
     if fw.killswitch {
-        objs.push(add(NfListObject::Rule(rule(
-            "killswitch",
-            vec![
-                iif(wg),
-                oif(&fw.uplink),
-                mark_match(fw.direct_mark, Operator::NEQ),
-                Statement::Drop(None),
-            ],
-        ))));
+        // Authorization, not NAT — see `FirewallSpec::managed_egress_interfaces`.
+        let mut exempt: Vec<String> = vec![wg.to_string()];
+        exempt.extend(fw.managed_egress_interfaces().iter().cloned());
+        exempt.sort();
+        exempt.dedup();
+
+        // `oifname != { }` is not valid nft. With no managed attachment to exempt, every
+        // non-direct client packet is unauthorized wherever it goes, which is the correct
+        // fail-closed reading.
+        let mut exprs = vec![iif(wg)];
+        if !exempt.is_empty() {
+            exprs.push(oif_not_in(&exempt));
+        }
+        exprs.push(mark_match(fw.direct_mark, Operator::NEQ));
+        exprs.push(Statement::Drop(None));
+
+        objs.push(add(NfListObject::Rule(rule("killswitch", exprs))));
     }
 
     objs
@@ -740,6 +759,26 @@ fn iif(name: &str) -> Statement<'static> {
 
 fn oif(name: &str) -> Statement<'static> {
     meta_match(MetaKey::Oifname, name, Operator::EQ)
+}
+
+/// `oifname != { a, b, ... }` — an anonymous set of interface *names*.
+///
+/// Deliberately `oifname` (a per-packet string compare) and not `oif` (which resolves a device
+/// to an ifindex at rule *load* time and fails with ENOENT if it is absent). The executor
+/// installs the firewall before creating `wg0` and the tunnels — that ordering is
+/// `INV-FIREWALL-FIRST` — so at install time none of these interfaces exist yet. An `oif`-based
+/// rule would make every cold boot fail.
+fn oif_not_in(names: &[String]) -> Statement<'static> {
+    Statement::Match(Match {
+        left: Expression::Named(NamedExpression::Meta(Meta { key: MetaKey::Oifname })),
+        right: Expression::Named(NamedExpression::Set(
+            names
+                .iter()
+                .map(|n| SetItem::Element(Expression::String(n.clone().into())))
+                .collect(),
+        )),
+        op: Operator::NEQ,
+    })
 }
 
 fn daddr_set(proto: &'static str, set: &str, op: Operator) -> Statement<'static> {
@@ -1034,6 +1073,67 @@ mod tests {
         assert!(tail.contains(&p.firewall.direct_mark.to_string()));
     }
 
+    /// The regression witness for the fail-open hole this rule used to have.
+    ///
+    /// The kill-switch was once `oifname "eth0"` — it examined exactly one interface, so client
+    /// traffic that `table main` routed out a LAN bridge, a VLAN or a second WAN was never
+    /// looked at. The rule must be scoped by *excluding* the authorized managed attachments,
+    /// never by naming the uplink, so an interface nobody enumerated is protected by default.
+    ///
+    /// Note the simulator cannot witness this: `sim` models `table main`'s egress as the
+    /// uplink, so the escape path does not exist in its world. The behavioural proof is at the
+    /// kernel tier; this pins the rendered shape so the narrowing cannot silently return.
+    #[test]
+    fn the_killswitch_is_scoped_by_exclusion_not_by_naming_the_uplink() {
+        let cfg = example();
+        let p = plan(&cfg);
+        let json = ruleset(&p.firewall);
+        let tail = &json[json.rfind("killswitch").expect("killswitch rule present")..];
+
+        // Negated match on the *name*, so an absent interface still loads (INV-FIREWALL-FIRST
+        // installs the firewall before any of these interfaces exist).
+        assert!(tail.contains("oifname"), "the kill-switch must match on oifname");
+        assert!(tail.contains("\"!=\""), "the kill-switch must scope by exclusion");
+
+        // Every managed attachment is exempt, and so is the client interface.
+        for t in p.firewall.managed_egress_interfaces() {
+            assert!(tail.contains(t.as_str()), "managed attachment {t} must be exempt");
+        }
+        assert!(tail.contains(p.firewall.wg.as_str()), "client<->client must stay exempt");
+
+        // The uplink must not appear: naming it is precisely the bug.
+        assert!(
+            !tail.contains(&format!("\"{}\"", p.firewall.uplink)),
+            "the kill-switch must not be scoped to the uplink by name; that is the fail-open \
+             hole it exists to close"
+        );
+    }
+
+    /// Authorization is not NAT. `masquerade` happens to contain the tunnels *and the uplink*;
+    /// deriving the exemption set from it would exempt the uplink and reopen the hole.
+    #[test]
+    fn the_killswitch_exemption_set_is_the_managed_attachments_not_the_masquerade_list() {
+        let cfg = two_upstream();
+        let p = plan(&cfg);
+        let fw = &p.firewall;
+
+        let expected: Vec<String> =
+            cfg.upstreams.iter().map(|u| u.interface.clone()).collect();
+        let mut expected_sorted = expected.clone();
+        expected_sorted.sort();
+
+        assert_eq!(fw.managed_egress_interfaces(), expected_sorted.as_slice());
+        assert!(
+            !fw.managed_egress_interfaces().contains(&fw.uplink),
+            "the uplink is not a managed attachment"
+        );
+        assert!(
+            fw.masquerade.contains(&fw.uplink),
+            "precondition: masquerade does contain the uplink, which is why it must not be \
+             used as the authorization set"
+        );
+    }
+
     #[test]
     fn killswitch_present_only_when_armed() {
         let armed = ruleset(&plan(&example()).firewall);
@@ -1141,3 +1241,4 @@ mod tests {
         );
     }
 }
+

@@ -104,7 +104,16 @@ pub struct FirewallSpec {
     /// Physical uplink; the kill-switch and the direct masquerade key off it.
     pub uplink: String,
     /// Interfaces to masquerade out of, in emission order (upstream tunnels, then uplink).
+    ///
+    /// NAT configuration, *not* authorization. Do not derive security decisions from this —
+    /// see [`FirewallSpec::managed_egress_interfaces`].
     pub masquerade: Vec<String>,
+    /// Every interface that is an authorized managed policy attachment, sorted.
+    ///
+    /// Sorted for the same reason `known_marks` is: `FirewallSpec` derives `PartialEq`/`Hash`
+    /// and feeds `fingerprint()`, so an order that varied with config order would make the plan
+    /// compare unequal to itself.
+    pub tunnels: Vec<String>,
     /// Port the resolver listens on; client port-53 traffic is redirected here.
     pub dns_port: u16,
     pub direct_mark: u32,
@@ -120,6 +129,20 @@ pub struct FirewallSpec {
     /// outside this set — an upstream removed by a refresh, or a mark from another tool — is
     /// re-classified instead of being routed to a table that may no longer exist.
     pub known_marks: Vec<u32>,
+}
+
+impl FirewallSpec {
+    /// Every interface that is an authorized managed policy attachment.
+    ///
+    /// The kill-switch drops client traffic leaving by anything that is not one of these and is
+    /// not the client interface itself. Deliberately *not* `masquerade`: NAT configuration and
+    /// security authorization are different concepts and will diverge — a managed target that
+    /// needs no masquerade, or an interface that needs masquerade but is not a policy target.
+    /// Routing the renderer through this seam is what keeps that divergence from silently
+    /// becoming a fail-open.
+    pub fn managed_egress_interfaces(&self) -> &[String] {
+        &self.tunnels
+    }
 }
 
 /// A default route in one of our per-egress tables.
@@ -351,10 +374,18 @@ impl PolicyPlan {
             .chain(std::iter::once(uplink.to_string()))
             .collect();
 
+        // Authorization, not NAT: the managed attachments the kill-switch must exempt. Sorted,
+        // so the plan compares equal to itself regardless of config order.
+        let mut tunnels: Vec<String> =
+            cfg.upstreams.iter().map(|u| u.interface.clone()).collect();
+        tunnels.sort();
+        tunnels.dedup();
+
         let firewall = FirewallSpec {
             wg: wg.clone(),
             uplink: uplink.to_string(),
             masquerade,
+            tunnels,
             dns_port: cfg.dns.port,
             direct_mark,
             killswitch: cfg.killswitch_armed(),

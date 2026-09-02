@@ -327,13 +327,21 @@ impl Simulator {
             (table == TABLE_MAIN).then(|| fw.uplink.clone())
         });
 
-        // Stage 5 — the forward hook. Client traffic bound for the uplink without the direct
-        // mark is dropped. Gated on the mark rather than set membership, so a conntrack-pinned
-        // direct flow survives its steering element expiring.
+        // Stage 5 — the forward hook. Client traffic without the direct mark is dropped unless
+        // it is leaving by an authorized managed attachment (or hairpinning back out `wg`).
+        // Gated on the mark rather than set membership, so a conntrack-pinned direct flow
+        // survives its steering element expiring.
+        //
+        // Note this makes stage 4's `TABLE_MAIN` guess benign. That stage guesses `oif =
+        // uplink` because the host's own default route is not in the plan; under the old
+        // uplink-only rule a wrong guess meant a wrong disposition, but whatever `main` really
+        // resolves to is by construction neither a managed attachment nor `wg`, so the
+        // disposition is the same either way.
+        let exempt = |o: &str| o == fw.wg || fw.managed_egress_interfaces().iter().any(|t| t == o);
         let disposition = if from_client
             && fw.killswitch
-            && oif.as_deref() == Some(fw.uplink.as_str())
             && mark != fw.direct_mark
+            && !oif.as_deref().is_some_and(exempt)
         {
             Disposition::Dropped
         } else {

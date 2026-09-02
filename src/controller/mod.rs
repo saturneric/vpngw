@@ -167,6 +167,14 @@ impl Handle {
 ///
 /// The controller owns the desired state, so it must be able to rebuild it; but it must not
 /// know about `Config` or the store. This closure is the seam.
+///
+/// **It may block, and the controller always calls it on a blocking thread.** The daemon's
+/// builder reads a rusqlite store behind a `tokio::sync::Mutex`, so it is synchronous work by
+/// nature; called inline from the event loop it did what `blocking_lock` inside a runtime
+/// always does — panicked, killing the loop for the life of the process while `/api/health`
+/// went on serving the last status the dead task published. The contract is therefore stated
+/// here and honoured at the one call site: a builder is free to block, and free to panic
+/// without taking reconciliation down with it.
 pub type PlanBuilder = Arc<dyn Fn(u64) -> Result<PolicyPlan> + Send + Sync>;
 
 struct Ctrl<K: Kernel> {
@@ -303,10 +311,18 @@ async fn run<K: Kernel>(
         match ev {
             Event::PlanChanged(p) => ctrl.set_plan(*p),
             Event::PeersChanged => {
-                let next = ctrl.plan.generation + 1;
-                match (ctrl.build_plan)(next) {
-                    Ok(p) => ctrl.set_plan(p),
-                    Err(e) => warn!(error = %e, "could not rebuild the plan after a peer change"),
+                // Off the runtime: the builder reads the store, and blocking a worker thread
+                // from inside the runtime is a panic, not a stall.
+                let (build, next) = (ctrl.build_plan.clone(), ctrl.plan.generation + 1);
+                match tokio::task::spawn_blocking(move || build(next)).await {
+                    Ok(Ok(p)) => ctrl.set_plan(p),
+                    Ok(Err(e)) => {
+                        warn!(error = %e, "could not rebuild the plan after a peer change")
+                    }
+                    // A panicking builder costs one generation, not the controller.
+                    Err(e) => {
+                        warn!(error = %e, "the plan builder panicked; desired state unchanged")
+                    }
                 }
             }
             Event::Periodic | Event::Manual => {}
