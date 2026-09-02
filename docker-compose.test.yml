@@ -28,11 +28,14 @@ services:
       CARGO_TERM_COLOR: always
     # `--offline` is not just an optimisation: without it, a crate missing from the image's
     # registry turns into ~25 DNS retries per crate before failing, burying the real cause.
+    # `--no-fail-fast` because cargo runs these binaries alphabetically and stops at the first
+    # one that fails, which would hide three tiers behind a single broken assertion.
     # The evidence tiers re-execute the `vpngw-test` binary inside namespaces to listen and to
     # send, so it has to exist before the tests that use it run.
     command: >
       sh -c "cargo build --offline --bin vpngw-test
-      && cargo test --offline --test kernel_routing --test kernel_packets
+      && cargo test --offline --no-fail-fast
+      --test kernel_routing --test kernel_packets
       --test e2e_dataplane --test e2e_evidence
       -- --include-ignored --test-threads=1"
 
