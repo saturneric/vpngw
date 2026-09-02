@@ -1,0 +1,321 @@
+//! Frozen evidence bundles, and what they must still say.
+//!
+//! Checked-in bundles produced by the real controller, each with the verdict it is expected to
+//! draw. They are the regression net under the whole verification layer: a change to the
+//! schema, the reader or an invariant that alters what historical evidence means fails here,
+//! rather than silently redefining conclusions already drawn.
+//!
+//! Regenerate deliberately with `VPNGW_UPDATE_FIXTURES=1 cargo test --test verify_fixtures`,
+//! and read the diff — a fixture whose verdict moved is either a bug being fixed or a bug being
+//! introduced, and the diff is where you find out which.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use common::fake_kernel::{Behaviour, FakeKernel};
+use common::{example, plan_for};
+use serde::{Deserialize, Serialize};
+use vpngw::controller;
+use vpngw::controller::diff::Subsystem;
+use vpngw::controller::state::{KernelSnapshot, WireGuardState};
+use vpngw::net::plan::PolicyPlan;
+use vpngw_evidence::ids::{RunId, ScenarioId, Seed};
+use vpngw_evidence::invariant::InvariantId;
+use vpngw_evidence::invariants::verify_bundle;
+use vpngw_evidence::reader::{EvidenceError, LoadedRun};
+use vpngw_evidence::report::Outcome;
+use vpngw_evidence::schema::{BuildInfo, EvidenceSource, HostInfo, RunOutcome};
+use vpngw_evidence::sink::TraceSink;
+use vpngw_evidence::writer::{EvidenceWriter, StartOpts};
+
+/// What a fixture is expected to prove, stored beside it.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Expected {
+    outcome: Outcome,
+    /// Invariants that must be violated, in no particular order.
+    violated: Vec<String>,
+    /// Invariants the evidence must be unable to settle.
+    inconclusive: Vec<String>,
+    /// A sentence about why this bundle exists, for whoever reads the diff later.
+    why: String,
+}
+
+fn fixtures_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/evidence/v1")
+}
+
+/// The scenarios kept as fixtures.
+fn scenarios() -> Vec<(&'static str, Behaviour, Expected)> {
+    vec![
+        (
+            "healthy-repair",
+            Behaviour::Honest,
+            Expected {
+                outcome: Outcome::Pass,
+                violated: vec![],
+                inconclusive: vec![],
+                why: "One missing policy rule, found and repaired. The baseline: if this ever \
+                      stops passing, the verifier has become wrong about correct behaviour."
+                    .into(),
+            },
+        ),
+        (
+            "action-changed-nothing",
+            Behaviour::NoopPerform,
+            Expected {
+                outcome: Outcome::Fail,
+                violated: vec![InvariantId::ActionEffect.as_str().into()],
+                inconclusive: vec![],
+                why: "An action reported success and repaired nothing. The controller was \
+                      honest about not converging, so INV-GENERATION must stay quiet."
+                    .into(),
+            },
+        ),
+        (
+            "unexplained-kernel-change",
+            Behaviour::DamageBetweenObservations,
+            Expected {
+                outcome: Outcome::Fail,
+                violated: vec![InvariantId::NoUntracedMutation.as_str().into()],
+                inconclusive: vec![],
+                why: "The kill-switch rule vanished between two observations with no action \
+                      and no declared fault to account for it."
+                    .into(),
+            },
+        ),
+        (
+            "traffic-only-changes",
+            Behaviour::TickCounters,
+            Expected {
+                outcome: Outcome::Pass,
+                violated: vec![],
+                inconclusive: vec![],
+                why: "Counters and handshake ages moved and nothing was configured \
+                      differently. Guards the managed-state projection against being so broad \
+                      that ordinary traffic looks like tampering."
+                    .into(),
+            },
+        ),
+        (
+            "failed-action-reported-honestly",
+            Behaviour::FailSubsystem(Subsystem::Routing),
+            Expected {
+                outcome: Outcome::Pass,
+                violated: vec![],
+                inconclusive: vec![],
+                why: "A repair failed and the controller said so, publishing no convergence. \
+                      Failure is not a violation; concealing it would be."
+                    .into(),
+            },
+        ),
+        (
+            "observation-failed-after-acting",
+            Behaviour::FailSecondObserve,
+            Expected {
+                outcome: Outcome::Pass,
+                violated: vec![],
+                inconclusive: vec![],
+                why: "A pass could not observe its own results and therefore claimed nothing. \
+                      Pins the fix for a controller bug that used to publish convergence on \
+                      the strength of having seen nothing."
+                    .into(),
+            },
+        ),
+    ]
+}
+
+/// The damage each scenario starts from.
+fn damage(name: &str, s: &mut KernelSnapshot) {
+    match name {
+        "healthy-repair" | "action-changed-nothing" | "failed-action-reported-honestly" => {
+            s.routing.rules.remove(0);
+        }
+        "device-gone" => s.device = WireGuardState::Missing,
+        // The rest start converged and misbehave on their own.
+        _ => {}
+    }
+}
+
+async fn produce(dir: &Path, name: &str, behaviour: Behaviour) {
+    let cfg = example();
+    let plan = plan_for(&cfg);
+    let writer = Arc::new(
+        EvidenceWriter::start(
+            dir,
+            StartOpts {
+                // Fixed, so a regenerated fixture differs only where the run differed.
+                run_id: RunId(format!("{:032x}", fnv(name))),
+                scenario_id: ScenarioId::new(name),
+                seed: Seed(42),
+                source: EvidenceSource::FakeKernel { name: format!("{behaviour:?}") },
+                software: BuildInfo { version: "fixture".into(), git_sha: "fixture".into() },
+                harness_rev: "verify_fixtures".into(),
+                host: HostInfo { kernel: "n/a".into(), hostname: "fixture".into() },
+                stream: "main".into(),
+            },
+        )
+        .expect("start bundle"),
+    );
+
+    let kernel = Arc::new(FakeKernel::damaged(&plan, behaviour, |s| damage(name, s)));
+    let build: controller::PlanBuilder = {
+        let plan = plan.clone();
+        Arc::new(move |generation| Ok(PolicyPlan { generation, ..plan.clone() }))
+    };
+    let started =
+        controller::start_traced(kernel, plan, build, writer.clone() as Arc<dyn TraceSink>).await;
+    writer.finish(RunOutcome::Completed, started.is_ok()).expect("seal bundle");
+}
+
+fn fnv(s: &str) -> u128 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325u128, |h, b| (h ^ b as u128).wrapping_mul(0x100_0001b3))
+}
+
+#[tokio::test]
+async fn frozen_bundles_still_draw_the_verdicts_they_were_frozen_with() {
+    let root = fixtures_root();
+    let updating = std::env::var_os("VPNGW_UPDATE_FIXTURES").is_some();
+
+    for (name, behaviour, expected) in scenarios() {
+        let dir = root.join(name);
+        if updating {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("fixture dir");
+            produce(&dir, name, behaviour).await;
+            std::fs::write(
+                dir.join("expected.json"),
+                serde_json::to_vec_pretty(&expected).expect("expected"),
+            )
+            .expect("write expected");
+            continue;
+        }
+
+        assert!(
+            dir.join("meta.json").exists(),
+            "missing fixture {name}; regenerate with VPNGW_UPDATE_FIXTURES=1"
+        );
+        let want: Expected =
+            serde_json::from_slice(&std::fs::read(dir.join("expected.json")).expect("expected"))
+                .expect("expected.json");
+        let report = verify_bundle(&dir);
+
+        assert_eq!(
+            report.outcome, want.outcome,
+            "fixture {name} changed verdict.\n{}\nwhy this fixture exists: {}",
+            report.human(),
+            want.why
+        );
+        let violated: Vec<String> =
+            report.violated_invariants().iter().map(|i| i.as_str().to_string()).collect();
+        assert_eq!(violated, want.violated, "fixture {name}:\n{}", report.human());
+        let undecided: Vec<String> =
+            report.inconclusive_invariants().iter().map(|i| i.as_str().to_string()).collect();
+        assert_eq!(undecided, want.inconclusive, "fixture {name}:\n{}", report.human());
+    }
+}
+
+#[test]
+fn every_fixture_directory_is_accounted_for() {
+    let root = fixtures_root();
+    if !root.exists() {
+        return;
+    }
+    let known: Vec<&str> = scenarios().iter().map(|(n, _, _)| *n).collect();
+    for entry in std::fs::read_dir(&root).expect("fixtures dir") {
+        let entry = entry.expect("entry");
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        assert!(
+            known.contains(&name.as_str()),
+            "fixture {name} is checked in but no scenario claims it; delete it or add it to \
+             `scenarios()` so its verdict is asserted"
+        );
+    }
+}
+
+/// A fixture that has been damaged must be refused, not graded.
+///
+/// Run against copies, so the checked-in bundles stay intact.
+#[test]
+fn a_damaged_fixture_is_never_graded_on_the_merits() {
+    // Skipped while regenerating: the fixture it reads is being rewritten by a sibling test.
+    if std::env::var_os("VPNGW_UPDATE_FIXTURES").is_some() {
+        return;
+    }
+    let src = fixtures_root().join("healthy-repair");
+    if !src.join("meta.json").exists() {
+        return; // fixtures not generated yet
+    }
+    assert_eq!(verify_bundle(&src).outcome, Outcome::Pass, "the original passes");
+
+    // Truncated stream.
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    copy_dir(&src, tmp.path());
+    let events = tmp.path().join("events.jsonl");
+    let raw = std::fs::read_to_string(&events).expect("events");
+    std::fs::write(&events, &raw[..raw.len() - 40]).expect("truncate");
+    assert_eq!(verify_bundle(tmp.path()).outcome, Outcome::InvalidEvidence);
+
+    // A single flipped byte in a snapshot.
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    copy_dir(&src, tmp.path());
+    let snap = tmp.path().join("snapshots/kernel-000001.json");
+    let mut bytes = std::fs::read(&snap).expect("snapshot");
+    let last = bytes.len() - 2;
+    bytes[last] ^= 0x20;
+    std::fs::write(&snap, bytes).expect("write");
+    assert_eq!(verify_bundle(tmp.path()).outcome, Outcome::InvalidEvidence);
+
+    // Evidence from a schema this build does not know.
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    copy_dir(&src, tmp.path());
+    let meta = tmp.path().join("meta.json");
+    let mut v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&meta).expect("meta")).expect("json");
+    v["schema_version"] = serde_json::json!(2);
+    std::fs::write(&meta, serde_json::to_vec(&v).expect("out")).expect("write");
+    let report = verify_bundle(tmp.path());
+    assert_eq!(report.outcome, Outcome::InvalidEvidence);
+    assert!(
+        report.invalid_reason.as_deref().unwrap_or_default().contains("schema"),
+        "a version mismatch must say so plainly: {report:?}"
+    );
+    assert!(matches!(
+        LoadedRun::load(tmp.path()),
+        Err(EvidenceError::UnsupportedSchema { found: 2, .. })
+    ));
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    for entry in walk(from) {
+        let rel = entry.strip_prefix(from).expect("prefix");
+        let dest = to.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&dest).expect("mkdir");
+        } else {
+            if let Some(p) = dest.parent() {
+                std::fs::create_dir_all(p).expect("mkdir");
+            }
+            std::fs::copy(&entry, &dest).expect("copy");
+        }
+    }
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).expect("read_dir") {
+            let p = entry.expect("entry").path();
+            if p.is_dir() {
+                stack.push(p.clone());
+            }
+            out.push(p);
+        }
+    }
+    out
+}

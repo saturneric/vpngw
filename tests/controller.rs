@@ -23,8 +23,8 @@ use std::time::Instant;
 use common::{example, plan_for, two_upstream};
 use vpngw::controller::diff::{diff, Action, Subsystem};
 use vpngw::controller::state::{
-    FirewallPresent, FirewallState, KernelSnapshot, ObservedPeer, RoutingState, UpstreamState,
-    WireGuardPresent, WireGuardState,
+    Drift, FirewallPresent, FirewallStale, FirewallState, KernelSnapshot, ObservedPeer,
+    RoutingState, UpstreamState, WireGuardPresent, WireGuardState,
 };
 use vpngw::net::plan::{PolicyPlan, SetKind};
 use vpngw::net::routing::{PolicyRule, Selector};
@@ -601,4 +601,64 @@ fn peer(pubkey: &str, addr: &str) -> vpngw::wg::Peer {
         enabled: true,
         created_at: 0,
     }
+}
+
+// --- justification links ------------------------------------------------------
+
+/// Every action must carry the drift that justifies it, and carry only that.
+///
+/// This is the relation an evidence verifier joins on: "action A was planned because drift D
+/// was observed". Asserting it here keeps the link structural rather than something the
+/// controller reconstructs by guessing at positions later.
+#[test]
+fn every_action_is_linked_to_the_drift_it_repairs() {
+    let cfg = example();
+    let plan = plan_for(&cfg);
+    let mut seen = FakeKernel::converged(&plan);
+    let victim = plan.routing.routes[0].clone();
+    seen.routing.routes.retain(|r| r != &victim);
+
+    let d = diff(&plan, &seen);
+    assert_eq!(d.actions, vec![Action::AddDefaultRoute(victim.clone())]);
+    let targets: Vec<_> = d.targets_of(0).collect();
+    assert_eq!(targets, vec![&Drift::DefaultRouteMissing(victim)]);
+}
+
+/// One in-place firewall update, justified by every object that made it necessary.
+#[test]
+fn one_firewall_update_is_justified_by_all_of_its_drift() {
+    let cfg = example();
+    let plan = plan_for(&cfg);
+    let mut seen = FakeKernel::converged(&plan);
+    if let FirewallState::Present(p) = &mut seen.firewall {
+        p.ct_save = false;
+        p.dns_redirect = false;
+    }
+
+    let d = diff(&plan, &seen);
+    assert_eq!(d.actions, vec![Action::UpdateStaticFirewallPolicy]);
+    let targets: Vec<_> = d.targets_of(0).cloned().collect();
+    assert_eq!(
+        targets,
+        vec![
+            Drift::FirewallPolicyStale(FirewallStale::CtSaveMissing),
+            Drift::FirewallPolicyStale(FirewallStale::DnsRedirect),
+        ]
+    );
+}
+
+/// Drift that is reported rather than repaired has no action, and does not invent one.
+#[test]
+fn informational_drift_has_no_action_to_link_to() {
+    let cfg = example();
+    let plan = plan_for(&cfg);
+    let mut seen = FakeKernel::converged(&plan);
+    if let FirewallState::Present(p) = &mut seen.firewall {
+        p.unknown_objects.push("counter added by an operator".into());
+    }
+
+    let d = diff(&plan, &seen);
+    assert!(d.is_empty(), "{:#?}", d.actions);
+    assert_eq!(d.drift.len(), 1);
+    assert!(d.drift[0].informational());
 }
