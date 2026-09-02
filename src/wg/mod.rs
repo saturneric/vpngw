@@ -1,5 +1,6 @@
 //! Device plane: WireGuard server + peer management.
 
+pub mod apply;
 pub mod keys;
 pub mod server;
 
