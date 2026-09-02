@@ -1,0 +1,15 @@
+# Build artifacts: several gigabytes, and rebuilt inside the image anyway.
+target
+crates/*/target
+
+# The npm dependency layer installs these; letting the source COPY overwrite them would
+# undo that caching for no benefit.
+web/node_modules
+web/dist
+
+# The git sha is passed as a build-arg (see the Dockerfile), so the history is not needed.
+.git
+.github
+
+# Evidence bundles are run output, not sources.
+evidence
