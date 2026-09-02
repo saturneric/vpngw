@@ -33,7 +33,8 @@ pub const PRIO_MARK: u32 = 100;
 pub const PRIO_FALLTHROUGH: u32 = 200;
 
 /// What a [`PolicyRule`] matches on. Mirrors the two `ip rule` selectors this daemon uses.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Selector {
     /// `ip rule fwmark <m>` — a flow nftables has stamped with an egress mark.
     FwMark(u32),
@@ -47,7 +48,7 @@ pub enum Selector {
 /// and by the egress oracle in [`crate::net::sim`] (which replays it). Keeping one source of
 /// truth is the point: a policy change moves the kernel and the oracle's assertions
 /// together, so the two cannot silently diverge.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct PolicyRule {
     pub selector: Selector,
     pub table: u32,

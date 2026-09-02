@@ -176,11 +176,12 @@ async fn main() -> Result<()> {
     // on a cold cache behind a throttling CDN it can run for minutes. Left on the runtime it
     // would block every worker before the kernel is programmed at all.
     let base_cfg = Arc::new(cfg.clone());
-    cfg = tokio::task::spawn_blocking(move || {
-        ruleset::resolve_into(&mut cfg);
-        cfg
+    let (cfg, provenance) = tokio::task::spawn_blocking(move || {
+        let prov = ruleset::resolve_into_tracked(&mut cfg);
+        (cfg, prov)
     })
     .await?;
+    let provenance = Arc::new(provenance);
 
     if let Some(dst) = cli.explain_route {
         print!("{}", net::sim::explain(&cfg, dst, cli.pinned_mark, cli.explain_port)?);
@@ -235,12 +236,23 @@ async fn main() -> Result<()> {
     // Rule-sets are merged in; freeze the config as the shared, read-only runtime view.
     let cfg = Arc::new(cfg);
 
+    // The compiled routing of this generation, published as one value. Everything the Rules and
+    // System views answer comes from a single `Arc`, so a refresh landing mid-request can never
+    // show one generation's matchers beside another's plan.
+    let rules = net::effective::RulesHandle::new(net::effective::EffectiveRules {
+        generation: 0,
+        config: cfg.clone(),
+        plan: None,
+        routes: Arc::new(dns::build_routes(&cfg)),
+        provenance: provenance.clone(),
+    });
+
     // Live traffic tracer: the resolver feeds it per-device queries + IP→host labels.
     let tracker = trace::Tracker::new();
 
     if cli.dns_only {
         let routes = dns::spawn(&cfg, tracker.clone(), evidence.clone(), steer.clone()).await?;
-        spawn_ruleset_refresh(base_cfg.clone(), cfg.clone(), routes, None, None);
+        spawn_ruleset_refresh(base_cfg.clone(), cfg.clone(), routes, rules.clone(), None, None);
         info!("resolver-only mode; Ctrl-C or SIGTERM to exit");
         // SIGTERM as well as SIGINT: under Docker this mode was killed ungracefully, since
         // only `ctrl_c` was awaited.
@@ -332,6 +344,17 @@ async fn main() -> Result<()> {
                 &cfg, &uplink, &marks, &tables, &key, &peers, 1,
             )?
         };
+        // Republished with the compiled plan attached, so the effective view can show the
+        // fwmarks, table ids and steering order that were actually allocated rather than the
+        // config values they were derived from.
+        rules.publish(net::effective::EffectiveRules {
+            generation: plan.generation,
+            config: cfg.clone(),
+            plan: Some(Arc::new(plan.clone())),
+            routes: Arc::new(dns::build_routes(&cfg)),
+            provenance: provenance.clone(),
+        });
+
         let kernel = Arc::new(actors::RealKernel::new(resolver_up.clone(), steer.clone()));
         Some(controller::start_traced(kernel, plan, build, evidence.clone()).await?)
     };
@@ -350,23 +373,32 @@ async fn main() -> Result<()> {
 
     // Periodically re-fetch rule-sets, hot-swap the DNS steering table, and hand the
     // controller a new desired state when the resulting policy actually differs.
-    spawn_ruleset_refresh(base_cfg.clone(), cfg.clone(), routes, ctrl.clone(), Some(store.clone()));
+    spawn_ruleset_refresh(
+        base_cfg.clone(),
+        cfg.clone(),
+        routes,
+        rules.clone(),
+        ctrl.clone(),
+        Some(store.clone()),
+    );
 
     // Live throughput meter: samples per-device WireGuard counters once a second.
     let meter = trace::meter::spawn(cfg.clone());
 
     // Management API + web UI (serves until SIGINT/SIGTERM; reports which one).
     let reason =
-        api::serve(
-            cfg.clone(),
+        api::serve(api::Services {
+            cfg: cfg.clone(),
             store,
             tracker,
             meter,
-            ctrl.clone(),
-            evidence_mode.recorder(),
-            events.clone(),
-        )
-            .await?;
+            ctrl: ctrl.clone(),
+            evidence: evidence_mode.recorder(),
+            events: events.clone(),
+            rules: rules.clone(),
+            steer: steer.clone(),
+        })
+        .await?;
 
     // Tear the kernel data plane down only when we are really going away: an interactive
     // Ctrl-C, or an explicit --teardown-on-exit. A SIGTERM restart or upgrade leaves it in
@@ -420,6 +452,7 @@ fn spawn_ruleset_refresh(
     base: Arc<Config>,
     initial: Arc<Config>,
     routes: dns::RouteHandle,
+    rules: net::effective::RulesHandle,
     ctrl: Option<controller::Handle>,
     store: Option<Arc<tokio::sync::Mutex<state::Store>>>,
 ) {
@@ -434,41 +467,59 @@ fn spawn_ruleset_refresh(
             ticker.tick().await;
             // Re-merge on a blocking thread: the fetch and decode are synchronous I/O.
             let base2 = base.clone();
-            let merged = match tokio::task::spawn_blocking(move || {
+            let (merged, provenance) = match tokio::task::spawn_blocking(move || {
                 let mut c = (*base2).clone();
-                ruleset::resolve_into(&mut c);
-                c
+                let prov = ruleset::resolve_into_tracked(&mut c);
+                (c, prov)
             })
             .await
             {
-                Ok(c) => c,
+                Ok(v) => v,
                 Err(e) => {
                     warn!(error = %e, "rule-set refresh task panicked; retrying next tick");
                     continue;
                 }
             };
+            let merged = Arc::new(merged);
+            let provenance = Arc::new(provenance);
 
             // Hot-swap the domain steering table so new or removed domains take effect live.
             // A poisoned lock is recovered rather than skipped: the value behind it is an
             // immutable `Arc` that a panicking reader cannot have left half-written.
             let built = Arc::new(dns::build_routes(&merged));
             match routes.write() {
-                Ok(mut guard) => *guard = built,
-                Err(poisoned) => *poisoned.into_inner() = built,
+                Ok(mut guard) => *guard = built.clone(),
+                Err(poisoned) => *poisoned.into_inner() = built.clone(),
             }
 
             // Hand the controller the new desired state.
+            let mut next_plan = None;
+            let mut generation = 0;
             if let (Some(ctrl), Some(store)) = (&ctrl, &store) {
-                let generation = ctrl.status().desired_generation + 1;
+                generation = ctrl.status().desired_generation + 1;
                 let plan = {
                     let store = store.lock().await;
                     rebuild_plan(&merged, generation, &store)
                 };
                 match plan {
-                    Ok(p) => ctrl.notify(controller::Event::PlanChanged(Box::new(p))),
+                    Ok(p) => {
+                        next_plan = Some(Arc::new(p.clone()));
+                        ctrl.notify(controller::Event::PlanChanged(Box::new(p)));
+                    }
                     Err(e) => warn!(error = %e, "could not rebuild the plan after a refresh"),
                 }
             }
+
+            // One write, last: until this line every reader still sees the *previous*
+            // generation whole. Publishing the config before the plan was rebuilt is what let
+            // the old code serve a routing table the daemon had already replaced.
+            rules.publish(net::effective::EffectiveRules {
+                generation,
+                config: merged.clone(),
+                plan: next_plan,
+                routes: built,
+                provenance,
+            });
             info!("rule-sets refreshed");
         }
     });

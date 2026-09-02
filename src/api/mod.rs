@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -19,6 +19,8 @@ use tracing::{info, warn};
 use crate::config::Config;
 use crate::state::Store;
 use crate::trace::{EgressMap, Meter, Tracker};
+
+pub mod rules;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -33,24 +35,37 @@ pub struct AppState {
     evidence: Option<Arc<crate::verify::operational::OperationalSink>>,
     /// Recent controller activity. Always present: it does not depend on evidence recording.
     events: Arc<crate::controller::events::EventRing>,
+    /// The compiled routing of the current generation, as one immutable snapshot.
+    rules: crate::net::effective::RulesHandle,
+    /// What the resolver has steered, so a lookup answers the way a real packet would be routed.
+    steer: Arc<crate::dns::steer::SteerRegistry>,
     /// Bearer token required on `/api/*`, or `None` when auth is explicitly disabled.
     token: Option<Arc<str>>,
+}
+
+/// Everything the API serves, gathered so adding a view does not mean another positional
+/// argument at four call sites.
+pub struct Services {
+    pub cfg: Arc<Config>,
+    pub store: Arc<Mutex<Store>>,
+    pub tracker: Arc<Tracker>,
+    pub meter: Meter,
+    /// The controller, when the kernel planes are running. `None` under `--no-kernel`.
+    pub ctrl: Option<crate::controller::Handle>,
+    /// The operational recorder, when one is running.
+    pub evidence: Option<Arc<crate::verify::operational::OperationalSink>>,
+    pub events: Arc<crate::controller::events::EventRing>,
+    pub rules: crate::net::effective::RulesHandle,
+    pub steer: Arc<crate::dns::steer::SteerRegistry>,
 }
 
 impl AppState {
     /// Assemble the shared state, reading the API token from the store (generating and
     /// persisting an `auto` one on first boot).
-    pub async fn new(
-        cfg: Arc<Config>,
-        store: Arc<Mutex<Store>>,
-        tracker: Arc<Tracker>,
-        meter: Meter,
-        ctrl: Option<crate::controller::Handle>,
-        evidence: Option<Arc<crate::verify::operational::OperationalSink>>,
-        events: Arc<crate::controller::events::EventRing>,
-    ) -> anyhow::Result<AppState> {
+    pub async fn new(svc: Services) -> anyhow::Result<AppState> {
+        let Services { cfg, store, tracker, meter, ctrl, evidence, events, rules, steer } = svc;
         let token = store.lock().await.api_token(&cfg)?.map(Arc::from);
-        Ok(AppState { cfg, store, tracker, meter, ctrl, evidence, events, token })
+        Ok(AppState { cfg, store, tracker, meter, ctrl, evidence, events, rules, steer, token })
     }
 }
 
@@ -69,17 +84,9 @@ pub enum ShutdownReason {
 }
 
 /// Serve the API + UI until SIGINT or SIGTERM, returning which one stopped it.
-pub async fn serve(
-    cfg: Arc<Config>,
-    store: Arc<Mutex<Store>>,
-    tracker: Arc<Tracker>,
-    meter: Meter,
-    ctrl: Option<crate::controller::Handle>,
-    evidence: Option<Arc<crate::verify::operational::OperationalSink>>,
-    events: Arc<crate::controller::events::EventRing>,
-) -> anyhow::Result<ShutdownReason> {
-    let listen = cfg.ui.listen;
-    let state = AppState::new(cfg, store, tracker, meter, ctrl, evidence, events).await?;
+pub async fn serve(svc: Services) -> anyhow::Result<ShutdownReason> {
+    let listen = svc.cfg.ui.listen;
+    let state = AppState::new(svc).await?;
     match &state.token {
         Some(t) => info!(token = %t, "API bearer token (send as `Authorization: Bearer <token>`)"),
         None => warn!(
@@ -166,6 +173,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/controller/events", get(controller_events))
         .route("/api/status", get(status))
         .route("/api/rules", get(rules))
+        .route("/api/rules/lookup", get(rules_lookup))
+        .route("/api/plan", get(effective_plan))
         .route("/api/peers", get(list_peers).post(create_peer))
         .route("/api/peers/{pubkey}", axum::routing::delete(delete_peer))
         .route("/api/peers/{pubkey}/enabled", post(set_enabled))
@@ -245,6 +254,12 @@ impl ApiError {
     fn not_found(what: &str) -> ApiError {
         ApiError { status: StatusCode::NOT_FOUND, message: what.to_string(), source: None }
     }
+
+    /// A caller's mistake, told to them plainly. Carries no `source`, because there is no
+    /// internal detail behind it worth logging or leaking.
+    fn bad_request(what: String) -> ApiError {
+        ApiError { status: StatusCode::BAD_REQUEST, message: what, source: None }
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -318,6 +333,40 @@ async fn controller_status(State(st): State<AppState>) -> ApiResult<Json<serde_j
         None => Ok(Json(serde_json::json!({
             "phase": "disabled",
             "detail": "running with --no-kernel; no kernel state is managed",
+        }))),
+    }
+}
+
+/// The compiled desired state: what the controller is actually trying to enforce.
+///
+/// Serialized as a `PlanRecord`, never as the `PolicyPlan` itself. That type holds the device
+/// and upstream private keys in the clear and has no `Serialize` at all; the projection in
+/// `verify::convert` derives public keys and reduces pre-shared keys to booleans, which is the
+/// same redaction the evidence bundle relies on. Reaching for a hand-rolled DTO here would mean
+/// a second place that has to remember not to leak a key.
+///
+/// The interesting fields are the *compiled* ones — fwmarks, routing table ids, the set names and
+/// the order they are evaluated in. None of those appear in `config.yaml`: they are allocated at
+/// runtime and persisted, and they are what an operator needs when correlating against `ip rule`
+/// or `nft list ruleset`.
+async fn effective_plan(State(st): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    let eff = st.rules.current();
+    match &eff.plan {
+        Some(plan) => {
+            let record = crate::verify::convert::plan(plan);
+            Ok(Json(serde_json::json!({
+                "generation": eff.generation,
+                // Content-addressed, and the same function the evidence writer uses.
+                // `PolicyPlan::fingerprint` is a `DefaultHasher` value: fine for an in-process
+                // comparison, meaningless as an identity shown to a human or compared across
+                // builds, since it is not stable between Rust releases.
+                "identity": vpngw_evidence::hash::content_hash(&record).ok(),
+                "plan": record,
+            })))
+        }
+        None => Ok(Json(serde_json::json!({
+            "generation": eff.generation,
+            "detail": "no plan is compiled; running with --no-kernel",
         }))),
     }
 }
@@ -404,15 +453,84 @@ async fn status(State(st): State<AppState>) -> ApiResult<Json<serde_json::Value>
 /// effective matchers (hand-listed entries plus everything merged in from its `.srs`
 /// rule-sets at startup). `st.cfg` is the startup snapshot, so this reflects the routing in
 /// force — the live rule-set refresh hot-swaps the DNS steering table but not this Arc.
-async fn rules(State(st): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
-    let uplink = crate::net::routing::uplink(&st.cfg).unwrap_or_else(|_| "unknown".into());
-    // `Rule` and `RuleSetRef` both derive `Serialize` (and `EgressTarget` serializes to its
-    // string form), so the rules serialize verbatim — no hand-rolled mapping to drift.
-    Ok(Json(serde_json::json!({
-        "default_egress": st.cfg.default_egress().as_str(),
-        "uplink": uplink,
-        "rules": st.cfg.routing.rules,
-    })))
+async fn rules(
+    State(st): State<AppState>,
+    Query(q): Query<RulesQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    // One snapshot, taken once. Every field of the response comes from it, so a rule-set refresh
+    // landing mid-request cannot produce a page mixing one generation's matchers with another's
+    // compiled plan — which is what reading `st.cfg` used to do, silently, from the first
+    // refresh onwards.
+    let eff = st.rules.current();
+    let query = rules::Query {
+        q: q.q.filter(|s| !s.is_empty()),
+        action: q.action.filter(|s| !s.is_empty()),
+        origin: q.origin.filter(|s| !s.is_empty()),
+        upstream: q.upstream.filter(|s| !s.is_empty()),
+        kind: q.kind.filter(|s| !s.is_empty()),
+        offset: q.offset.unwrap_or(0),
+        limit: q.limit.unwrap_or(rules::DEFAULT_LIMIT),
+    };
+    let page = rules::page(&eff, st.steer.revision(), &query);
+    let uplink = crate::net::routing::uplink(&eff.config).unwrap_or_else(|_| "unknown".into());
+    let mut body = serde_json::to_value(page)?;
+    if let Some(map) = body.as_object_mut() {
+        map.insert("uplink".into(), serde_json::json!(uplink));
+    }
+    Ok(Json(body))
+}
+
+/// Where would this destination actually go, and why.
+///
+/// Uses the production matchers rather than re-deriving anything: the same `Simulator` that backs
+/// `--explain-route` for an address, and the resolver's own steering table for a name. Operators
+/// will treat this as authoritative, so it had better be.
+///
+/// A bare `dst` is routed to whichever matcher can answer for it — an address has nothing to say
+/// to the domain table and a name has nothing to say to the packet layer. Supplying `domain` and
+/// `ip` together asks the more interesting question, which is whether the two agree.
+async fn rules_lookup(
+    State(st): State<AppState>,
+    Query(q): Query<LookupQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let eff = st.rules.current();
+    let (mut domain, mut ip) = (q.domain.filter(|s| !s.is_empty()), None);
+    if let Some(raw) = q.ip.filter(|s| !s.is_empty()) {
+        ip = Some(
+            raw.parse()
+                .map_err(|_| ApiError::bad_request(format!("{raw:?} is not an IP address")))?,
+        );
+    }
+    if let Some(dst) = q.dst.filter(|s| !s.is_empty()) {
+        let (d, i) = rules::classify_target(&dst);
+        domain = domain.or(d);
+        ip = ip.or(i);
+    }
+    if domain.is_none() && ip.is_none() {
+        return Err(ApiError::bad_request(
+            "give a destination: ?dst=<ip|domain>, or ?domain=&ip= to compare both".to_string(),
+        ));
+    }
+    let answer = rules::lookup(&eff, domain.as_deref(), ip, &st.steer);
+    Ok(Json(serde_json::to_value(answer)?))
+}
+
+#[derive(Debug, Deserialize)]
+struct RulesQuery {
+    q: Option<String>,
+    action: Option<String>,
+    origin: Option<String>,
+    upstream: Option<String>,
+    kind: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LookupQuery {
+    dst: Option<String>,
+    domain: Option<String>,
+    ip: Option<String>,
 }
 
 /// A peer as the listing exposes it: everything the UI needs, minus the key material.

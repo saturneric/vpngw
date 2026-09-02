@@ -10,6 +10,7 @@
 //! keeps startup working offline — important, because the kill-switch is fail-closed and a
 //! network-blocked boot must not wipe the direct carve-outs.
 
+pub mod provenance;
 pub mod srs;
 
 use std::io::Read;
@@ -65,17 +66,59 @@ pub fn min_refresh(cfg: &Config) -> Option<Duration> {
 /// and skipped rather than failing the whole load. Idempotent only against a *fresh* config
 /// — call it on a clone of the loaded config, never twice on the same value (it appends).
 pub fn resolve_into(cfg: &mut Config) {
+    let _ = resolve_into_tracked(cfg);
+}
+
+/// As [`resolve_into`], but returning where every merged matcher came from.
+///
+/// The origin has to be captured *here*. By the time this returns, `extend` has made a rule-set
+/// domain byte-identical to a hand-written one and `dedup`'s sort has destroyed even the
+/// positional hint — so provenance cannot be reconstructed afterwards, only recorded as it
+/// happens.
+pub fn resolve_into_tracked(cfg: &mut Config) -> provenance::Provenance {
+    use provenance::{MatcherKind as K, Origin, Provenance};
+    let mut prov = Provenance::with_rules(cfg.routing.rules.len());
     if !any_configured(cfg) {
-        return;
+        // Nothing merged, but the hand-written matchers still have an origin worth reporting.
+        for (i, rule) in cfg.routing.rules.iter().enumerate() {
+            let p = prov.rule_mut(i);
+            for d in &rule.domains {
+                p.note(K::Domain, d, Origin::Config);
+            }
+            for k in &rule.domain_keywords {
+                p.note(K::Keyword, k, Origin::Config);
+            }
+            for r in &rule.domain_regexes {
+                p.note(K::Regex, r, Origin::Config);
+            }
+            for c in &rule.cidrs {
+                p.note(K::Cidr, c, Origin::Config);
+            }
+        }
+        return prov;
     }
     let cache = cache_dir(&cfg.state_dir);
     if let Err(e) = std::fs::create_dir_all(&cache) {
         warn!(dir = %cache.display(), error = %e, "cannot create rule-set cache dir; using network only");
     }
 
-    for rule in &mut cfg.routing.rules {
+    for (index, rule) in cfg.routing.rules.iter_mut().enumerate() {
         // Disjoint field borrows: iterate `rule_sets` while extending the matcher fields.
         let Rule { to, rule_sets, domains, domain_keywords, domain_regexes, cidrs } = rule;
+        let p = prov.rule_mut(index);
+        // Everything present before the first merge was written by hand.
+        for d in domains.iter() {
+            p.note(K::Domain, d, Origin::Config);
+        }
+        for k in domain_keywords.iter() {
+            p.note(K::Keyword, k, Origin::Config);
+        }
+        for r in domain_regexes.iter() {
+            p.note(K::Regex, r, Origin::Config);
+        }
+        for c in cidrs.iter() {
+            p.note(K::Cidr, c, Origin::Config);
+        }
         for rs in rule_sets.iter() {
             match load(rs, &cache) {
                 Ok(decoded) => {
@@ -88,6 +131,16 @@ pub fn resolve_into(cfg: &mut Config) {
                         cidrs = decoded.cidrs.len(),
                         "merged rule-set"
                     );
+                    let origin = Origin::RuleSet { url: rs.url.clone() };
+                    for d in &decoded.domains {
+                        p.note(K::Domain, d, origin.clone());
+                    }
+                    for k in &decoded.keywords {
+                        p.note(K::Keyword, k, origin.clone());
+                    }
+                    for r in &decoded.regexes {
+                        p.note(K::Regex, r, origin.clone());
+                    }
                     domains.extend(decoded.domains);
                     domain_keywords.extend(decoded.keywords);
                     domain_regexes.extend(decoded.regexes);
@@ -99,6 +152,9 @@ pub fn resolve_into(cfg: &mut Config) {
                     if !bad.is_empty() {
                         warn!(url = %rs.url, count = bad.len(), sample = %bad[0],
                               "dropping unparseable cidrs from rule-set");
+                    }
+                    for c in &ok {
+                        p.note(K::Cidr, c, origin.clone());
                     }
                     cidrs.extend(ok);
                 }
@@ -114,6 +170,7 @@ pub fn resolve_into(cfg: &mut Config) {
         dedup(domain_regexes);
         dedup(cidrs);
     }
+    prov
 }
 
 fn dedup(v: &mut Vec<String>) {
@@ -424,5 +481,94 @@ mod tests {
         let cfg = Config::load(std::path::Path::new("config.example.yaml")).unwrap();
         assert!(!any_configured(&cfg));
         assert!(min_refresh(&cfg).is_none());
+    }
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::provenance::{MatcherKind as K, Origin};
+    use super::*;
+    use crate::config::{EgressTarget, Rule, RuleSetRef};
+
+    fn cfg_with(rule: Rule) -> Config {
+        let mut cfg: Config = serde_yaml::from_str(
+            "server:\n  wg:\n    interface: wg0\n    address: 10.8.0.0/24\n    listen_port: 51820\n\
+             \n    private_key: auto\n    public_endpoint: e\nupstreams: []\nrouting:\n  default: direct\n\
+             dns:\n  upstreams: [\"https://1.1.1.1/dns-query\"]\n",
+        )
+        .expect("config parses");
+        cfg.routing.rules = vec![rule];
+        cfg
+    }
+
+    /// With no rule-sets there is nothing to merge, but a matcher still has an origin — and
+    /// "written by hand" is the answer an operator most often needs.
+    #[test]
+    fn hand_written_matchers_are_attributed_to_the_config() {
+        let mut cfg = cfg_with(Rule {
+            to: EgressTarget::Direct,
+            cidrs: vec!["10.0.0.0/8".into()],
+            domains: vec!["bank.example".into()],
+            domain_keywords: vec![],
+            domain_regexes: vec![],
+            rule_sets: vec![],
+        });
+        let prov = resolve_into_tracked(&mut cfg);
+        assert_eq!(prov.origins(0, K::Domain, "bank.example"), vec![Origin::Config]);
+        assert_eq!(prov.origins(0, K::Cidr, "10.0.0.0/8"), vec![Origin::Config]);
+    }
+
+    /// The case that cannot be reconstructed afterwards.
+    ///
+    /// Once a rule-set is merged, `extend` has made its domains byte-identical to hand-written
+    /// ones and `dedup`'s sort has destroyed even the positional hint that they arrived later.
+    /// Nothing downstream can tell them apart — which is exactly why the index is built during
+    /// the merge and not derived from the result.
+    #[test]
+    fn a_merged_matcher_is_attributed_to_the_ruleset_it_came_from() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let url = "https://example.invalid/geosite-openai.srs";
+
+        // Seed the on-disk cache so the merge runs offline: `fetch` falls back to a cached body
+        // when no candidate answers, and the test wants the merge path, not the network.
+        let cache = cache_dir(dir.path());
+        std::fs::create_dir_all(&cache).expect("mkdir");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/geosite-openai.srs");
+        std::fs::copy(&fixture, cache.join(format!("{}.srs", slug(url)))).expect("seed cache");
+
+        let mut cfg = cfg_with(Rule {
+            to: EgressTarget::Direct,
+            cidrs: vec![],
+            // Shares one name with the rule-set, so the merged-and-hand-written case is covered.
+            domains: vec!["openai.com".into(), "bank.example".into()],
+            domain_keywords: vec![],
+            domain_regexes: vec![],
+            rule_sets: vec![RuleSetRef { url: url.to_string(), refresh_hours: 24 }],
+        });
+        cfg.state_dir = dir.path().to_path_buf();
+
+        let prov = resolve_into_tracked(&mut cfg);
+        let merged = &cfg.routing.rules[0].domains;
+        assert!(merged.len() > 2, "the rule-set should have contributed names: {}", merged.len());
+        assert!(merged.windows(2).all(|w| w[0] <= w[1]), "merged lists are sorted");
+
+        // Hand-written only.
+        assert_eq!(prov.origins(0, K::Domain, "bank.example"), vec![Origin::Config]);
+
+        // A name in both is one matcher with two origins — not two entries, and not a coin
+        // flip about which source gets the credit.
+        let both = prov.origins(0, K::Domain, "openai.com");
+        assert!(both.contains(&Origin::Config), "{both:?}");
+        assert!(
+            both.iter().any(|o| matches!(o, Origin::RuleSet { url: u } if u == url)),
+            "{both:?}"
+        );
+
+        // And something only the rule-set knows about.
+        let only_merged = merged
+            .iter()
+            .find(|d| prov.origins(0, K::Domain, d) == vec![Origin::RuleSet { url: url.into() }]);
+        assert!(only_merged.is_some(), "some names come from the rule-set alone");
     }
 }

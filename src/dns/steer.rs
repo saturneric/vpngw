@@ -44,6 +44,12 @@ struct Key {
 #[derive(Debug, Default)]
 pub struct SteerRegistry {
     leases: Mutex<HashMap<Key, Instant>>,
+    /// Bumped on every recorded answer.
+    ///
+    /// The static rules carry a plan generation; this half changes on every DNS query instead,
+    /// so it needs its own counter. Reported beside the generation, a reader can see which of
+    /// the two moved between requests rather than assuming a rule changed when a name resolved.
+    revision: std::sync::atomic::AtomicU64,
 }
 
 /// One egress's worth of live membership, ready to be written back into the kernel.
@@ -67,6 +73,7 @@ impl SteerRegistry {
     /// the kernel does with a set element's timeout.
     pub fn record(&self, host: &str, target: &EgressTarget, ips: &[IpAddr], ttl: Duration) {
         let deadline = Instant::now() + ttl;
+        self.revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut leases = self.leases.lock().expect("steer registry");
         if leases.len() >= MAX_LEASES {
             let now = Instant::now();
@@ -120,6 +127,11 @@ impl SteerRegistry {
             .collect();
         out.sort_by(|a, b| a.target.as_str().cmp(b.target.as_str()));
         out
+    }
+
+    /// How many answers have been recorded. Monotonic for the life of the process.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// How many leases are live. Diagnostic.

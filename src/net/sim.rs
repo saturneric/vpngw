@@ -30,7 +30,8 @@ use crate::net::tables::Tables;
 use crate::net::routing;
 
 /// What ultimately happens to a packet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "disposition", rename_all = "snake_case")]
 pub enum Disposition {
     /// Forwarded out of an interface towards its egress.
     Forwarded,
@@ -48,7 +49,8 @@ pub enum Disposition {
 }
 
 /// Why the classification stage settled on the mark it did.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
 pub enum Reason {
     /// An established flow whose mark the plan recognises: restored, not re-classified.
     CtPinned(u32),
@@ -70,11 +72,25 @@ pub enum Reason {
     DnsIntercept,
 }
 
+/// One steering set that contains a destination.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SetHit {
+    /// Position in `steer_order`. The highest-ordered hit wins, because the last write does.
+    pub order: usize,
+    pub set: String,
+    /// Resolver-learned rather than configured.
+    pub dynamic: bool,
+    /// The prefix that contained the address.
+    pub prefix: String,
+    pub target: crate::config::EgressTarget,
+    pub mark: u32,
+}
+
 /// The full staged result of classifying one packet.
 ///
 /// Every stage is exposed rather than collapsed into a verdict, because the interesting
 /// question in production is usually not "where did it go" but "which stage sent it there".
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Decision {
     pub reason: Reason,
     /// The fwmark `premark` settled on. `0` means unmarked.
@@ -362,6 +378,40 @@ impl Simulator {
 
     /// Run the destination through `steer_order`. Every matching rule fires and the last write
     /// wins, which is how "direct beats upstream steering" is implemented.
+    /// Every steering set that contains `daddr`, in the order the kernel evaluates them.
+    ///
+    /// The *last* entry is the winner: `premark` lets every matching rule fire and takes the
+    /// last write, which is how "direct beats upstream steering" is implemented. That is the
+    /// opposite of the domain table's first-match-wins, so an explanation that does not say
+    /// which rule it is applying is not much of an explanation.
+    ///
+    /// Note there is no longest-prefix-match here and none is implied: within a set, membership
+    /// is membership, and the prefix that matched is not recorded by the kernel or by us.
+    pub fn steering_hits(&self, daddr: IpAddr) -> Vec<SetHit> {
+        let mut hits = Vec::new();
+        for (order, name) in self.plan.firewall.steer_order.iter().enumerate() {
+            let Some(spec) = self.plan.set(name) else { continue };
+            let matched = match &spec.kind {
+                SetKind::Static(nets) => nets.iter().find(|n| n.contains(&daddr)).copied(),
+                SetKind::Dynamic => self
+                    .dynamic
+                    .get(name)
+                    .and_then(|nets| nets.iter().find(|n| n.contains(&daddr)).copied()),
+            };
+            if let Some(prefix) = matched {
+                hits.push(SetHit {
+                    order,
+                    set: name.clone(),
+                    dynamic: matches!(spec.kind, SetKind::Dynamic),
+                    prefix: prefix.to_string(),
+                    target: spec.target.clone(),
+                    mark: spec.mark,
+                });
+            }
+        }
+        hits
+    }
+
     fn reclassify(&self, daddr: IpAddr) -> (u32, Reason) {
         let mut out = (0, Reason::Unmatched);
         for name in &self.plan.firewall.steer_order {

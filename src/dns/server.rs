@@ -119,6 +119,67 @@ pub struct Route {
     target: EgressTarget,
 }
 
+impl Route {
+    pub fn target(&self) -> &EgressTarget {
+        &self.target
+    }
+
+    /// Which kind of matcher this is, for a diagnostic view.
+    pub fn matcher_kind(&self) -> &'static str {
+        match self.matcher {
+            Matcher::Suffix(_) => "domain",
+            Matcher::Keyword(_) => "keyword",
+            Matcher::Regex(_) => "regex",
+        }
+    }
+
+    /// The matcher's text, as written in config.
+    pub fn pattern(&self) -> String {
+        match &self.matcher {
+            Matcher::Suffix(s) => s.clone(),
+            Matcher::Keyword(k) => k.clone(),
+            Matcher::Regex(re) => re.as_str().to_string(),
+        }
+    }
+
+    pub fn matches(&self, lowercased: &str) -> bool {
+        self.matcher.matches(lowercased)
+    }
+}
+
+/// One route that accepted a name, and where it sits in evaluation order.
+#[derive(Debug, Clone)]
+pub struct RouteHit {
+    /// Position in the table. Order *is* the policy here — the first hit wins — so this is the
+    /// number that explains an outcome, not a priority anyone assigned.
+    pub order: usize,
+    pub kind: &'static str,
+    pub pattern: String,
+    pub target: EgressTarget,
+}
+
+/// Every route that accepts `fqdn`, in evaluation order.
+///
+/// [`match_route`] answers *where*; this answers *why*, and why not the others. The first entry
+/// is the winner, because the table is first-match-wins — which is the opposite of how the same
+/// question resolves at the packet layer, where every matching set fires and the last write
+/// wins. Showing the runners-up is what lets an operator see that difference rather than
+/// guessing at it.
+pub fn explain_domain(routes: &[Route], fqdn: &str) -> Vec<RouteHit> {
+    let name = fqdn.to_ascii_lowercase();
+    routes
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.matches(&name))
+        .map(|(order, r)| RouteHit {
+            order,
+            kind: r.matcher_kind(),
+            pattern: r.pattern(),
+            target: r.target.clone(),
+        })
+        .collect()
+}
+
 /// The domain → egress steering table, first-match-wins by list order.
 pub type Routes = Vec<Route>;
 

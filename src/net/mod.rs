@@ -5,6 +5,7 @@
 //! go?" without touching the kernel at all.
 
 pub mod authority;
+pub mod effective;
 pub mod firewall;
 pub mod marks;
 pub mod plan;
