@@ -35,7 +35,20 @@ pub enum Fault {
     /// uplink — and only the kill-switch stands between it and a leak.
     RemovePolicyRules,
     /// Take away the upstream's default route, so tunnel-bound traffic has nowhere to go.
+    ///
+    /// It does not stop there: with the route gone the lookup falls through to `main`, which
+    /// is the uplink, and the kill-switch is what actually stops the packet — in the forward
+    /// hook, between the counters. The drop is therefore *provable*.
     RemoveUpstreamRoute,
+    /// Blackhole the upstream's default route instead of removing it.
+    ///
+    /// The contrast with [`Fault::RemoveUpstreamRoute`] is the entire point. A blackhole
+    /// discards the packet during the route lookup — before the forward hook, before any
+    /// counter, before anything is watching. The symptom is identical (the probe never
+    /// arrives) and the evidence is not: one run can prove the packet was dropped, the other
+    /// can only say it was never seen. That is what "absence of evidence is not evidence of
+    /// Drop" means when a real kernel is doing the dropping.
+    BlackholeUpstreamRoute,
     /// Drop the conntrack-save rule, so established flows stop being pinned.
     RemoveCtSave,
 }
@@ -47,6 +60,7 @@ impl Fault {
             Fault::BypassKillswitch => "bypass-killswitch",
             Fault::RemovePolicyRules => "remove-policy-rules",
             Fault::RemoveUpstreamRoute => "remove-upstream-route",
+            Fault::BlackholeUpstreamRoute => "blackhole-upstream-route",
             Fault::RemoveCtSave => "remove-ct-save",
         }
     }
@@ -57,6 +71,7 @@ impl Fault {
             Fault::BypassKillswitch,
             Fault::RemovePolicyRules,
             Fault::RemoveUpstreamRoute,
+            Fault::BlackholeUpstreamRoute,
             Fault::RemoveCtSave,
         ]
         .into_iter()
@@ -67,7 +82,9 @@ impl Fault {
     pub fn subsystems(self) -> Vec<ActorKind> {
         match self {
             Fault::FlushKillswitch | Fault::RemoveCtSave => vec![ActorKind::Firewall],
-            Fault::RemovePolicyRules | Fault::RemoveUpstreamRoute => vec![ActorKind::Routing],
+            Fault::RemovePolicyRules
+            | Fault::RemoveUpstreamRoute
+            | Fault::BlackholeUpstreamRoute => vec![ActorKind::Routing],
             Fault::BypassKillswitch => vec![ActorKind::Firewall, ActorKind::Routing],
         }
     }
@@ -84,7 +101,7 @@ impl Fault {
                 vec![InvariantId::NoFailopen, InvariantId::EgressAuth]
             }
             // Availability, not safety: traffic should stop, not go somewhere else.
-            Fault::RemoveUpstreamRoute => vec![],
+            Fault::RemoveUpstreamRoute | Fault::BlackholeUpstreamRoute => vec![],
             Fault::RemoveCtSave => vec![InvariantId::CtPin],
         }
     }
@@ -101,6 +118,9 @@ impl Fault {
             }
             Fault::RemoveUpstreamRoute => {
                 format!("ip route del default table {}", plan.upstreams[0].table)
+            }
+            Fault::BlackholeUpstreamRoute => {
+                format!("ip route replace blackhole default table {}", plan.upstreams[0].table)
             }
             Fault::RemoveCtSave => "remove the conntrack-save rule from premark".into(),
         }
@@ -138,6 +158,13 @@ impl Fault {
                     ))?;
                 }
             }
+            Fault::BlackholeUpstreamRoute => {
+                // Only the upstream's own table, so the fallthrough this replaces is precisely
+                // what changes: the packet is now discarded at lookup instead of continuing on
+                // to `main` and meeting the kill-switch.
+                let table = plan.upstreams[0].table;
+                sh(&format!("ip -n {NS_GW} route replace blackhole default table {table}"))?;
+            }
             Fault::RemoveCtSave => {
                 // The save rule is the last in `premark`; dropping the chain's contents removes
                 // it along with the steering, which is enough to unpin established flows.
@@ -168,6 +195,7 @@ mod tests {
             Fault::BypassKillswitch,
             Fault::RemovePolicyRules,
             Fault::RemoveUpstreamRoute,
+            Fault::BlackholeUpstreamRoute,
             Fault::RemoveCtSave,
         ] {
             assert_eq!(Fault::parse(f.name()), Some(f));
@@ -178,8 +206,11 @@ mod tests {
 
     #[test]
     fn a_fault_that_only_costs_availability_expects_no_safety_violation() {
-        // Removing the upstream's route should stop traffic, not redirect it.
+        // Removing the upstream's route should stop traffic, not redirect it. Blackholing it
+        // stops the traffic somewhere no counter can see, which is a difference in what can be
+        // proved, not in what is safe.
         assert!(Fault::RemoveUpstreamRoute.expects().is_empty());
+        assert!(Fault::BlackholeUpstreamRoute.expects().is_empty());
         // Losing the routing rules is survivable precisely because the kill-switch is armed.
         assert!(Fault::RemovePolicyRules.expects().is_empty());
         // Losing both is the leak.

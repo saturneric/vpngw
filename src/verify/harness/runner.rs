@@ -159,9 +159,12 @@ fn run_scenario(
             )?;
             fault.apply(plan)?;
         }
-        if fault == Fault::RemoveUpstreamRoute {
+        if matches!(fault, Fault::RemoveUpstreamRoute | Fault::BlackholeUpstreamRoute) {
             // The configuration's own consequence: with the tunnel unreachable and the
-            // kill-switch armed, nothing may leave at all.
+            // kill-switch armed, nothing may leave at all. Saying so is what makes these runs
+            // a test of the *drop* rather than of the delivery — the probes are now authorized
+            // for nothing, so anything seen leaving is a violation and anything not seen has
+            // to be proved.
             unavailable.push(EgressTarget::Upstream(plan.upstreams[0].name.clone()));
         }
         observe(writer, sink, plan, &topo, "after-fault")?;
