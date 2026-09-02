@@ -8,14 +8,16 @@
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use tracing::info;
 use wireguard_control::{Backend, Device, DeviceUpdate, InterfaceName, Key, PeerConfigBuilder};
 
 use crate::controller::diff::Action;
 use crate::controller::state::UpstreamState;
 use crate::net::plan::{resolve_endpoint, PolicyPlan, UpstreamSpec};
+use crate::net::authority::MutationAuthority;
 use crate::netlink;
+use crate::wg::apply::{apply_update, device_write, peer_write};
 
 const BACKEND: Backend = Backend::Kernel;
 
@@ -50,15 +52,19 @@ pub async fn observe(plan: &PolicyPlan) -> Vec<UpstreamState> {
     out
 }
 
-pub async fn perform(action: &Action, plan: &PolicyPlan) -> Result<()> {
+pub async fn perform(
+    auth: &MutationAuthority,
+    action: &Action,
+    plan: &PolicyPlan,
+) -> Result<()> {
     match action {
         Action::RestoreUpstream(name) => {
             let spec = find(plan, name)?;
-            restore(spec).await
+            restore(auth, spec).await
         }
         Action::RedialUpstream(name) => {
             let spec = find(plan, name)?;
-            redial(spec).await
+            redial(auth, spec).await
         }
         other => anyhow::bail!("upstream actor cannot perform {other:?}"),
     }
@@ -72,17 +78,17 @@ fn find<'a>(plan: &'a PolicyPlan, name: &str) -> Result<&'a UpstreamSpec> {
 }
 
 /// Create the interface, address it, and install the single provider peer.
-async fn restore(up: &UpstreamSpec) -> Result<()> {
+async fn restore(auth: &MutationAuthority, up: &UpstreamSpec) -> Result<()> {
     let iface = InterfaceName::from_str(&up.iface)
         .map_err(|e| anyhow::anyhow!("invalid interface name {}: {e:?}", up.iface))?;
     let handle = netlink::connect()?;
-    let idx = netlink::ensure_wireguard_link(&handle, &up.iface).await?;
-    netlink::set_up(&handle, idx).await?;
+    let idx = netlink::ensure_wireguard_link(auth, &handle, &up.iface).await?;
+    netlink::set_up(auth, &handle, &up.iface, idx).await?;
     if let Some(mtu) = up.mtu {
-        netlink::set_mtu(&handle, idx, mtu).await?;
+        netlink::set_mtu(auth, &handle, &up.iface, idx, mtu).await?;
     }
     for a in &up.addrs {
-        netlink::ensure_address(&handle, idx, a.addr(), a.prefix_len()).await?;
+        netlink::ensure_address(auth, &handle, &up.iface, idx, a.addr(), a.prefix_len()).await?;
     }
 
     let endpoint = resolve_endpoint(&up.endpoint)?;
@@ -97,12 +103,17 @@ async fn restore(up: &UpstreamSpec) -> Result<()> {
         peer = peer.set_preshared_key(parse_key(psk)?);
     }
 
-    DeviceUpdate::new()
-        .set_private_key(parse_key(&up.private_key)?)
-        .replace_peers()
-        .add_peer(peer)
-        .apply(&iface, BACKEND)
-        .with_context(|| format!("configuring {iface}"))?;
+    // One transaction, two logical writes: the device's own key, and the provider peer.
+    apply_update(
+        auth,
+        &iface,
+        DeviceUpdate::new()
+            .set_private_key(parse_key(&up.private_key)?)
+            .replace_peers()
+            .add_peer(peer),
+        &[device_write(&up.iface), peer_write(&up.iface, &up.peer_public_key)],
+        BACKEND,
+    )?;
     info!(name = %up.name, iface = %up.iface, endpoint = %endpoint, "upstream tunnel up");
     Ok(())
 }
@@ -113,17 +124,20 @@ async fn restore(up: &UpstreamSpec) -> Result<()> {
 /// rotates the address behind its hostname (AirVPN does) stranded the tunnel until a restart —
 /// kernel WireGuard just keeps retrying the stale address. This updates only the endpoint;
 /// keys and allowed-ips are untouched, so an unchanged address is a genuine no-op.
-async fn redial(up: &UpstreamSpec) -> Result<()> {
+async fn redial(auth: &MutationAuthority, up: &UpstreamSpec) -> Result<()> {
     let iface = InterfaceName::from_str(&up.iface)
         .map_err(|e| anyhow::anyhow!("invalid interface name {}: {e:?}", up.iface))?;
     let endpoint = resolve_endpoint(&up.endpoint)?;
     let peer = PeerConfigBuilder::new(&parse_key(&up.peer_public_key)?)
         .set_endpoint(endpoint)
         .set_persistent_keepalive_interval(up.keepalive);
-    DeviceUpdate::new()
-        .add_peer(peer)
-        .apply(&iface, BACKEND)
-        .with_context(|| format!("re-dialing {iface}"))?;
+    apply_update(
+        auth,
+        &iface,
+        DeviceUpdate::new().add_peer(peer),
+        &[peer_write(&up.iface, &up.peer_public_key)],
+        BACKEND,
+    )?;
     info!(name = %up.name, endpoint = %endpoint, "upstream re-dialed");
     Ok(())
 }

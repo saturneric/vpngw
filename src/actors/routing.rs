@@ -14,6 +14,7 @@ use crate::controller::diff::Action;
 use crate::controller::state::RoutingState;
 use crate::net::plan::{Family, PolicyPlan, RouteSpec};
 use crate::net::routing::Selector;
+use crate::net::authority::MutationAuthority;
 use crate::netlink;
 
 /// Read the policy rules and the default routes in the tables this plan owns.
@@ -39,13 +40,17 @@ pub async fn observe(plan: &PolicyPlan) -> Result<RoutingState> {
     Ok(RoutingState { rules, routes })
 }
 
-pub async fn perform(action: &Action, _plan: &PolicyPlan) -> Result<()> {
+pub async fn perform(
+    auth: &MutationAuthority,
+    action: &Action,
+    _plan: &PolicyPlan,
+) -> Result<()> {
     let handle = netlink::connect()?;
     match action {
         // Removals are ordered before additions by the controller, so a stale rule at the same
         // priority can never shadow the rule replacing it.
         Action::RemoveOwnedPolicyRule(r) => {
-            netlink::del_policy_rule(&handle, r).await?;
+            netlink::del_policy_rule(auth, &handle, r).await?;
             info!(rule = ?r, "removed stale policy rule");
             Ok(())
         }
@@ -53,10 +58,10 @@ pub async fn perform(action: &Action, _plan: &PolicyPlan) -> Result<()> {
             for v6 in [false, true] {
                 match &r.selector {
                     Selector::FwMark(m) => {
-                        netlink::add_fwmark_rule(&handle, *m, r.table, r.priority, v6).await?
+                        netlink::add_fwmark_rule(auth, &handle, *m, r.table, r.priority, v6).await?
                     }
                     Selector::Iif(i) => {
-                        netlink::add_iif_rule(&handle, i, r.table, r.priority, v6).await?
+                        netlink::add_iif_rule(auth, &handle, i, r.table, r.priority, v6).await?
                     }
                 }
             }
@@ -67,8 +72,15 @@ pub async fn perform(action: &Action, _plan: &PolicyPlan) -> Result<()> {
             let idx = netlink::link_index(&handle, &spec.oif)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("interface {} not found", spec.oif))?;
-            netlink::add_default_route(&handle, idx, spec.table, spec.family == Family::V6)
-                .await?;
+            netlink::add_default_route(
+                auth,
+                &handle,
+                &spec.oif,
+                idx,
+                spec.table,
+                spec.family == Family::V6,
+            )
+            .await?;
             info!(table = spec.table, dev = %spec.oif, "installed default route");
             Ok(())
         }
@@ -80,11 +92,11 @@ pub async fn perform(action: &Action, _plan: &PolicyPlan) -> Result<()> {
 ///
 /// The per-egress routing *tables* are left as they are: with no rule pointing at them they
 /// are inert, and they get re-populated idempotently on the next start.
-pub async fn teardown(plan: &PolicyPlan) -> Result<()> {
+pub async fn teardown(auth: &MutationAuthority, plan: &PolicyPlan) -> Result<()> {
     let handle = netlink::connect()?;
     let mut removed = 0;
     for r in &plan.routing.rules {
-        if netlink::del_policy_rule(&handle, r).await.is_ok() {
+        if netlink::del_policy_rule(auth, &handle, r).await.is_ok() {
             removed += 1;
         }
     }

@@ -16,6 +16,7 @@ use tracing::info;
 
 use crate::controller::diff::Action;
 use crate::controller::state::{FirewallPresent, FirewallState};
+use crate::net::authority::MutationAuthority;
 use crate::net::firewall;
 use crate::net::plan::PolicyPlan;
 
@@ -249,13 +250,18 @@ fn expr_to_net(e: &Expression<'_>) -> Option<ipnet::IpNet> {
 }
 
 /// Carry out a firewall action.
-pub async fn perform(action: &Action, plan: &PolicyPlan) -> Result<()> {
+pub async fn perform(
+    auth: &MutationAuthority,
+    action: &Action,
+    plan: &PolicyPlan,
+) -> Result<()> {
     let fw = plan.firewall.clone();
     match action {
         Action::RestoreFirewallTable => {
             // Only when the table is genuinely absent: this render resets it, which cascades
             // away every resolver-learned element.
-            tokio::task::spawn_blocking(move || firewall::apply(&fw)).await??;
+            let auth = auth.clone();
+            tokio::task::spawn_blocking(move || firewall::apply(&auth, &fw)).await??;
             info!("firewall table installed");
             Ok(())
         }
@@ -269,14 +275,18 @@ pub async fn perform(action: &Action, plan: &PolicyPlan) -> Result<()> {
                     p.static_sets.keys().chain(p.dynamic_sets.iter()).cloned().collect()
                 })
                 .unwrap_or_default();
-            tokio::task::spawn_blocking(move || firewall::apply_static_update(&fw, &owned))
-                .await??;
+            let auth = auth.clone();
+            tokio::task::spawn_blocking(move || {
+                firewall::apply_static_update(&auth, &fw, &owned)
+            })
+            .await??;
             Ok(())
         }
         other => anyhow::bail!("firewall actor cannot perform {other:?}"),
     }
 }
 
-pub async fn teardown() -> Result<()> {
-    tokio::task::spawn_blocking(firewall::teardown).await?
+pub async fn teardown(auth: &MutationAuthority) -> Result<()> {
+    let auth = auth.clone();
+    tokio::task::spawn_blocking(move || firewall::teardown(&auth)).await?
 }

@@ -11,14 +11,16 @@
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use tracing::info;
 use wireguard_control::{Backend, Device, DeviceUpdate, InterfaceName, Key, PeerConfigBuilder};
 
 use crate::controller::diff::Action;
 use crate::controller::state::{ObservedPeer, WireGuardPresent, WireGuardState};
 use crate::net::plan::{PeerSpec, PolicyPlan};
+use crate::net::authority::MutationAuthority;
 use crate::netlink;
+use crate::wg::apply::{apply_update, device_write, peer_removal, peer_write};
 
 const BACKEND: Backend = Backend::Kernel;
 
@@ -52,7 +54,11 @@ pub async fn observe(plan: &PolicyPlan) -> WireGuardState {
     }))
 }
 
-pub async fn perform(action: &Action, plan: &PolicyPlan) -> Result<()> {
+pub async fn perform(
+    auth: &MutationAuthority,
+    action: &Action,
+    plan: &PolicyPlan,
+) -> Result<()> {
     let dev = &plan.device;
     let iface = InterfaceName::from_str(&dev.iface)
         .map_err(|e| anyhow::anyhow!("invalid interface name {}: {e:?}", dev.iface))?;
@@ -60,60 +66,66 @@ pub async fn perform(action: &Action, plan: &PolicyPlan) -> Result<()> {
     match action {
         Action::RestoreDevice => {
             let handle = netlink::connect()?;
-            let idx = netlink::ensure_wireguard_link(&handle, &dev.iface).await?;
-            netlink::set_up(&handle, idx).await?;
+            let idx = netlink::ensure_wireguard_link(auth, &handle, &dev.iface).await?;
+            netlink::set_up(auth, &handle, &dev.iface, idx).await?;
             if let Some(mtu) = dev.mtu {
-                netlink::set_mtu(&handle, idx, mtu).await?;
+                netlink::set_mtu(auth, &handle, &dev.iface, idx, mtu).await?;
             }
             for a in &dev.addrs {
-                netlink::ensure_address(&handle, idx, a.addr(), a.prefix_len()).await?;
+                netlink::ensure_address(auth, &handle, &dev.iface, idx, a.addr(), a.prefix_len())
+                    .await?;
             }
             // Key and port together, so a freshly created device is usable in one update.
-            DeviceUpdate::new()
-                .set_private_key(parse_key(&dev.private_key)?)
-                .set_listen_port(dev.listen_port)
-                .apply(&iface, BACKEND)
-                .with_context(|| format!("configuring {iface}"))?;
+            apply_update(
+                auth,
+                &iface,
+                DeviceUpdate::new()
+                    .set_private_key(parse_key(&dev.private_key)?)
+                    .set_listen_port(dev.listen_port),
+                &[device_write(&dev.iface)],
+                BACKEND,
+            )?;
             info!(iface = %dev.iface, "device plane restored");
             Ok(())
         }
-        Action::SetDeviceKey => {
-            DeviceUpdate::new()
-                .set_private_key(parse_key(&dev.private_key)?)
-                .apply(&iface, BACKEND)
-                .with_context(|| format!("setting private key on {iface}"))?;
-            Ok(())
-        }
-        Action::SetListenPort(p) => {
-            DeviceUpdate::new()
-                .set_listen_port(*p)
-                .apply(&iface, BACKEND)
-                .with_context(|| format!("setting listen port on {iface}"))?;
-            Ok(())
-        }
+        Action::SetDeviceKey => apply_update(
+            auth,
+            &iface,
+            DeviceUpdate::new().set_private_key(parse_key(&dev.private_key)?),
+            &[device_write(&dev.iface)],
+            BACKEND,
+        ),
+        Action::SetListenPort(p) => apply_update(
+            auth,
+            &iface,
+            DeviceUpdate::new().set_listen_port(*p),
+            &[device_write(&dev.iface)],
+            BACKEND,
+        ),
         Action::EnsureDeviceAddress(net) => {
             let handle = netlink::connect()?;
             let idx = netlink::link_index(&handle, &dev.iface)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("interface {} not found", dev.iface))?;
-            netlink::ensure_address(&handle, idx, net.addr(), net.prefix_len()).await
+            netlink::ensure_address(auth, &handle, &dev.iface, idx, net.addr(), net.prefix_len())
+                .await
         }
         // Add and update are the same kernel operation: re-adding an existing public key
         // modifies it in place without resetting its session.
-        Action::AddPeer(spec) | Action::UpdatePeer(spec) => {
-            DeviceUpdate::new()
-                .add_peer(peer_config(spec)?)
-                .apply(&iface, BACKEND)
-                .with_context(|| format!("applying peer to {iface}"))?;
-            Ok(())
-        }
-        Action::RemovePeer(pubkey) => {
-            DeviceUpdate::new()
-                .remove_peer_by_key(&parse_key(pubkey)?)
-                .apply(&iface, BACKEND)
-                .with_context(|| format!("removing peer from {iface}"))?;
-            Ok(())
-        }
+        Action::AddPeer(spec) | Action::UpdatePeer(spec) => apply_update(
+            auth,
+            &iface,
+            DeviceUpdate::new().add_peer(peer_config(spec)?),
+            &[peer_write(&dev.iface, &spec.public_key)],
+            BACKEND,
+        ),
+        Action::RemovePeer(pubkey) => apply_update(
+            auth,
+            &iface,
+            DeviceUpdate::new().remove_peer_by_key(&parse_key(pubkey)?),
+            &[peer_removal(&dev.iface, pubkey)],
+            BACKEND,
+        ),
         other => anyhow::bail!("wireguard actor cannot perform {other:?}"),
     }
 }
@@ -124,9 +136,9 @@ pub async fn perform(action: &Action, plan: &PolicyPlan) -> Result<()> {
 /// the worst combination: connected clients keep forwarding through `main` straight out the
 /// uplink with no kill-switch. Taking the interface away means there is nothing left to
 /// forward.
-pub async fn teardown(plan: &PolicyPlan) -> Result<()> {
+pub async fn teardown(auth: &MutationAuthority, plan: &PolicyPlan) -> Result<()> {
     let handle = netlink::connect()?;
-    netlink::del_link(&handle, &plan.device.iface).await
+    netlink::del_link(auth, &handle, &plan.device.iface).await
 }
 
 fn peer_config(spec: &PeerSpec) -> Result<PeerConfigBuilder> {

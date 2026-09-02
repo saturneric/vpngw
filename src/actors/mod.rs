@@ -25,7 +25,9 @@ use anyhow::Result;
 use async_trait::async_trait;
 
 use crate::controller::diff::Action;
+use crate::controller::executor::ActionCtx;
 use crate::controller::state::KernelSnapshot;
+use crate::net::authority::MutationAuthority;
 use crate::net::plan::PolicyPlan;
 
 /// The controller's window onto the machine.
@@ -39,10 +41,14 @@ pub trait Kernel: Send + Sync + 'static {
     async fn observe(&self, plan: &PolicyPlan) -> Result<KernelSnapshot>;
 
     /// Carry out one action. Should be the smallest safe change that satisfies it.
-    async fn perform(&self, action: &Action, plan: &PolicyPlan) -> Result<()>;
+    ///
+    /// The [`ActionCtx`] is the actor's permission to touch the kernel at all, and only
+    /// [`crate::controller::executor`] can produce one. An actor that wanted to mutate outside
+    /// a planned action would have nothing to pass to the helpers that do the mutating.
+    async fn perform(&self, ctx: &ActionCtx, action: &Action, plan: &PolicyPlan) -> Result<()>;
 
     /// Remove everything we installed, in the order that never opens a leak.
-    async fn teardown(&self, plan: &PolicyPlan) -> Result<()>;
+    async fn teardown(&self, auth: &MutationAuthority, plan: &PolicyPlan) -> Result<()>;
 }
 
 /// The real kernel, composed of the four subsystem actors.
@@ -71,24 +77,33 @@ impl Kernel for RealKernel {
         })
     }
 
-    async fn perform(&self, action: &Action, plan: &PolicyPlan) -> Result<()> {
+    async fn perform(&self, ctx: &ActionCtx, action: &Action, plan: &PolicyPlan) -> Result<()> {
+        let auth = ctx.authority();
         match action.subsystem() {
-            crate::controller::diff::Subsystem::Firewall => firewall::perform(action, plan).await,
-            crate::controller::diff::Subsystem::Routing => routing::perform(action, plan).await,
-            crate::controller::diff::Subsystem::Upstream => upstream::perform(action, plan).await,
-            crate::controller::diff::Subsystem::Device => wireguard::perform(action, plan).await,
+            crate::controller::diff::Subsystem::Firewall => {
+                firewall::perform(&auth, action, plan).await
+            }
+            crate::controller::diff::Subsystem::Routing => {
+                routing::perform(&auth, action, plan).await
+            }
+            crate::controller::diff::Subsystem::Upstream => {
+                upstream::perform(&auth, action, plan).await
+            }
+            crate::controller::diff::Subsystem::Device => {
+                wireguard::perform(&auth, action, plan).await
+            }
         }
     }
 
-    async fn teardown(&self, plan: &PolicyPlan) -> Result<()> {
+    async fn teardown(&self, auth: &MutationAuthority, plan: &PolicyPlan) -> Result<()> {
         // Device first: with `wg0` gone nothing can enter, so the kill-switch and policy rules
         // can come down behind it without ever exposing a forwarding path. The reverse order
         // would open exactly the leak this teardown exists to avoid.
         let mut first_err = None;
         for r in [
-            wireguard::teardown(plan).await,
-            firewall::teardown().await,
-            routing::teardown(plan).await,
+            wireguard::teardown(auth, plan).await,
+            firewall::teardown(auth).await,
+            routing::teardown(auth, plan).await,
         ] {
             if let Err(e) = r {
                 tracing::warn!(error = %e, "teardown step failed");
