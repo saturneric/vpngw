@@ -115,8 +115,19 @@ impl Handle {
         }
     }
 
+    /// The controller's last published status — or `Phase::Stopped`, if there is no longer a
+    /// controller to publish one.
+    ///
+    /// The event receiver lives in the run task and nowhere else, so a closed channel means the
+    /// loop has exited. The watch channel cannot say this itself: its sender died with the task,
+    /// leaving `borrow()` returning the last healthy status forever, which is how a panicked
+    /// controller kept `/api/health` at 200 and the container HEALTHCHECK green.
     pub fn status(&self) -> ControllerStatus {
-        self.status.borrow().clone()
+        let mut status = self.status.borrow().clone();
+        if self.events.is_closed() {
+            status.phase = Phase::Stopped;
+        }
+        status
     }
 
     /// Run exactly one pass and return the status it published.
@@ -146,6 +157,13 @@ impl Handle {
     ///
     /// Used by API mutations so the response can honestly say whether the change reached the
     /// kernel, instead of reporting success the moment the database row was written.
+    ///
+    /// Three outcomes, and the third used not to exist: converged, the deadline passed, or
+    /// there is no controller left to converge. A closed watch channel makes `changed()` return
+    /// immediately and forever, and only an *elapsed* timeout was treated as a reason to stop —
+    /// so once the event loop was gone this spun a runtime worker at full tilt and never
+    /// answered, taking the request that called it with it. It cannot converge without a
+    /// controller, so say so.
     pub async fn wait_converged(&self, generation: u64, timeout: Duration) -> bool {
         let mut rx = self.status.clone();
         let deadline = tokio::time::Instant::now() + timeout;
@@ -156,8 +174,10 @@ impl Handle {
                     return true;
                 }
             }
-            if tokio::time::timeout_at(deadline, rx.changed()).await.is_err() {
-                return false;
+            match tokio::time::timeout_at(deadline, rx.changed()).await {
+                Ok(Ok(())) => {}            // a new status; look again
+                Ok(Err(_)) => return false, // the controller is gone
+                Err(_) => return false,     // the deadline passed
             }
         }
     }

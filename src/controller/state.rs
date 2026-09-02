@@ -459,6 +459,13 @@ pub enum Phase {
     Reconciling,
     /// Actions failed, or the same drift has survived several passes.
     Degraded,
+    /// The event loop is gone: nothing is reconciling, and nothing will be.
+    ///
+    /// Never *published* — the controller cannot report its own death, and the watch channel
+    /// freezes at whatever it last said. [`crate::controller::Handle::status`] substitutes this
+    /// when the event channel has closed, which happens only when the receiver went with the
+    /// task. Without it a dead controller reads as the healthy one it used to be.
+    Stopped,
 }
 
 /// Per-upstream health, with the evidence behind the verdict.

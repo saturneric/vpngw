@@ -56,6 +56,9 @@ pub fn phase(p: Phase) -> EvidencePhase {
         Phase::Converged => EvidencePhase::Converged,
         Phase::Reconciling => EvidencePhase::Reconciling,
         Phase::Degraded => EvidencePhase::Degraded,
+        // Unreachable: `Stopped` is synthesised by `Handle::status` for a reader, never
+        // published, so nothing ever converts it. The evidence schema keeps its three variants.
+        Phase::Stopped => EvidencePhase::Degraded,
     }
 }
 

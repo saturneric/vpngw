@@ -83,12 +83,19 @@ async fn env(with_controller: bool) -> Env {
         store.set_table(&u.name, 0x2000_0000 + i as u32).unwrap();
     }
 
+    // The marks and table ids the daemon would have resolved at startup, adopted from the store
+    // rather than allocated afresh — exactly what a second boot over this state dir does.
+    let marks = vpngw::net::marks::Marks::resolve(&cfg, &store).await.expect("marks resolve");
+    let tables = vpngw::net::tables::Tables::resolve(&cfg, &store).await.expect("tables resolve");
+    let store = Arc::new(tokio::sync::Mutex::new(store));
+
     let ctrl = if with_controller {
         let kernel = Arc::new(FakeKernel::new(&plan, InitialState::Converged));
-        let build: controller::PlanBuilder = {
-            let plan = plan.clone();
-            Arc::new(move |generation| Ok(PolicyPlan { generation, ..plan.clone() }))
-        };
+        // The daemon's own builder, not a stand-in: every test builder in this tree is a
+        // closure over a pre-made plan, which is why nothing caught the store-reading one
+        // panicking the moment a peer was added to a live gateway.
+        let build =
+            vpngw::net::desired::builder(cfg.clone(), "eth0".into(), marks, tables, store.clone());
         Some(controller::start(kernel, plan.clone(), build).await.expect("controller starts"))
     } else {
         None
@@ -103,7 +110,7 @@ async fn env(with_controller: bool) -> Env {
             provenance: Arc::new(Default::default()),
         }),
         base: ConfigHandle::new(cfg),
-        store: Arc::new(tokio::sync::Mutex::new(store)),
+        store,
         ctrl,
         plan,
         path,
@@ -307,4 +314,46 @@ async fn without_a_controller_the_change_is_written_and_honestly_described() {
     assert!(out.detail.contains("next start"), "{}", out.detail);
     let _ = &env.dir;
     let _ = &env.plan;
+}
+
+/// Adding a device must not kill the controller.
+///
+/// `Event::PeersChanged` is sent from exactly one place in the daemon — `api::resync`, after the
+/// store row is committed — and the controller answers it by calling the plan builder. The
+/// daemon's builder reads the store behind a `tokio::sync::Mutex`, so calling it inline on a
+/// runtime worker panicked the event loop on the first peer ever added to a live gateway: the
+/// data plane stayed up, nothing reconciled again for the life of the process, and `/api/health`
+/// went on serving the last status the dead task had published.
+///
+/// So this asserts both halves: the generation advances and converges, and the controller is
+/// still there afterwards to say so.
+///
+/// Multi-threaded on purpose, because that is the runtime the daemon has and the two runtimes
+/// fail differently: on a multi-thread worker the builder's `blocking_lock` panics, exactly as
+/// the gateway did; on the single-threaded runtime `#[tokio::test]` gives by default it simply
+/// blocks the only thread there is, and this test hangs forever instead of failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adding_a_peer_rebuilds_the_plan_without_killing_the_controller() {
+    let env = env(true).await;
+    let ctrl = env.ctrl.as_ref().expect("controller");
+    let before = ctrl.status().desired_generation;
+
+    // The store row first, exactly as the API commits it before notifying.
+    let created = {
+        let store = env.store.lock().await;
+        store.create_peer(&env.base.current(), "laptop").expect("peer created")
+    };
+    ctrl.notify(controller::Event::PeersChanged);
+
+    assert!(
+        ctrl.wait_converged(before + 1, std::time::Duration::from_secs(5)).await,
+        "the peer should reach the kernel: {:?}",
+        ctrl.status()
+    );
+    assert_ne!(
+        ctrl.status().phase,
+        vpngw::controller::state::Phase::Stopped,
+        "the controller is still running"
+    );
+    assert!(!created.public_key.is_empty());
 }

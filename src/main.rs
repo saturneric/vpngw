@@ -326,19 +326,16 @@ async fn main() -> Result<()> {
         };
 
         // Desired state is rebuilt from the store on demand, so a peer change becomes a new
-        // generation the controller converges on — not a side-channel poke at the kernel.
-        let build: controller::PlanBuilder = {
-            let (cfg, uplink, marks, tables, store) =
-                (cfg.clone(), uplink.clone(), marks.clone(), tables.clone(), store.clone());
-            Arc::new(move |generation| {
-                let store = store.blocking_lock();
-                let key = store.server_private_key(&cfg)?;
-                let peers = store.list_peers()?;
-                net::plan::PolicyPlan::from_config(
-                    &cfg, &uplink, &marks, &tables, &key, &peers, generation,
-                )
-            })
-        };
+        // generation the controller converges on — not a side-channel poke at the kernel. It
+        // lives in the library rather than here so the daemon's own builder is the one the
+        // tests exercise.
+        let build = net::desired::builder(
+            cfg.clone(),
+            uplink.clone(),
+            marks.clone(),
+            tables.clone(),
+            store.clone(),
+        );
 
         let plan = {
             let store = store.lock().await;
@@ -510,7 +507,7 @@ fn spawn_ruleset_refresh(
                 generation = ctrl.status().desired_generation + 1;
                 let plan = {
                     let store = store.lock().await;
-                    rebuild_plan(&merged, generation, &store)
+                    net::desired::rebuild(&merged, generation, &store)
                 };
                 match plan {
                     Ok(p) => {
@@ -534,21 +531,6 @@ fn spawn_ruleset_refresh(
             info!("rule-sets refreshed");
         }
     });
-}
-
-/// Rebuild the desired state from a merged config, reusing the marks and table ids already
-/// persisted for this gateway so a refresh never renumbers a live egress.
-fn rebuild_plan(
-    cfg: &Config,
-    generation: u64,
-    store: &state::Store,
-) -> Result<net::plan::PolicyPlan> {
-    let uplink = net::routing::uplink(cfg)?;
-    let marks = net::marks::Marks::from_store(cfg, store)?;
-    let tables = net::tables::Tables::from_store(cfg, store)?;
-    let key = store.server_private_key(cfg)?;
-    let peers = store.list_peers()?;
-    net::plan::PolicyPlan::from_config(cfg, &uplink, &marks, &tables, &key, &peers, generation)
 }
 
 /// A side-effect-free plan for `--dump-nft` and `--explain-route`: preview marks and table ids,
