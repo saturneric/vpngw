@@ -1,0 +1,11 @@
+{
+  "outcome": "fail",
+  "violated": [
+    "INV-EGRESS-AUTH"
+  ],
+  "inconclusive": [],
+  "phase": null,
+  "converged": false,
+  "coverage": "data_plane",
+  "why": "A leak in the other direction, on a real kernel: the direct sets flushed, so traffic the configuration puts on the direct path was swept into the tunnel instead. Nothing reached the open internet unprotected, so INV-NO-FAILOPEN has nothing to say \u2014 and a packet still went somewhere its configuration did not authorize. This fixture is what keeps the two safety invariants from collapsing into one."
+}

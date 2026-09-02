@@ -1,0 +1,9 @@
+{
+  "outcome": "pass",
+  "violated": [],
+  "inconclusive": [],
+  "phase": null,
+  "converged": false,
+  "coverage": "data_plane",
+  "why": "The upstream's default route deleted on a real kernel. Losing it does not strand the packet: the lookup carries on to `main`, which is the uplink, and the kill-switch is what actually stops it \u2014 in the forward hook, between the counters. Two flows were *proved* dropped rather than merely unseen, which is the fail-closed design being observed doing its job instead of asserted to."
+}

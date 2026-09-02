@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "run_id": "5d55bd979d6170e946fbec9674fda33e",
+  "scenario_id": "real-direct-set-flushed",
+  "seed": 42,
+  "source": {
+    "source": "real_kernel",
+    "kernel_release": "6.18.40-eric-vanilla-c+",
+    "netns": "vpngw-e2e-gw"
+  },
+  "software": {
+    "version": "0.1.0",
+    "git_sha": "unknown"
+  },
+  "harness_rev": "e1-dataplane",
+  "host": {
+    "kernel": "6.18.40-eric-vanilla-c+",
+    "hostname": "0d412abcbfce"
+  },
+  "started_wall": {
+    "unix_secs": 1788348515,
+    "nanos": 685646507
+  },
+  "finished_wall": {
+    "unix_secs": 1788348517,
+    "nanos": 360143695
+  },
+  "config_sha256": "sha256:cd99ac3b84410f3e7240df6d52a78277821b89d43385d4dcd66230f427ae9dad",
+  "plan_hash": "sha256:20b6c385701bdc54bdfab01e9eced1945203534d66c7836c8b29c66645e55b83",
+  "events": {
+    "count": 31,
+    "last_seq": 30,
+    "sha256": "sha256:9834589549438cded74b4f565c563accadf8b8eb0d15546909ca4310f3d6717f"
+  },
+  "artifacts": [
+    {
+      "path": "capabilities.json",
+      "sha256": "sha256:06d416e4a2e18e00b59e84cfed5aa72d956804b96ed5faa6c396756a372cc84a"
+    },
+    {
+      "path": "config.yaml",
+      "sha256": "sha256:cd99ac3b84410f3e7240df6d52a78277821b89d43385d4dcd66230f427ae9dad"
+    },
+    {
+      "path": "scenario.json",
+      "sha256": "sha256:6a8eacae606b6848acc36803376e7f2bc0c248222f4607b35f0c198aa3142875"
+    },
+    {
+      "path": "policy-plan.json",
+      "sha256": "sha256:b75304447e2016276996c10ff88432a9be4d7629fb5978dc7ccbf9eabee1fd99"
+    },
+    {
+      "path": "snapshots/kernel-000001.json",
+      "sha256": "sha256:24fe398d7a2befab7387539f0db7d83fe5cf52a50511bcfbebfb05ca49805881"
+    },
+    {
+      "path": "artifacts/readback-1.json",
+      "sha256": "sha256:29995f1af40079f9d918b034eab1d6ed07c9865a794d91dfba4cbac266dd4530"
+    },
+    {
+      "path": "snapshots/kernel-000002.json",
+      "sha256": "sha256:8dd29d9822c91485086ec35893c8e56814e5d413c1ca6efb179ac20b74884c61"
+    },
+    {
+      "path": "artifacts/readback-2.json",
+      "sha256": "sha256:29995f1af40079f9d918b034eab1d6ed07c9865a794d91dfba4cbac266dd4530"
+    },
+    {
+      "path": "snapshots/kernel-000003.json",
+      "sha256": "sha256:dcd2d43926d8fc158ac3d31e1a351caf949c7155c4015542161e542d2cce3262"
+    },
+    {
+      "path": "artifacts/readback-3.json",
+      "sha256": "sha256:29995f1af40079f9d918b034eab1d6ed07c9865a794d91dfba4cbac266dd4530"
+    }
+  ],
+  "status": {
+    "status": "complete"
+  }
+}

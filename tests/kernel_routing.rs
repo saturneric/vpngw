@@ -16,10 +16,13 @@
 //! available, so `cargo test` stays green anywhere.
 
 mod common;
+#[path = "common/tier.rs"]
+mod tier;
 
 use std::process::Command;
 
-use common::{example, plan_for, two_upstream};
+use common::{direct_default, example, plan_for, two_upstream};
+use tier::{Skip, Tier};
 use vpngw::config::Config;
 use vpngw::net::plan::PolicyPlan;
 use vpngw::net::sim::{Disposition, Flow, Simulator};
@@ -42,17 +45,14 @@ fn in_netns(script: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn have_netns() -> bool {
-    in_netns("ip link show lo >/dev/null").is_some()
-}
-
-macro_rules! skip_without_netns {
-    () => {
-        if !have_netns() {
-            eprintln!("skipping: no usable network namespace (needs `unshare -rn` and iproute2)");
-            return;
-        }
-    };
+/// What this tier needs: one unprivileged network namespace.
+fn probe() -> Result<(), Skip> {
+    match in_netns("ip link show lo >/dev/null") {
+        Some(_) => Ok(()),
+        None => Err(Skip::Capability(
+            "no usable network namespace (needs `unshare -rn` and iproute2)".into(),
+        )),
+    }
 }
 
 /// Shell commands that build the plan's routing state in a namespace.
@@ -205,7 +205,7 @@ fn compare(plan: &PolicyPlan, cfg: &Config, sim: &Simulator) -> Option<Vec<Compa
 
 #[test]
 fn the_kernel_chooses_the_interface_and_table_the_oracle_predicts() {
-    skip_without_netns!();
+    require_tier!(Tier::KernelRouting, probe);
 
     for cfg in [example(), two_upstream()] {
         let plan = plan_for(&cfg);
@@ -255,7 +255,7 @@ fn the_kernel_chooses_the_interface_and_table_the_oracle_predicts() {
 fn an_unmarked_client_flow_reaches_the_default_egress() {
     // The `iif` fallthrough rule, verified against the kernel rather than assumed. Only
     // destinations the oracle leaves unmarked exercise it.
-    skip_without_netns!();
+    require_tier!(Tier::KernelRouting, probe);
     let cfg = example();
     let plan = plan_for(&cfg);
     let sim = Simulator::new(plan.clone());
@@ -285,7 +285,7 @@ fn the_direct_mark_reaches_the_uplink_and_an_upstream_mark_does_not() {
     // The property the kill-switch relies on: only the direct mark selects the uplink, so a
     // drop rule keyed on "not the direct mark" is exactly a drop rule keyed on "leaving by the
     // uplink without permission".
-    skip_without_netns!();
+    require_tier!(Tier::KernelRouting, probe);
     let cfg = two_upstream();
     let plan = plan_for(&cfg);
     let sim = Simulator::new(plan.clone());
@@ -352,23 +352,30 @@ fn nft_check(json: &str) -> Option<Result<(), String>> {
     Some(Err(err))
 }
 
+/// What checking a ruleset needs: the `nft` binary, and a namespace it can build a cache in.
+fn nft_probe() -> Result<(), Skip> {
+    if !have_nft() {
+        // A package, not a kernel property: an image that was supposed to carry `nft` and does
+        // not is a broken pipeline rather than a machine that cannot.
+        return Err(Skip::Infra("`nft` is not installed".into()));
+    }
+    match nft_check("{\"nftables\":[]}") {
+        Some(_) => Ok(()),
+        None => Err(Skip::Capability("nft cannot reach a kernel here".into())),
+    }
+}
+
 #[test]
 fn the_rendered_ruleset_is_accepted_by_nft() {
     // Valid JSON is not the same as a valid ruleset: a malformed set element or an unsupported
     // expression is only rejected when `nft` actually parses it.
-    if !have_nft() {
-        eprintln!("skipping: `nft` is not installed");
-        return;
-    }
-    for cfg in [example(), two_upstream()] {
+    require_tier!(Tier::KernelRouting, nft_probe);
+    for cfg in [example(), two_upstream(), direct_default()] {
         let json = vpngw::net::firewall::ruleset(&plan_for(&cfg).firewall);
         match nft_check(&json) {
             Some(Ok(())) => {}
             Some(Err(err)) => panic!("nft rejected the rendered ruleset: {err}"),
-            None => {
-                eprintln!("skipping: nft cannot check a ruleset here (no usable namespace)");
-                return;
-            }
+            None => panic!("nft stopped being able to run half way through the check"),
         }
     }
 }

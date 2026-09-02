@@ -12,9 +12,13 @@
 //! will actually refuse a mistake. Needs root, `ip`, `nft`, `wg` and the WireGuard module, so it
 //! is `#[ignore]`d and skips itself when any of those is missing.
 
+#[path = "common/tier.rs"]
+mod tier;
+
 use std::path::PathBuf;
 
 use tempfile::TempDir;
+use tier::{Skip, Tier};
 use vpngw::verify::harness::deployment::{self, Options};
 use vpngw::verify::harness::topology;
 use vpngw_evidence::invariant::InvariantId;
@@ -31,33 +35,31 @@ fn helper_binary() -> PathBuf {
         .expect("the vpngw-test binary")
 }
 
-fn usable() -> bool {
+fn probe() -> Result<(), Skip> {
     let (root, netns, nft) = topology::capabilities();
-    if !(root && netns && nft) {
-        eprintln!("skipping: needs root, namespaces and nft (root={root} netns={netns} nft={nft})");
-        return false;
+    if !(root && netns) {
+        return Err(Skip::Capability(format!(
+            "needs root and namespaces (root={root} netns={netns})"
+        )));
     }
+    if !nft {
+        return Err(Skip::Infra("`nft` is not installed".into()));
+    }
+    // `wireguard-tools` is a package: an image that was supposed to carry it and does not is a
+    // broken pipeline, and this tier reporting success without running is how it stayed broken.
     if topology::sh("command -v wg >/dev/null 2>&1").is_err() {
-        eprintln!("skipping: the `wg` tool is not installed");
-        return false;
+        return Err(Skip::Infra("the `wg` tool is not installed".into()));
     }
+    // Whether the kernel has WireGuard is a property of the machine.
     if !deployment::wireguard_available() {
-        eprintln!("skipping: this kernel cannot create WireGuard interfaces");
-        return false;
+        return Err(Skip::Capability("this kernel cannot create WireGuard interfaces".into()));
     }
     if !helper_binary().exists() {
-        eprintln!("skipping: build the vpngw-test binary first (cargo build --bin vpngw-test)");
-        return false;
+        return Err(Skip::Infra(
+            "build the vpngw-test binary first (cargo build --bin vpngw-test)".into(),
+        ));
     }
-    true
-}
-
-macro_rules! skip_unless_usable {
-    () => {
-        if !usable() {
-            return;
-        }
-    };
+    Ok(())
 }
 
 fn run(scenario: &str) -> (TempDir, PathBuf) {
@@ -77,7 +79,7 @@ fn run(scenario: &str) -> (TempDir, PathBuf) {
 #[test]
 #[ignore = "needs root, nft and the wireguard module; run via scripts/test-kernel.sh"]
 fn the_controller_builds_the_whole_data_plane_from_nothing() {
-    skip_unless_usable!();
+    require_tier!(Tier::E2eEvidence, probe);
     let (_d, out) = run("deployment");
 
     let report = verify_bundle(&out);
@@ -148,7 +150,7 @@ fn the_controller_builds_the_whole_data_plane_from_nothing() {
 #[test]
 #[ignore = "needs root, nft and the wireguard module; run via scripts/test-kernel.sh"]
 fn the_cold_start_ordering_puts_the_firewall_in_before_the_device_exists() {
-    skip_unless_usable!();
+    require_tier!(Tier::E2eEvidence, probe);
     let (_d, out) = run("cold-start-order");
     let loaded = LoadedRun::load(&out).expect("bundle loads");
 
@@ -179,7 +181,7 @@ fn the_cold_start_ordering_puts_the_firewall_in_before_the_device_exists() {
 #[test]
 #[ignore = "needs root, nft and the wireguard module; run via scripts/test-kernel.sh"]
 fn the_deployment_bundle_verifies_from_the_command_line() {
-    skip_unless_usable!();
+    require_tier!(Tier::E2eEvidence, probe);
     let (_d, out) = run("deployment-cli");
 
     let status = std::process::Command::new(helper_binary())

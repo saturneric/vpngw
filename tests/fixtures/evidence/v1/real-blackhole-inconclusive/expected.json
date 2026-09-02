@@ -1,0 +1,11 @@
+{
+  "outcome": "inconclusive",
+  "violated": [],
+  "inconclusive": [
+    "INV-NO-FAILOPEN"
+  ],
+  "phase": null,
+  "converged": false,
+  "coverage": "data_plane",
+  "why": "The matched pair to real-route-gone-proved-drop, and the reason `Inconclusive` exists. A blackholed route discards the packet during the route lookup \u2014 before the forward hook, before any counter, before anything is watching. The symptom is identical (the probe never arrives) and the evidence is not: that run can prove a drop, this one can only say nothing was seen. Rounding this up to a pass is the single easiest way for the whole system to lie to its owner."
+}

@@ -22,10 +22,14 @@
 //! Run it with `scripts/test-kernel.sh`, which brings up the privileged container that can.
 
 mod common;
+#[path = "common/tier.rs"]
+mod tier;
 
+use std::path::PathBuf;
 use std::process::Command;
 
 use common::{example, plan_for};
+use tier::{Skip, Tier};
 use vpngw::net::plan::PolicyPlan;
 use vpngw::net::sim::{Disposition, Flow, Proto, Simulator};
 
@@ -50,21 +54,34 @@ fn sh(script: &str) -> Result<String, String> {
     }
 }
 
+/// The probe sender, re-executed inside the client namespace.
+///
+/// Deliberately this repository's own binary rather than `nc`. The packet tier reads "nothing
+/// was counted" as a drop, so a missing sender produces a perfect run in which no packet was
+/// ever emitted — every assertion satisfied, nothing tested. A tool that has to be present for
+/// the tests to build cannot go missing that way.
+fn helper_binary() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().and_then(|p| p.parent()).map(|p| p.join("vpngw-test")))
+        .expect("the target directory")
+}
+
 /// Whether this environment can host the harness at all.
-fn usable() -> bool {
+fn probe() -> Result<(), Skip> {
     if sh("command -v nft >/dev/null && command -v ip >/dev/null").is_err() {
-        eprintln!("skipping: `nft` and `ip` are both required");
-        return false;
+        return Err(Skip::Infra("`nft` and `ip` are both required".into()));
+    }
+    if !helper_binary().exists() {
+        return Err(Skip::Infra(
+            "build the vpngw-test binary first (cargo build --bin vpngw-test)".into(),
+        ));
     }
     // Creating a named namespace is the cheapest proof we have the privileges needed.
-    let probe = "vpngw-test-probe";
-    match sh(&format!("ip netns add {probe} && ip netns del {probe}")) {
-        Ok(_) => true,
-        Err(e) => {
-            eprintln!("skipping: cannot create network namespaces ({})", e.trim());
-            false
-        }
-    }
+    let ns = "vpngw-test-probe";
+    sh(&format!("ip netns add {ns} && ip netns del {ns}"))
+        .map(|_| ())
+        .map_err(|e| Skip::Capability(format!("cannot create network namespaces ({})", e.trim())))
 }
 
 fn teardown() {
@@ -150,13 +167,19 @@ fn build(plan: &PolicyPlan) -> Result<(), String> {
     std::fs::write(&path, &json).map_err(|e| format!("writing ruleset: {e}"))?;
     sh(&format!("ip netns exec {NS_GW} nft -j -f {}", path.display()))?;
 
-    // An observation table at forward priority +10, so it runs *after* the kill-switch: a
-    // packet the kill-switch dropped never reaches these counters, which is precisely the
-    // signal we want. A separate counter sits alongside the drop rule's chain to confirm the
-    // drop actually happened rather than the packet vanishing for another reason.
+    // Two observation chains straddling the kill-switch, which is what makes a drop provable
+    // rather than merely unobserved. `entered` runs at forward priority -10, before the
+    // kill-switch; the egress counters run at +10, after it. A packet counted entering and
+    // never leaving was dropped in between. A packet counted nowhere at all never arrived, and
+    // that is a different finding — the one a silently missing sender produces, and the one
+    // this tier used to report as a successful drop.
     let observe = format!(
         r#"
 table inet vpngw_test {{
+  chain forward_pre {{
+    type filter hook forward priority -10; policy accept;
+    iifname "{wg}" counter name "entered"
+  }}
   chain forward {{
     type filter hook forward priority 10; policy accept;
     iifname "{wg}" oifname "{uplink}" counter name "to_uplink"
@@ -166,6 +189,7 @@ table inet vpngw_test {{
     type filter hook input priority 10; policy accept;
     iifname "{wg}" udp dport {port} counter name "to_resolver"
   }}
+  counter entered {{ }}
   counter to_uplink {{ }}
   counter to_tunnel {{ }}
   counter to_resolver {{ }}
@@ -196,37 +220,42 @@ fn counter(name: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// All three counters at once.
-fn counters() -> (u64, u64, u64) {
-    (counter("to_uplink"), counter("to_tunnel"), counter("to_resolver"))
+/// Every counter at once: what entered the forward hook, and what left it where.
+type Counters = (u64, u64, u64, u64);
+
+fn counters() -> Counters {
+    (counter("entered"), counter("to_uplink"), counter("to_tunnel"), counter("to_resolver"))
 }
 
 /// Send one UDP datagram from the client namespace to `dst:port`.
+///
+/// A failure to *spawn* the sender is fatal, not a quiet zero. This tier reads silence as a
+/// drop, so a sender that never ran would turn every kill-switch assertion into a tautology.
 fn send(dst: &str, port: u16) {
-    // `-w1` bounds the wait; nothing answers, and we only care that the packet was emitted.
-    let _ = sh(&format!(
-        "ip netns exec {NS_CLIENT} sh -c 'echo probe | timeout 1 nc -u -w1 {dst} {port} || true'"
-    ));
+    let exe = helper_binary();
+    sh(&format!(
+        "ip netns exec {NS_CLIENT} {} send --to {dst}:{port} --payload probe",
+        exe.display()
+    ))
+    .unwrap_or_else(|e| panic!("could not send a probe to {dst}:{port}: {e}"));
 }
 
 /// What actually happened to the last packet, expressed as the oracle's vocabulary.
-fn observed(before: (u64, u64, u64), after: (u64, u64, u64)) -> Option<Disposition> {
-    let (du, dt, dr) = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+///
+/// `None` means the evidence does not settle it, and the caller fails rather than guessing.
+fn observed(before: Counters, after: Counters) -> Option<Disposition> {
+    let (de, du, dt, dr) =
+        (after.0 - before.0, after.1 - before.1, after.2 - before.2, after.3 - before.3);
     match (du > 0, dt > 0, dr > 0) {
         (true, false, false) | (false, true, false) => Some(Disposition::Forwarded),
+        // Redirected traffic goes to the local socket and never reaches the forward hook, so
+        // `entered` says nothing about it either way.
         (false, false, true) => Some(Disposition::Redirected),
-        // Nothing counted: the packet was dropped before the observation hook.
-        (false, false, false) => Some(Disposition::Dropped),
-        _ => None, // ambiguous; the caller fails
+        // Counted entering and never counted leaving: dropped in between, which is where the
+        // kill-switch is. Counted nowhere: it never arrived, and nothing is proved.
+        (false, false, false) if de > 0 => Some(Disposition::Dropped),
+        _ => None,
     }
-}
-
-macro_rules! skip_unless_usable {
-    () => {
-        if !usable() {
-            return;
-        }
-    };
 }
 
 /// Destinations spanning each expected outcome for the example config.
@@ -235,7 +264,7 @@ const PROBES: &[&str] = &["1.1.1.1", "10.1.2.3", "93.184.216.34"];
 #[test]
 #[ignore = "needs root and nft; run via scripts/test-kernel.sh"]
 fn packets_take_the_interface_the_oracle_predicts() {
-    skip_unless_usable!();
+    require_tier!(Tier::KernelPackets, probe);
     let cfg = example();
     let plan = plan_for(&cfg);
     let sim = Simulator::new(plan.clone());
@@ -258,7 +287,7 @@ fn packets_take_the_interface_the_oracle_predicts() {
         // For a forwarded packet, check it left by the *predicted* interface, not merely that
         // it left.
         if d.disposition == Disposition::Forwarded {
-            let via_uplink = after.0 > before.0;
+            let via_uplink = after.1 > before.1;
             let expected_uplink = d.oif.as_deref() == Some(plan.firewall.uplink.as_str());
             assert_eq!(via_uplink, expected_uplink, "{dst}: wrong egress interface");
         }
@@ -269,7 +298,7 @@ fn packets_take_the_interface_the_oracle_predicts() {
 #[test]
 #[ignore = "needs root and nft; run via scripts/test-kernel.sh"]
 fn client_dns_is_redirected_to_the_local_resolver() {
-    skip_unless_usable!();
+    require_tier!(Tier::KernelPackets, probe);
     let cfg = example();
     let plan = plan_for(&cfg);
     let sim = Simulator::new(plan.clone());
@@ -295,7 +324,7 @@ fn the_killswitch_drops_uplink_bound_traffic_when_policy_rules_are_gone() {
     // The verdict `ip route get` cannot establish. With the policy rules removed, client
     // traffic falls through to `main` and heads for the uplink unmarked — and must be dropped
     // rather than leaked.
-    skip_unless_usable!();
+    require_tier!(Tier::KernelPackets, probe);
     let cfg = example();
     let plan = plan_for(&cfg);
     build(&plan).expect("harness must build");
@@ -332,7 +361,7 @@ fn the_killswitch_drops_uplink_bound_traffic_when_policy_rules_are_gone() {
     let before = counters();
     send("10.1.2.3", 4444);
     let after = counters();
-    assert!(after.0 > before.0, "a direct-marked flow must still reach the uplink");
+    assert!(after.1 > before.1, "a direct-marked flow must still reach the uplink");
 
     teardown();
 }
@@ -344,7 +373,7 @@ fn the_ruleset_installs_before_wg0_exists_and_matches_once_it_appears() {
     // `wg0` is created, so there is never a window where the interface can forward without the
     // kill-switch. nftables matches interfaces by name, so this should work — but "should"
     // is not evidence, and the whole leak fix rests on it.
-    skip_unless_usable!();
+    require_tier!(Tier::KernelPackets, probe);
     let cfg = example();
     let plan = plan_for(&cfg);
 

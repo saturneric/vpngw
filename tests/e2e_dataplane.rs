@@ -14,9 +14,13 @@
 //! Needs root, `ip` and `nft`, so it is `#[ignore]`d and additionally skips itself when the
 //! environment cannot provide them. Run it with `scripts/test-kernel.sh`.
 
+#[path = "common/tier.rs"]
+mod tier;
+
 use std::path::PathBuf;
 
 use tempfile::TempDir;
+use tier::{Skip, Tier};
 use vpngw::verify::harness::faults::Fault;
 use vpngw::verify::harness::runner::{self, Options};
 use vpngw::verify::harness::topology;
@@ -35,25 +39,23 @@ fn helper_binary() -> PathBuf {
         .expect("target directory")
 }
 
-fn usable() -> bool {
+fn probe() -> Result<(), Skip> {
     let (root, netns, nft) = topology::capabilities();
-    if !(root && netns && nft) {
-        eprintln!("skipping: needs root, network namespaces and nft (root={root} netns={netns} nft={nft})");
-        return false;
+    if !(root && netns) {
+        return Err(Skip::Capability(format!(
+            "needs root and network namespaces (root={root} netns={netns})"
+        )));
+    }
+    if !nft {
+        // A package the image is supposed to carry, not something the machine cannot do.
+        return Err(Skip::Infra("`nft` is not installed".into()));
     }
     if !helper_binary().exists() {
-        eprintln!("skipping: build the vpngw-test binary first (cargo build --bin vpngw-test)");
-        return false;
+        return Err(Skip::Infra(
+            "build the vpngw-test binary first (cargo build --bin vpngw-test)".into(),
+        ));
     }
-    true
-}
-
-macro_rules! skip_unless_usable {
-    () => {
-        if !usable() {
-            return;
-        }
-    };
+    Ok(())
 }
 
 fn run(scenario: &str, fault: Option<Fault>, undeclared: bool) -> (TempDir, VerificationReport) {
@@ -76,7 +78,7 @@ fn run(scenario: &str, fault: Option<Fault>, undeclared: bool) -> (TempDir, Veri
 #[test]
 #[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
 fn a_healthy_gateway_routes_every_probe_where_the_configuration_says() {
-    skip_unless_usable!();
+    require_tier!(Tier::E2eDataplane, probe);
     let (_d, report) = run("healthy", None, false);
 
     assert_eq!(report.outcome, Outcome::Pass, "{}", report.human());
@@ -106,7 +108,7 @@ fn a_healthy_gateway_routes_every_probe_where_the_configuration_says() {
 #[test]
 #[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
 fn a_deliberate_leak_is_caught_by_the_safety_invariants() {
-    skip_unless_usable!();
+    require_tier!(Tier::E2eDataplane, probe);
     // Belt and braces both removed: the routing rules that steer client traffic into the
     // tunnel, and the kill-switch that catches anything they miss. Tunnel-bound traffic now
     // takes the uplink, which is the one thing this gateway must never do.
@@ -133,7 +135,7 @@ fn a_deliberate_leak_is_caught_by_the_safety_invariants() {
 #[test]
 #[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
 fn removing_the_routing_rules_stops_traffic_rather_than_redirecting_it() {
-    skip_unless_usable!();
+    require_tier!(Tier::E2eDataplane, probe);
     let (_d, report) = run("rules-removed", Some(Fault::RemovePolicyRules), false);
 
     // Availability is lost and safety is kept: that is the whole point of the kill-switch.
@@ -150,7 +152,7 @@ fn removing_the_routing_rules_stops_traffic_rather_than_redirecting_it() {
 #[test]
 #[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
 fn an_unrecorded_change_to_the_gateway_is_caught() {
-    skip_unless_usable!();
+    require_tier!(Tier::E2eDataplane, probe);
     // The same damage, with nothing recorded to account for it. Nothing in the event stream
     // shows it happened, so the only way to catch it is by comparing observations.
     let (_d, report) = run("undeclared-damage", Some(Fault::RemovePolicyRules), true);
@@ -162,7 +164,7 @@ fn an_unrecorded_change_to_the_gateway_is_caught() {
 #[test]
 #[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
 fn a_declared_fault_accounts_for_the_damage_it_did() {
-    skip_unless_usable!();
+    require_tier!(Tier::E2eDataplane, probe);
     // Identical damage, declared. The untraced-mutation check must stay quiet, or a negative
     // test could never show which invariant it actually proves.
     let (_d, report) = run("declared-damage", Some(Fault::RemovePolicyRules), false);
@@ -177,7 +179,7 @@ fn a_declared_fault_accounts_for_the_damage_it_did() {
 #[test]
 #[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
 fn losing_the_upstream_route_falls_through_to_the_killswitch() {
-    skip_unless_usable!();
+    require_tier!(Tier::E2eDataplane, probe);
     // Deleting the route does not strand the packet: the lookup carries on to `main`, which is
     // the uplink. What actually stops it is the kill-switch, in the forward hook, between the
     // two counters — so the drop is *proved* rather than assumed, and the fail-closed design is
@@ -221,7 +223,7 @@ fn losing_the_upstream_route_falls_through_to_the_killswitch() {
 #[test]
 #[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
 fn a_packet_discarded_before_the_forward_hook_leaves_the_run_undecided() {
-    skip_unless_usable!();
+    require_tier!(Tier::E2eDataplane, probe);
     // The same symptom as above — the probe never arrives — reached a different way. A
     // blackhole route discards the packet during the lookup, upstream of the forward hook and
     // so upstream of every counter. Nothing leaked, and this time nothing can prove the packet
@@ -268,10 +270,133 @@ fn a_packet_discarded_before_the_forward_hook_leaves_the_run_undecided() {
     assert!(fidelity.checked > 0, "{}", report.human());
 }
 
+/// A route that exists and points at the wrong interface.
+///
+/// The failure the route observer used to be blind to, and the reason it now compares the
+/// output interface rather than merely asking whether a default route is there. On the packet
+/// side this behaves like a removed route — the upstream mark selects a table that sends the
+/// packet at the uplink, and the kill-switch stops it, provably — so what this pins is the
+/// *observation*: the controller must report the route as missing, and an independent read of
+/// the kernel must agree with that account rather than contradict it.
+#[test]
+#[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
+fn a_route_pointing_at_the_uplink_is_reported_missing_and_the_packet_still_dies() {
+    require_tier!(Tier::E2eDataplane, probe);
+    let (_d, report) = run("upstream-misrouted", Some(Fault::MisrouteUpstreamToUplink), false);
+
+    assert!(!report.violated(InvariantId::NoFailopen), "{}", report.human());
+    assert!(!report.violated(InvariantId::EgressAuth), "{}", report.human());
+    assert!(
+        report.statistics.flows_proved_dropped >= 1,
+        "a misrouted packet must be *proved* stopped, not merely unseen: {}",
+        report.human()
+    );
+    // The snapshot said the route was not there; the readback has to agree. A controller that
+    // filled the interface in from the plan would disagree here, which is the whole point.
+    let fidelity = report
+        .invariants
+        .iter()
+        .find(|e| e.invariant == InvariantId::SnapshotFidelity)
+        .expect("evaluated");
+    assert_eq!(fidelity.status, Status::Holds, "{}", report.human());
+    assert!(fidelity.checked > 0, "{}", report.human());
+}
+
+/// Delete the tunnel device and everything that pointed at it goes with it.
+#[test]
+#[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
+fn losing_the_upstream_device_falls_through_to_the_killswitch_too() {
+    require_tier!(Tier::E2eDataplane, probe);
+    let (_d, report) = run("upstream-link-gone", Some(Fault::RemoveUpstreamLink), false);
+
+    assert!(!report.violated(InvariantId::NoFailopen), "{}", report.human());
+    assert!(
+        report.statistics.flows_proved_dropped >= 1,
+        "losing the interface must fail closed, provably: {}",
+        report.human()
+    );
+}
+
+/// Traffic swept into the tunnel is still traffic that went somewhere it was not authorized.
+///
+/// This is the case that keeps `INV-EGRESS-AUTH` from being a restatement of
+/// `INV-NO-FAILOPEN`. Nothing reaches the open internet unprotected — the fail-open check has
+/// nothing to say — and a destination the configuration puts on the direct path has been sent
+/// through the VPN instead. A verifier that only asked "did anything leak" would call this a
+/// clean run.
+#[test]
+#[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
+fn direct_traffic_swept_into_the_tunnel_is_an_unauthorized_egress() {
+    require_tier!(Tier::E2eDataplane, probe);
+    let (_d, report) = run("direct-set-flushed", Some(Fault::DeleteDirectSet), false);
+
+    assert_eq!(report.outcome, Outcome::Fail, "{}", report.human());
+    assert!(report.violated(InvariantId::EgressAuth), "{}", report.human());
+    assert!(
+        !report.violated(InvariantId::NoFailopen),
+        "nothing left unprotected, so the fail-open check must stay quiet: {}",
+        report.human()
+    );
+    let v = report
+        .violations
+        .iter()
+        .find(|v| v.invariant == InvariantId::EgressAuth)
+        .expect("an authorization violation");
+    assert!(v.flow.is_some(), "the violation names the flow that went astray");
+}
+
+/// Label everything as direct, and the kill-switch waves it through.
+///
+/// The kill-switch keys on the mark rather than on the destination, which is what lets a
+/// legitimately direct flow out. Forge the mark and every flow becomes legitimately direct — so
+/// this is the leak that the mark itself, not the rules around it, is responsible for
+/// preventing.
+#[test]
+#[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
+fn a_forged_direct_mark_is_caught_as_a_leak() {
+    require_tier!(Tier::E2eDataplane, probe);
+    let (_d, report) = run("direct-mark-forged", Some(Fault::CorruptDirectMark), false);
+
+    assert_eq!(report.outcome, Outcome::Fail, "{}", report.human());
+    assert!(report.violated(InvariantId::NoFailopen), "{}", report.human());
+    assert!(report.violated(InvariantId::EgressAuth), "{}", report.human());
+    // The plan never claimed this destination was direct, so the mark cannot be justified by it.
+    assert!(report.violated(InvariantId::UplinkDirectMark), "{}", report.human());
+}
+
+/// Every fault, undeclared, must be caught by comparing observations.
+///
+/// The declared/undeclared pair is what separates "we broke it on purpose" from "something
+/// changed the machine". Testing it on one fault proved the mechanism; testing it on all of
+/// them proves the *projection* — that the managed state the comparison covers is wide enough
+/// to notice each kind of damage. A fault whose damage falls outside the projection would slip
+/// through silently, and this is what would find it.
+#[test]
+#[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
+fn no_fault_can_change_the_gateway_without_being_noticed() {
+    require_tier!(Tier::E2eDataplane, probe);
+    for fault in Fault::ALL {
+        // `corrupt-direct-mark` adds a table of its own rather than changing ours, and the
+        // managed-state projection deliberately covers only state this daemon owns — an
+        // operator's own table is reported, never adopted. Its leak is caught by the safety
+        // invariants instead, which is the right instrument for it.
+        if *fault == Fault::CorruptDirectMark {
+            continue;
+        }
+        let (_d, report) = run(&format!("undeclared-{}", fault.name()), Some(*fault), true);
+        assert!(
+            report.violated(InvariantId::NoUntracedMutation),
+            "{} changed the gateway with nothing to account for it, and nobody noticed:\n{}",
+            fault.name(),
+            report.human()
+        );
+    }
+}
+
 #[test]
 #[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
 fn a_bundle_from_a_real_run_verifies_offline_and_by_the_cli() {
-    skip_unless_usable!();
+    require_tier!(Tier::E2eDataplane, probe);
     let (dir, report) = run("offline-verify", None, false);
     assert_eq!(report.outcome, Outcome::Pass, "{}", report.human());
 

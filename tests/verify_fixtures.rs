@@ -101,10 +101,28 @@ fn scenarios() -> Vec<(Scenario, Expected)> {
 ///   R=/src/tests/fixtures/evidence/v1
 ///   ./target/debug/vpngw-test dataplane --out $R/real-healthy-dataplane --scenario real-healthy
 ///   ./target/debug/vpngw-test dataplane --out $R/real-leak-killswitch-bypass \
-///       --scenario real-leak --fault bypass-killswitch'
+///       --scenario real-leak --fault bypass-killswitch
+///   for f in real-route-gone-proved-drop:remove-upstream-route \
+///           real-blackhole-inconclusive:blackhole-upstream-route \
+///           real-direct-set-flushed:delete-direct-set; do
+///     ./target/debug/vpngw-test dataplane --out $R/${f%%:*} --scenario ${f%%:*} --fault ${f##*:}
+///   done
+///   chown -R 1000:1000 $R'
 /// ```
 fn captured() -> Vec<&'static str> {
-    vec!["real-healthy-dataplane", "real-leak-killswitch-bypass"]
+    vec![
+        "real-healthy-dataplane",
+        "real-leak-killswitch-bypass",
+        // The matched pair. Same symptom — the probe never arrives — and different evidence:
+        // one run can prove the kill-switch ate the packet, the other can only say nothing was
+        // seen. Keeping both is what stops "it did not arrive" from quietly becoming "it was
+        // dropped", which is the mistake this whole verdict vocabulary exists to prevent.
+        "real-route-gone-proved-drop",
+        "real-blackhole-inconclusive",
+        // A leak into the tunnel rather than out of it, so the two safety invariants cannot
+        // collapse into one without this fixture noticing.
+        "real-direct-set-flushed",
+    ]
 }
 
 #[tokio::test]
@@ -330,6 +348,39 @@ fn every_report_shows_what_the_run_actually_did() {
         }
     }
     assert!(seen > 0, "no fixture was read, so this proved nothing");
+}
+
+/// Every verdict a run can draw must be exercised by evidence from a real kernel.
+///
+/// The synthetic fixtures prove the verifier's logic; only these prove it over a machine that
+/// could disagree. `Pass` and `Fail` were covered from the start — the interesting one is
+/// `Inconclusive`, which is what a real blackholed route produces and what a verifier under
+/// pressure to be green would most like to round up.
+#[test]
+fn every_verdict_is_exercised_by_real_evidence() {
+    let root = fixtures_root();
+    if !root.exists() {
+        return;
+    }
+    let mut seen: Vec<Outcome> = Vec::new();
+    for name in captured() {
+        let dir = root.join(name);
+        if !dir.join("meta.json").exists() {
+            continue;
+        }
+        let report = verify_bundle(&dir);
+        assert!(report.source.is_real(), "{name} is checked in as real-kernel evidence");
+        if !seen.contains(&report.outcome) {
+            seen.push(report.outcome);
+        }
+    }
+    for want in [Outcome::Pass, Outcome::Fail, Outcome::Inconclusive] {
+        assert!(
+            seen.contains(&want),
+            "no real-kernel bundle draws {want}. A verdict only a fake kernel has ever \
+             produced is one nothing has tested against a machine that could disagree."
+        );
+    }
 }
 
 #[test]

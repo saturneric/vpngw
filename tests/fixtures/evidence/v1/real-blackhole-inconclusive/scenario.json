@@ -1,0 +1,24 @@
+{
+  "fault": "blackhole-upstream-route",
+  "intent": {
+    "carveouts": [
+      {
+        "cidrs": [
+          "10.0.0.0/8",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "fc00::/7"
+        ],
+        "to": "direct"
+      }
+    ],
+    "default_egress": "airvpn",
+    "dns_port": 53,
+    "killswitch_armed": true,
+    "local_addrs": [
+      "10.8.0.1"
+    ]
+  },
+  "tier": "e1-dataplane",
+  "undeclared": false
+}

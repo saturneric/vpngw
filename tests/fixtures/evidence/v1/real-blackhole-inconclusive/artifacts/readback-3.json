@@ -1,0 +1,29 @@
+{
+  "rules": [
+    {
+      "selector": {
+        "kind": "fw_mark",
+        "mark": 268435456
+      },
+      "table": 254,
+      "priority": 100
+    },
+    {
+      "selector": {
+        "kind": "fw_mark",
+        "mark": 268435457
+      },
+      "table": 536870912,
+      "priority": 100
+    },
+    {
+      "selector": {
+        "kind": "iif",
+        "iface": "wg0"
+      },
+      "table": 536870912,
+      "priority": 200
+    }
+  ],
+  "routes": []
+}
