@@ -1,14 +1,7 @@
 import { Alert, Badge, Card, Code, Group, SimpleGrid, Text, Title } from "@mantine/core";
 import { IconAlertTriangle } from "@tabler/icons-react";
 import type { EvidenceStatus } from "../../lib/api";
-import { bytes } from "../../lib/format";
-
-function duration(secs: number): string {
-  if (secs < 60) return `${secs}s`;
-  if (secs < 3600) return `${Math.floor(secs / 60)}m`;
-  if (secs < 86400) return `${Math.floor(secs / 3600)}h`;
-  return `${Math.floor(secs / 86400)}d`;
-}
+import { bytes, duration } from "../../lib/format";
 
 /** What the daemon is recording, and how bounded it is.
  *

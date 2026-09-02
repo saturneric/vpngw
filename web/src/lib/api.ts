@@ -9,6 +9,9 @@ export interface Upstream {
 }
 
 export interface Status {
+  /** The plan generation these values were compiled for. Everything routing-related here comes
+   *  from that one snapshot, so it cannot mix a new default egress with an old rule table. */
+  generation: number;
   wg_interface: string;
   wg_address: string;
   upstream_endpoint: string;

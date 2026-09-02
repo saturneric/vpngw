@@ -23,6 +23,7 @@ import {
   IconShieldLock,
   IconSun,
 } from "@tabler/icons-react";
+import { useState } from "react";
 import { useController, useStatus, useTraffic } from "./lib/hooks";
 import { UnauthorizedError } from "./lib/api";
 import { TokenGate } from "./components/TokenGate";
@@ -33,6 +34,7 @@ import { Activity } from "./components/Activity";
 import { Rules } from "./components/Rules";
 import { System } from "./components/System";
 import { ConfigTab } from "./components/ConfigTab";
+import { GatewayStatus } from "./components/GatewayStatus";
 
 function ColorSchemeToggle() {
   const { setColorScheme } = useMantineColorScheme();
@@ -117,6 +119,9 @@ function HealthBadge() {
 
 export default function App() {
   const status = useStatus();
+  // Controlled rather than defaulted, so a dashboard notice can send the operator to the detail
+  // behind it instead of describing where to look for it.
+  const [tab, setTab] = useState<string | null>("dashboard");
   // A 401 means the token is missing or wrong — ask for it rather than rendering an app
   // whose every panel would fail to load.
   if (status.error instanceof UnauthorizedError) return <TokenGate />;
@@ -143,7 +148,7 @@ export default function App() {
 
       <AppShell.Main>
         <Container size="lg">
-          <Tabs defaultValue="dashboard" keepMounted={false}>
+          <Tabs value={tab} onChange={setTab} keepMounted={false}>
             <Tabs.List mb="lg">
               <Tabs.Tab
                 value="dashboard"
@@ -164,6 +169,7 @@ export default function App() {
 
             <Tabs.Panel value="dashboard">
               <Stack gap="lg">
+                <GatewayStatus onShowSystem={() => setTab("system")} />
                 <Overview />
                 <Devices />
                 <Activity />

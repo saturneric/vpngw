@@ -15,6 +15,18 @@ export function rate(bps: number): string {
   return `${bytes(bps)}/s`;
 }
 
+/** Compact elapsed time from a count of seconds, e.g. 4500 -> "1h".
+ *
+ *  Distinct from `since`, which takes an absolute timestamp. Several APIs report an *age* the
+ *  daemon measured itself — a WireGuard handshake age, a segment's age — and re-deriving those
+ *  from the browser's clock would make them wrong by whatever the two clocks disagree about. */
+export function duration(secs: number): string {
+  if (secs < 60) return `${Math.max(0, Math.floor(secs))}s`;
+  if (secs < 3600) return `${Math.floor(secs / 60)}m`;
+  if (secs < 86400) return `${Math.floor(secs / 3600)}h`;
+  return `${Math.floor(secs / 86400)}d`;
+}
+
 /** Compact relative time from a unix-seconds timestamp, e.g. "3m ago", "just now". */
 export function since(unixSecs: number | null | undefined): string {
   if (!unixSecs) return "never";
