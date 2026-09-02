@@ -77,6 +77,8 @@ axum = "0.8"
 # The React UI in `web/` is built by build.rs and baked into the binary.
 rust-embed = "8"
 mime_guess = "2"
+tar = "0.4"
+zstd = "0.13"
 
 [dev-dependencies]
 tempfile = "3"
