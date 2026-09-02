@@ -1,0 +1,390 @@
+//! A real network to send real packets through.
+//!
+//! Four namespaces joined by veth pairs: a client, the gateway, and the two places a packet can
+//! end up. Each possible egress gets its own namespace so "seen at the wrong one" is directly
+//! observable rather than inferred from something not happening.
+//!
+//! ```text
+//!   client ns                gateway ns                 uplink ns / upstream ns
+//!   10.8.0.2 ── wg0c ⇄ wg0 ──┐
+//!                            ├── eth0   ⇄ eth0u    ──  192.168.1.1   (direct path)
+//!                            └── wgvpn0 ⇄ wgvpn0u  ──  10.16.1.2     (tunnel path)
+//! ```
+//!
+//! At this tier a veth stands in for each WireGuard link. That is a deliberate limit: the
+//! question here is which interface a packet leaves by and whether the kill-switch stops it,
+//! and neither depends on what encrypts it. The full WireGuard shape belongs to the next tier.
+//!
+//! Both receiving namespaces carry `ip route add local 0.0.0.0/0 dev lo`, so a socket bound to
+//! `0.0.0.0` receives traffic for *any* destination. That is what lets one listener stand in
+//! for the whole internet without inventing addresses the scenario would then have to explain.
+
+use std::process::Command;
+
+use anyhow::{Context, Result};
+use vpngw_evidence::control::{NftCmd, NftCmdKind, NftObject, WriteOp, WriteTarget};
+use vpngw_evidence::records::{ReadbackDoc, RouteRecord, RuleRecord, SelectorRecord};
+
+use crate::net::authority::MutationAuthority;
+use crate::net::plan::{Family, PolicyPlan};
+use crate::net::routing::Selector;
+
+/// The port every observer listens on and every probe is sent to.
+pub const PROBE_PORT: u16 = 4444;
+
+/// Namespace names. Prefixed so a stray namespace is obviously ours.
+pub const NS_CLIENT: &str = "vpngw-e2e-client";
+pub const NS_GW: &str = "vpngw-e2e-gw";
+pub const NS_UPLINK: &str = "vpngw-e2e-uplink";
+pub const NS_UPSTREAM: &str = "vpngw-e2e-upstream";
+
+pub const CLIENT_IP: &str = "10.8.0.2";
+pub const GATEWAY_IP: &str = "10.8.0.1";
+
+/// The observation table, kept separate from the daemon's own so it can never be mistaken for
+/// part of the policy under test.
+pub const OBSERVE_TABLE: &str = "vpngw_test";
+
+/// Run a shell script, returning its output.
+pub fn sh(script: &str) -> Result<String> {
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .output()
+        .with_context(|| format!("running: {script}"))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "command failed ({}): {script}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Whether this environment can build the topology at all.
+///
+/// Reported into the bundle rather than silently skipped: a run that could not create a
+/// namespace proves much less than one that could, and that has to be visible.
+pub fn capabilities() -> (bool, bool, bool) {
+    let root = sh("id -u").map(|s| s.trim() == "0").unwrap_or(false);
+    let nft = sh("command -v nft >/dev/null 2>&1").is_ok();
+    let netns = sh(&format!(
+        "ip netns add {NS_GW}-probe >/dev/null 2>&1 && ip netns del {NS_GW}-probe >/dev/null 2>&1"
+    ))
+    .is_ok();
+    (root, netns, nft)
+}
+
+/// A built environment.
+pub struct Topology {
+    pub wg: String,
+    pub uplink: String,
+    pub tunnel: String,
+    pub dns_port: u16,
+}
+
+impl Topology {
+    /// Remove anything left over from a previous run.
+    pub fn teardown() {
+        let _ = sh(&format!(
+            "for ns in {NS_CLIENT} {NS_GW} {NS_UPLINK} {NS_UPSTREAM}; do \
+               ip netns del $ns 2>/dev/null; done; true"
+        ));
+    }
+
+    /// Build the namespaces and program the gateway with the plan's own routing and firewall.
+    ///
+    /// Everything here is recorded under harness authority. The harness is not pretending to be
+    /// the controller: at this tier there is no controller, and the point is to test the data
+    /// plane the plan describes, not the loop that installs it.
+    pub fn build(auth: &MutationAuthority, plan: &PolicyPlan) -> Result<Topology> {
+        Self::teardown();
+        let wg = plan.device.iface.clone();
+        let uplink = plan.firewall.uplink.clone();
+        let tunnel = plan.upstreams[0].iface.clone();
+        let dns_port = plan.firewall.dns_port;
+
+        let mut s = String::from("set -e\n");
+        for ns in [NS_CLIENT, NS_GW, NS_UPLINK, NS_UPSTREAM] {
+            s.push_str(&format!("ip netns add {ns}\n"));
+            s.push_str(&format!("ip -n {ns} link set lo up\n"));
+        }
+
+        // client ⇄ gateway
+        s.push_str(&format!("ip link add {wg}c type veth peer name {wg}\n"));
+        s.push_str(&format!("ip link set {wg}c netns {NS_CLIENT}\n"));
+        s.push_str(&format!("ip link set {wg} netns {NS_GW}\n"));
+        s.push_str(&format!("ip -n {NS_CLIENT} addr add {CLIENT_IP}/24 dev {wg}c\n"));
+        s.push_str(&format!("ip -n {NS_CLIENT} link set {wg}c up\n"));
+        s.push_str(&format!("ip -n {NS_GW} addr add {GATEWAY_IP}/24 dev {wg}\n"));
+        s.push_str(&format!("ip -n {NS_GW} link set {wg} up\n"));
+        s.push_str(&format!("ip -n {NS_CLIENT} route add default via {GATEWAY_IP} dev {wg}c\n"));
+
+        // gateway ⇄ uplink (the direct path)
+        s.push_str(&format!("ip link add {uplink} type veth peer name {uplink}u\n"));
+        s.push_str(&format!("ip link set {uplink} netns {NS_GW}\n"));
+        s.push_str(&format!("ip link set {uplink}u netns {NS_UPLINK}\n"));
+        s.push_str(&format!("ip -n {NS_GW} addr add 192.168.1.50/24 dev {uplink}\n"));
+        s.push_str(&format!("ip -n {NS_GW} link set {uplink} up\n"));
+        s.push_str(&format!("ip -n {NS_UPLINK} addr add 192.168.1.1/24 dev {uplink}u\n"));
+        s.push_str(&format!("ip -n {NS_UPLINK} link set {uplink}u up\n"));
+        s.push_str(&format!("ip -n {NS_GW} route add default via 192.168.1.1 dev {uplink}\n"));
+
+        // gateway ⇄ upstream (the tunnel path)
+        s.push_str(&format!("ip link add {tunnel} type veth peer name {tunnel}u\n"));
+        s.push_str(&format!("ip link set {tunnel} netns {NS_GW}\n"));
+        s.push_str(&format!("ip link set {tunnel}u netns {NS_UPSTREAM}\n"));
+        s.push_str(&format!("ip -n {NS_GW} addr add 10.16.1.1/24 dev {tunnel}\n"));
+        s.push_str(&format!("ip -n {NS_GW} link set {tunnel} up\n"));
+        s.push_str(&format!("ip -n {NS_UPSTREAM} addr add 10.16.1.2/24 dev {tunnel}u\n"));
+        s.push_str(&format!("ip -n {NS_UPSTREAM} link set {tunnel}u up\n"));
+
+        // Any destination is deliverable to a socket bound to 0.0.0.0, so one listener per
+        // namespace stands in for everything reachable that way.
+        for ns in [NS_UPLINK, NS_UPSTREAM] {
+            s.push_str(&format!("ip -n {ns} route add local 0.0.0.0/0 dev lo\n"));
+        }
+
+        // Forwarding on, reverse-path filtering off: the split routing is deliberately
+        // asymmetric, exactly as the compose `sysctls:` block configures in production.
+        s.push_str(&format!("ip netns exec {NS_GW} sysctl -qw net.ipv4.ip_forward=1\n"));
+        s.push_str(&format!("ip netns exec {NS_GW} sysctl -qw net.ipv4.conf.all.rp_filter=0\n"));
+        s.push_str(&format!(
+            "ip netns exec {NS_GW} sysctl -qw net.ipv4.conf.default.rp_filter=0\n"
+        ));
+        sh(&s)?;
+
+        let topo = Topology { wg, uplink, tunnel, dns_port };
+        topo.install_routing(auth, plan)?;
+        topo.install_firewall(auth, plan)?;
+        topo.install_observers(auth)?;
+        Ok(topo)
+    }
+
+    /// The plan's own default routes and policy rules.
+    pub fn install_routing(&self, auth: &MutationAuthority, plan: &PolicyPlan) -> Result<()> {
+        let mut s = String::from("set -e\n");
+        for r in &plan.routing.routes {
+            if r.family != Family::V4 {
+                continue;
+            }
+            auth.record(WriteOp::RouteAdd, WriteTarget::Route(r.record()))?;
+            s.push_str(&format!(
+                "ip -n {NS_GW} route add default dev {} table {}\n",
+                r.oif, r.table
+            ));
+        }
+        for r in &plan.routing.rules {
+            auth.record(WriteOp::RuleAdd, WriteTarget::Rule(r.record()))?;
+            let sel = match &r.selector {
+                Selector::FwMark(m) => format!("fwmark {m}"),
+                Selector::Iif(i) => format!("iif {i}"),
+            };
+            s.push_str(&format!(
+                "ip -n {NS_GW} rule add {sel} table {} priority {}\n",
+                r.table, r.priority
+            ));
+        }
+        sh(&s)?;
+        Ok(())
+    }
+
+    /// The plan's own rendered nftables ruleset — the real one, not a paraphrase.
+    pub fn install_firewall(&self, auth: &MutationAuthority, plan: &PolicyPlan) -> Result<()> {
+        auth.record(
+            WriteOp::NftApply {
+                cmds: vec![NftCmd {
+                    cmd: NftCmdKind::Add,
+                    object: NftObject::Table,
+                    name: "vpngw".into(),
+                }],
+            },
+            WriteTarget::NftTable { name: "vpngw".into() },
+        )?;
+        let json = crate::net::firewall::ruleset(&plan.firewall);
+        let path = std::env::temp_dir().join("vpngw-e2e-ruleset.json");
+        std::fs::write(&path, &json).context("writing the rendered ruleset")?;
+        sh(&format!("ip netns exec {NS_GW} nft -j -f {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Counters straddling the kill-switch, so a drop can be *proved* rather than inferred.
+    ///
+    /// The kill-switch sits in the forward hook at filter priority. A counter just before it and
+    /// another just after turn "the packet never arrived" into "the packet entered the forward
+    /// hook and did not leave it" — which is the difference between an inconclusive run and a
+    /// verified one.
+    pub fn install_observers(&self, auth: &MutationAuthority) -> Result<()> {
+        auth.record(
+            WriteOp::NftApply {
+                cmds: vec![NftCmd {
+                    cmd: NftCmdKind::Add,
+                    object: NftObject::Table,
+                    name: OBSERVE_TABLE.into(),
+                }],
+            },
+            WriteTarget::NftTable { name: OBSERVE_TABLE.into() },
+        )?;
+        let (wg, uplink, tunnel, port) =
+            (&self.wg, &self.uplink, &self.tunnel, self.dns_port);
+        let script = format!(
+            r#"
+table inet {OBSERVE_TABLE} {{
+  chain fwd_pre {{
+    type filter hook forward priority -10; policy accept;
+    iifname "{wg}" oifname "{uplink}" counter name "pre_uplink"
+    iifname "{wg}" oifname "{tunnel}" counter name "pre_tunnel"
+  }}
+  chain fwd_post {{
+    type filter hook forward priority 10; policy accept;
+    iifname "{wg}" oifname "{uplink}" counter name "post_uplink"
+    iifname "{wg}" oifname "{tunnel}" counter name "post_tunnel"
+  }}
+  chain input {{
+    type filter hook input priority 10; policy accept;
+    iifname "{wg}" udp dport {port} counter name "to_resolver"
+  }}
+  counter pre_uplink {{ }}
+  counter pre_tunnel {{ }}
+  counter post_uplink {{ }}
+  counter post_tunnel {{ }}
+  counter to_resolver {{ }}
+}}
+"#
+        );
+        let path = std::env::temp_dir().join("vpngw-e2e-observe.nft");
+        std::fs::write(&path, script).context("writing the observation table")?;
+        sh(&format!("ip netns exec {NS_GW} nft -f {}", path.display()))?;
+        Ok(())
+    }
+
+    /// An independent read of the gateway's routing state.
+    ///
+    /// Taken straight from `ip`, never through the controller's observation path, so a snapshot
+    /// that misdescribes the kernel can be caught.
+    pub fn readback(&self) -> Result<ReadbackDoc> {
+        let rules_json = sh(&format!("ip -n {NS_GW} -j rule show"))?;
+        let routes_json = sh(&format!("ip -n {NS_GW} -j route show table all"))?;
+        Ok(ReadbackDoc {
+            rules: parse_rules(&rules_json),
+            routes: parse_routes(&routes_json),
+        })
+    }
+}
+
+/// Parse `ip -j rule show` into the evidence vocabulary.
+fn parse_rules(json: &str) -> Vec<RuleRecord> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return Vec::new() };
+    let Some(items) = v.as_array() else { return Vec::new() };
+    let mut out = Vec::new();
+    for item in items {
+        let priority = item.get("priority").and_then(|p| p.as_u64()).unwrap_or(0) as u32;
+        let Some(table) = item.get("table").and_then(table_id) else { continue };
+        let selector = if let Some(m) = item.get("fwmark").and_then(mark_value) {
+            SelectorRecord::FwMark { mark: m }
+        } else if let Some(i) = item.get("iif").and_then(|i| i.as_str()) {
+            SelectorRecord::Iif { iface: i.to_string() }
+        } else {
+            continue;
+        };
+        out.push(RuleRecord { selector, table, priority });
+    }
+    out
+}
+
+/// `ip` renders a mark as a hex string, sometimes with a mask.
+fn mark_value(v: &serde_json::Value) -> Option<u32> {
+    if let Some(n) = v.as_u64() {
+        return Some(n as u32);
+    }
+    let s = v.as_str()?;
+    let s = s.split('/').next().unwrap_or(s);
+    let s = s.strip_prefix("0x").unwrap_or(s);
+    u32::from_str_radix(s, 16).ok()
+}
+
+/// `ip` renders a table as a number, or as a name for the well-known ones.
+fn table_id(v: &serde_json::Value) -> Option<u32> {
+    if let Some(n) = v.as_u64() {
+        return Some(n as u32);
+    }
+    match v.as_str()? {
+        "main" => Some(crate::config::TABLE_MAIN),
+        "local" => Some(255),
+        "default" => Some(253),
+        other => other.parse().ok(),
+    }
+}
+
+fn parse_routes(json: &str) -> Vec<RouteRecord> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return Vec::new() };
+    let Some(items) = v.as_array() else { return Vec::new() };
+    let mut out = Vec::new();
+    for item in items {
+        if item.get("dst").and_then(|d| d.as_str()) != Some("default") {
+            continue;
+        }
+        let Some(oif) = item.get("dev").and_then(|d| d.as_str()) else { continue };
+        let Some(table) = item.get("table").and_then(table_id) else { continue };
+        // Only the default route's own interface matters here; a `via` gateway is the host's
+        // business, not the plan's.
+        out.push(RouteRecord {
+            table,
+            oif: oif.to_string(),
+            family: vpngw_evidence::records::Family::V4,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rules_are_read_back_in_the_evidence_vocabulary() {
+        let json = r#"[
+          {"priority":100,"fwmark":"0x10000001","table":"main"},
+          {"priority":200,"iif":"wg0","table":536870913},
+          {"priority":0,"src":"all","table":"local"}
+        ]"#;
+        let got = parse_rules(json);
+        assert_eq!(
+            got,
+            vec![
+                RuleRecord {
+                    selector: SelectorRecord::FwMark { mark: 0x1000_0001 },
+                    table: 254,
+                    priority: 100
+                },
+                RuleRecord {
+                    selector: SelectorRecord::Iif { iface: "wg0".into() },
+                    table: 536_870_913,
+                    priority: 200
+                },
+            ],
+            "a rule with neither of our selectors is not ours to describe"
+        );
+    }
+
+    #[test]
+    fn only_default_routes_are_read_back() {
+        let json = r#"[
+          {"dst":"default","dev":"wgvpn0","table":536870913},
+          {"dst":"10.8.0.0/24","dev":"wg0","table":"main"},
+          {"dst":"default","gateway":"192.168.1.1","dev":"eth0","table":"main"}
+        ]"#;
+        let got = parse_routes(json);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].oif, "wgvpn0");
+        assert_eq!(got[1].table, 254);
+    }
+
+    #[test]
+    fn a_malformed_readback_is_empty_rather_than_a_panic() {
+        assert!(parse_rules("not json").is_empty());
+        assert!(parse_routes("{}").is_empty());
+        assert!(parse_rules("[{}]").is_empty());
+    }
+}
