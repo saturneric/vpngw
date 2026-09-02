@@ -11,8 +11,8 @@ env:
   VPNGW_SKIP_WEB_BUILD: "1"
 
 jobs:
-  test:
-    name: build, test, lint
+  fast:
+    name: lint and unit tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,36 +31,93 @@ jobs:
       - name: Build
         run: cargo build --workspace --all-targets
 
-      # The routing-conformance tier runs here too: `unshare -rn` needs no privileges, so the
-      # oracle is checked against a real kernel on every push.
-      - name: Test
-        run: cargo test --workspace --all-targets
+      - name: Unit and doc tests
+        run: cargo test --workspace --lib --bins --doc
 
-  kernel:
-    name: kernel conformance and data-plane evidence
+  e0:
+    name: controller, verifier and fixture replay
     runs-on: ubuntu-latest
-    # The packet tier needs root, nftables and the ability to create named namespaces.
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install kernel tooling
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq nftables iproute2 netcat-openbsd
+      # Everything that needs no privileges: the E0 controller matrix, the verifier's own
+      # sensitivity suite, the frozen fixtures replayed from disk, and the routing-conformance
+      # tier, which `unshare -rn` makes available without root.
+      #
+      # `VPNGW_REQUIRE_TIER` names only what this runner can certainly do. `kernel_routing`
+      # is deliberately absent: an unprivileged runner may legitimately lack namespaces, and
+      # the privileged job below is where it is required.
+      - name: Integration tests
+        env:
+          VPNGW_REQUIRE_TIER: e0,srs_props
+        run: |
+          # A marker from an earlier run would vouch for a tier that did not run now.
+          ./scripts/check-tiers.sh --clean
+          cargo test --workspace --tests
 
-      # The evidence tier re-executes `vpngw-test` inside namespaces to listen and to send.
+      - name: Prove the tiers ran
+        run: ./scripts/check-tiers.sh e0 srs_props
+
+      - name: Report the routing tier without requiring it
+        if: always()
+        run: ./scripts/check-tiers.sh kernel_routing || true
+
+  kernel:
+    name: kernel conformance and data-plane evidence
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # `wireguard-tools` is load-bearing, not a convenience: without `wg` the E2 tier skips
+      # itself, and until the tier gate existed it did exactly that here — silently, for every
+      # run, while the job stayed green.
+      - name: Install kernel tooling
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nftables iproute2 wireguard-tools
+          sudo modprobe wireguard || true
+
+      # The evidence tiers re-execute `vpngw-test` inside namespaces to listen and to send.
       - name: Build tests and the verification harness
         run: cargo build --tests --bin vpngw-test
 
       # `--test-threads=1`: the namespaces and their nftables tables are global state.
       # `--no-fail-fast`: cargo stops at the first failing binary, which would hide the other
       # tiers behind one broken assertion.
+      # `--nocapture`: the TIER-RUN/TIER-SKIP lines belong in the log, not in a buffer.
       - name: Kernel conformance
+        env:
+          VPNGW_REQUIRE_TIER: all
         run: |
-          sudo -E env "PATH=$PATH" "VPNGW_SKIP_WEB_BUILD=1" \
+          ./scripts/check-tiers.sh --clean
+          sudo -E env "PATH=$PATH" "VPNGW_SKIP_WEB_BUILD=1" "VPNGW_REQUIRE_TIER=all" \
             cargo test --no-fail-fast --test kernel_routing --test kernel_packets \
             --test e2e_dataplane --test e2e_evidence \
-            -- --include-ignored --test-threads=1
+            -- --include-ignored --test-threads=1 --nocapture
+
+      # Separate from whether the assertions held. A tier that skipped itself leaves markers
+      # saying so, and this is what turns that back into a failure.
+      - name: Prove every tier ran
+        if: always()
+        run: |
+          sudo chown -R "$(id -u)" target/tier-markers 2>/dev/null || true
+          ./scripts/check-tiers.sh kernel_routing kernel_packets e2e_dataplane e2e_evidence
+
+      # A failing kernel job is hard to diagnose from a log alone; the bundles carry their own
+      # verdicts and can be verified again offline.
+      - name: Keep the evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-evidence
+          path: |
+            target/tier-markers/**
+            target/evidence/**
+          if-no-files-found: ignore
 
   web:
     name: web ui

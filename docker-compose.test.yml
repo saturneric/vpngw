@@ -26,6 +26,9 @@ services:
     environment:
       VPNGW_SKIP_WEB_BUILD: "1"
       CARGO_TERM_COLOR: always
+      # This container has every tool the kernel tiers need, so any of them skipping is a
+      # broken image rather than a machine that cannot — and must be loud instead of green.
+      VPNGW_REQUIRE_TIER: all
     # `--offline` is not just an optimisation: without it, a crate missing from the image's
     # registry turns into ~25 DNS retries per crate before failing, burying the real cause.
     # `--no-fail-fast` because cargo runs these binaries alphabetically and stops at the first
@@ -34,10 +37,12 @@ services:
     # send, so it has to exist before the tests that use it run.
     command: >
       sh -c "cargo build --offline --bin vpngw-test
+      && ./scripts/check-tiers.sh --clean
       && cargo test --offline --no-fail-fast
       --test kernel_routing --test kernel_packets
       --test e2e_dataplane --test e2e_evidence
-      -- --include-ignored --test-threads=1"
+      -- --include-ignored --test-threads=1 --nocapture;
+      ./scripts/check-tiers.sh kernel_routing kernel_packets e2e_dataplane e2e_evidence"
 
 volumes:
   target-cache:

@@ -11,6 +11,9 @@
 #   ./scripts/test-kernel.sh            # in a privileged container (default)
 #   ./scripts/test-kernel.sh --host     # directly, needs root + nft
 #
+# Both modes demand every tier: these environments have the tools, so a tier that skips itself
+# here is a broken image or a missing build, and `scripts/check-tiers.sh` says which.
+#
 # The routing tier (tests/kernel_routing.rs) also runs unprivileged as part of a normal
 # `cargo test`, because `unshare -rn` is enough for it. Only the packet tier needs this.
 set -euo pipefail
@@ -31,9 +34,15 @@ run_host() {
   # the cases must not interleave.
   # `--no-fail-fast`: cargo runs the test binaries alphabetically and stops at the first
   # failure, which would hide the remaining tiers behind one broken assertion.
-  VPNGW_SKIP_WEB_BUILD=1 cargo test --no-fail-fast \
+  # `VPNGW_REQUIRE_TIER=all`: on a host that has the tools, a tier skipping itself is a
+  # problem with the host rather than a reason to report success.
+  # Clear first: a marker left by a previous run would vouch for a tier that did not run now.
+  ./scripts/check-tiers.sh --clean
+  VPNGW_SKIP_WEB_BUILD=1 VPNGW_REQUIRE_TIER=all cargo test --no-fail-fast \
     --test kernel_routing --test kernel_packets --test e2e_dataplane --test e2e_evidence \
-    -- --include-ignored --test-threads=1
+    -- --include-ignored --test-threads=1 --nocapture
+  # Separately from whether the assertions held: did every tier actually run?
+  ./scripts/check-tiers.sh kernel_routing kernel_packets e2e_dataplane e2e_evidence
 }
 
 run_container() {

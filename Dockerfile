@@ -81,5 +81,5 @@ CMD ["--config", "/etc/vpngw/config.yaml"]
 FROM build AS kerneltest
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        nftables iproute2 netcat-openbsd wireguard-tools \
+        nftables iproute2 wireguard-tools \
     && rm -rf /var/lib/apt/lists/*
