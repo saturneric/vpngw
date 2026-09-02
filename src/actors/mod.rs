@@ -83,7 +83,9 @@ impl Kernel for RealKernel {
             crate::controller::diff::Subsystem::Firewall => {
                 firewall::perform(&auth, action, plan).await
             }
-            crate::controller::diff::Subsystem::Routing => {
+            // Both go to the routing actor; they differ only in when they run.
+            crate::controller::diff::Subsystem::Routing
+            | crate::controller::diff::Subsystem::EgressRoutes => {
                 routing::perform(&auth, action, plan).await
             }
             crate::controller::diff::Subsystem::Upstream => {

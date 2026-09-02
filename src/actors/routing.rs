@@ -28,11 +28,16 @@ pub async fn observe(plan: &PolicyPlan) -> Result<RoutingState> {
         if e.table == crate::config::TABLE_MAIN {
             continue;
         }
+        // The interface the plan wants this table's traffic to leave by. Reporting the route as
+        // present has to mean the kernel agrees about *that*, not merely that some default
+        // route exists in the table: a blackhole entry, or one still pointing at an interface a
+        // refresh replaced, would otherwise be observed as healthy and never repaired.
+        let want = netlink::link_index(&handle, &e.oif).await.unwrap_or(None);
         for family in [Family::V4, Family::V6] {
-            if netlink::has_default_route(&handle, e.table, family == Family::V6)
+            let have = netlink::default_route_oif(&handle, e.table, family == Family::V6)
                 .await
-                .unwrap_or(false)
-            {
+                .unwrap_or(None);
+            if want.is_some() && have == want {
                 routes.push(RouteSpec { table: e.table, oif: e.oif.clone(), family });
             }
         }

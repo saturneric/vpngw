@@ -29,13 +29,30 @@ pub async fn observe(plan: &PolicyPlan) -> WireGuardState {
     let Ok(iface) = InterfaceName::from_str(&dev.iface) else { return WireGuardState::Missing };
     let Ok(device) = Device::get(&iface, BACKEND) else { return WireGuardState::Missing };
 
-    let want_key = Key::from_base64(&dev.private_key).ok();
+    // Compared by *identity*, not by raw secret bytes. WireGuard clamps a private key when it
+    // accepts one (bits 0-2 cleared, bit 254 set, bit 255 cleared), so the 32 bytes read back
+    // are generally not the 32 bytes written — `KeyPair::generate` does not pre-clamp, since
+    // x25519-dalek clamps at use. Comparing the stored bytes therefore reported a device we had
+    // just configured correctly as permanently stale, and the controller would rewrite the key
+    // on every pass and never converge. The public key is what actually identifies the device,
+    // and clamping does not change it.
+    // Derived rather than compared: clamping is idempotent and does not change the public key,
+    // so the plan's key and the kernel's clamped copy agree here even though their bytes differ.
+    let want_public = Key::from_base64(&dev.private_key).ok().map(|k| k.get_public());
     let peers = device
         .peers
         .iter()
         .map(|p| ObservedPeer {
             public_key: p.config.public_key.to_base64(),
-            preshared_key: p.config.preshared_key.as_ref().map(|k| k.to_base64()),
+            // An unset pre-shared key is reported as all zeroes rather than as absent, so
+            // `Some(zero)` has to mean "none" — otherwise every peer without a PSK looks
+            // different from a plan that does not ask for one, and stays stale forever.
+            preshared_key: p
+                .config
+                .preshared_key
+                .as_ref()
+                .filter(|k| *k != &Key::zero())
+                .map(|k| k.to_base64()),
             allowed_ips: p.config.allowed_ips.iter().map(|a| (a.address, a.cidr)).collect(),
         })
         .collect();
@@ -48,7 +65,10 @@ pub async fn observe(plan: &PolicyPlan) -> WireGuardState {
 
     WireGuardState::Present(Box::new(WireGuardPresent {
         listen_port: device.listen_port,
-        private_key_matches: device.private_key == want_key,
+        private_key_matches: match (&device.private_key, &want_public) {
+            (Some(have), Some(want)) => &have.get_public() == want,
+            _ => false,
+        },
         addrs,
         peers,
     }))
