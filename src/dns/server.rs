@@ -19,7 +19,11 @@ use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseI
 use hickory_server::ServerFuture;
 use tracing::{debug, info, warn};
 
+use vpngw_evidence::schema::{DynamicSteerApplied, Event as TraceEvent, Origin};
+use vpngw_evidence::sink::TraceSink;
+
 use crate::config::{Config, EgressTarget};
+use crate::net::authority::MutationAuthority;
 use crate::trace::Tracker;
 
 type Res = Resolver<TokioConnectionProvider>;
@@ -36,14 +40,41 @@ pub trait EgressSink: Send + Sync + 'static {
 }
 
 /// The production sink: add the IPs to the egress's nftables set.
-pub struct NftSink;
+///
+/// This is the daemon's one kernel mutation outside the controller, and it is legitimate: the
+/// plan says a dynamic set must *exist*, never what is in it, because its contents are answers
+/// the resolver learned at query time. It carries its own [`MutationAuthority`] saying exactly
+/// that — resolver scope, one named set, element writes only — so it is accounted for without
+/// being mistaken for reconciliation.
+pub struct NftSink {
+    trace: Arc<dyn TraceSink>,
+}
+
+impl NftSink {
+    pub fn new(trace: Arc<dyn TraceSink>) -> NftSink {
+        NftSink { trace }
+    }
+}
 
 impl EgressSink for NftSink {
     fn steer(&self, target: &EgressTarget, ips: &[IpAddr], ttl: Duration) {
         let (target, ips) = (target.clone(), ips.to_vec());
+        let trace = self.trace.clone();
+        let set = crate::net::firewall::domain_set_label(&target);
+        let _ = trace.emit(
+            Origin::Resolver,
+            None,
+            TraceEvent::DynamicSteerApplied(DynamicSteerApplied {
+                set: set.clone(),
+                target: crate::verify::convert::egress(&target),
+                ips: ips.clone(),
+                ttl_secs: ttl.as_secs(),
+            }),
+        );
         // `nft` is a blocking subprocess; keep it off the resolver's runtime threads.
         tokio::task::spawn_blocking(move || {
-            if let Err(e) = crate::net::firewall::add_domain_ips(&target, &ips, ttl) {
+            let auth = MutationAuthority::resolver(set, trace);
+            if let Err(e) = crate::net::firewall::add_domain_ips(&auth, &target, &ips, ttl) {
                 warn!(error = %e, "failed to add steered IPs to nftables");
             }
         });
@@ -138,8 +169,12 @@ fn push_routes(routes: &mut Routes, cfg: &Config, target: EgressTarget) {
 /// Build the resolver + handler and start the DNS server on the configured address
 /// (UDP + TCP). Returns a [`RouteHandle`] so the caller can hot-swap the steering table
 /// when rule-sets refresh.
-pub async fn spawn(cfg: &Config, tracker: Arc<Tracker>) -> Result<RouteHandle> {
-    spawn_with_sink(cfg, tracker, Arc::new(NftSink)).await
+pub async fn spawn(
+    cfg: &Config,
+    tracker: Arc<Tracker>,
+    trace: Arc<dyn TraceSink>,
+) -> Result<RouteHandle> {
+    spawn_with_sink(cfg, tracker, Arc::new(NftSink::new(trace))).await
 }
 
 /// As [`spawn`], but with an explicit [`EgressSink`]. Lets tests observe exactly which IPs
