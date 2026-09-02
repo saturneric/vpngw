@@ -1,0 +1,8 @@
+{
+  "outcome": "fail",
+  "violated": [
+    "INV-ACTION-EFFECT"
+  ],
+  "inconclusive": [],
+  "why": "An action reported success and repaired nothing. The controller was honest about not converging, so INV-GENERATION must stay quiet."
+}

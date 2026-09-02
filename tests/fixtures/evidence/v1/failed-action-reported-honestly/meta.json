@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "run_id": "1ad4d1083e082917fc907f8ed0e75d16",
+  "scenario_id": "failed-action-reported-honestly",
+  "seed": 42,
+  "source": {
+    "source": "fake_kernel",
+    "name": "FailSubsystem(Routing)"
+  },
+  "software": {
+    "version": "fixture",
+    "git_sha": "fixture"
+  },
+  "harness_rev": "verify_fixtures",
+  "host": {
+    "kernel": "n/a",
+    "hostname": "fixture"
+  },
+  "started_wall": {
+    "unix_secs": 1788331535,
+    "nanos": 37856039
+  },
+  "finished_wall": {
+    "unix_secs": 1788331535,
+    "nanos": 40933063
+  },
+  "config_sha256": null,
+  "plan_hash": "sha256:b32bfcb872a0400dd11237689fc84893be591c610980f8da0a9a4962746afcd7",
+  "events": {
+    "count": 13,
+    "last_seq": 12,
+    "sha256": "sha256:74ca9095d00b7271ed6cbba3284bbf7e4a635a4e08da2e2b87aee1aee0c346fc"
+  },
+  "artifacts": [
+    {
+      "path": "policy-plan.json",
+      "sha256": "sha256:5642d0a0b25ee2447944b7a5ed8265b6c8f9833313b141db0cb41086badebbd3"
+    },
+    {
+      "path": "snapshots/kernel-000001.json",
+      "sha256": "sha256:2cd98abe6e021f9256c8d6b9bb009fa7624a83e5cea114249dd4744af07ab21a"
+    },
+    {
+      "path": "snapshots/kernel-000002.json",
+      "sha256": "sha256:03ed2bddd1d1bfa2d7739a029ced73f72320cd297d64e8649d02f12a5628b630"
+    }
+  ],
+  "status": {
+    "status": "complete"
+  }
+}

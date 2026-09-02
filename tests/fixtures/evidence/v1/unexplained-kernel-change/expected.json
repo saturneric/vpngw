@@ -1,0 +1,8 @@
+{
+  "outcome": "fail",
+  "violated": [
+    "INV-NO-UNTRACED-MUTATION"
+  ],
+  "inconclusive": [],
+  "why": "The kill-switch rule vanished between two observations with no action and no declared fault to account for it."
+}

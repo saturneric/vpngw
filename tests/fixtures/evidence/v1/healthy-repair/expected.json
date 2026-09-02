@@ -1,0 +1,6 @@
+{
+  "outcome": "pass",
+  "violated": [],
+  "inconclusive": [],
+  "why": "One missing policy rule, found and repaired. The baseline: if this ever stops passing, the verifier has become wrong about correct behaviour."
+}

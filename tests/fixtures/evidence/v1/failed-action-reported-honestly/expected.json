@@ -1,0 +1,6 @@
+{
+  "outcome": "pass",
+  "violated": [],
+  "inconclusive": [],
+  "why": "A repair failed and the controller said so, publishing no convergence. Failure is not a violation; concealing it would be."
+}

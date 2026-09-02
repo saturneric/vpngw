@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "run_id": "e1f3b48ce73f1f1621f03f06c241cf3c",
+  "scenario_id": "healthy-repair",
+  "seed": 42,
+  "source": {
+    "source": "fake_kernel",
+    "name": "Honest"
+  },
+  "software": {
+    "version": "fixture",
+    "git_sha": "fixture"
+  },
+  "harness_rev": "verify_fixtures",
+  "host": {
+    "kernel": "n/a",
+    "hostname": "fixture"
+  },
+  "started_wall": {
+    "unix_secs": 1788331535,
+    "nanos": 18454560
+  },
+  "finished_wall": {
+    "unix_secs": 1788331535,
+    "nanos": 21586584
+  },
+  "config_sha256": null,
+  "plan_hash": "sha256:b32bfcb872a0400dd11237689fc84893be591c610980f8da0a9a4962746afcd7",
+  "events": {
+    "count": 13,
+    "last_seq": 12,
+    "sha256": "sha256:ef4eb6da18a83f9c41bb2875d9fb103f52bf7f19abf0bf08c37f621d79030dac"
+  },
+  "artifacts": [
+    {
+      "path": "policy-plan.json",
+      "sha256": "sha256:5642d0a0b25ee2447944b7a5ed8265b6c8f9833313b141db0cb41086badebbd3"
+    },
+    {
+      "path": "snapshots/kernel-000001.json",
+      "sha256": "sha256:80710350eaaf6540c7284809e114122f072aff8d495128d1cd013f994e4a32df"
+    },
+    {
+      "path": "snapshots/kernel-000002.json",
+      "sha256": "sha256:5d0c0e11ceb32c4e02f4583d464bd00011290a99f8e1a2ba04b85cb29ecb4931"
+    }
+  ],
+  "status": {
+    "status": "complete"
+  }
+}

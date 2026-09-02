@@ -1,0 +1,6 @@
+{
+  "outcome": "pass",
+  "violated": [],
+  "inconclusive": [],
+  "why": "A pass could not observe its own results and therefore claimed nothing. Pins the fix for a controller bug that used to publish convergence on the strength of having seen nothing."
+}

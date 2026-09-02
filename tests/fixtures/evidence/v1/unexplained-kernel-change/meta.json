@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "run_id": "87dac3e4d0224671647271180cdee9a9",
+  "scenario_id": "unexplained-kernel-change",
+  "seed": 42,
+  "source": {
+    "source": "fake_kernel",
+    "name": "DamageBetweenObservations"
+  },
+  "software": {
+    "version": "fixture",
+    "git_sha": "fixture"
+  },
+  "harness_rev": "verify_fixtures",
+  "host": {
+    "kernel": "n/a",
+    "hostname": "fixture"
+  },
+  "started_wall": {
+    "unix_secs": 1788331535,
+    "nanos": 28729319
+  },
+  "finished_wall": {
+    "unix_secs": 1788331535,
+    "nanos": 31377064
+  },
+  "config_sha256": null,
+  "plan_hash": "sha256:b32bfcb872a0400dd11237689fc84893be591c610980f8da0a9a4962746afcd7",
+  "events": {
+    "count": 9,
+    "last_seq": 8,
+    "sha256": "sha256:b49aef877890b5aeacb8af35c5cf16ddbd3b15290c07d6eef12055592f725243"
+  },
+  "artifacts": [
+    {
+      "path": "policy-plan.json",
+      "sha256": "sha256:5642d0a0b25ee2447944b7a5ed8265b6c8f9833313b141db0cb41086badebbd3"
+    },
+    {
+      "path": "snapshots/kernel-000001.json",
+      "sha256": "sha256:bc5a37973dd27de7a0f08f381b1bca6620f47c1e2e852df18500efe2e5a6f662"
+    },
+    {
+      "path": "snapshots/kernel-000002.json",
+      "sha256": "sha256:81f2a888d52853d21b917ff21936da936d99f0850ac4a256cc1bbe3674d58702"
+    }
+  ],
+  "status": {
+    "status": "complete"
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "run_id": "7a1d700cafde2cc16788db9f06345552",
+  "scenario_id": "action-changed-nothing",
+  "seed": 42,
+  "source": {
+    "source": "fake_kernel",
+    "name": "NoopPerform"
+  },
+  "software": {
+    "version": "fixture",
+    "git_sha": "fixture"
+  },
+  "harness_rev": "verify_fixtures",
+  "host": {
+    "kernel": "n/a",
+    "hostname": "fixture"
+  },
+  "started_wall": {
+    "unix_secs": 1788331535,
+    "nanos": 23655217
+  },
+  "finished_wall": {
+    "unix_secs": 1788331535,
+    "nanos": 26711797
+  },
+  "config_sha256": null,
+  "plan_hash": "sha256:b32bfcb872a0400dd11237689fc84893be591c610980f8da0a9a4962746afcd7",
+  "events": {
+    "count": 13,
+    "last_seq": 12,
+    "sha256": "sha256:a861468a4c109832a8249829c7f863042b6622e31e4e773d03b7e29fe670ce4f"
+  },
+  "artifacts": [
+    {
+      "path": "policy-plan.json",
+      "sha256": "sha256:5642d0a0b25ee2447944b7a5ed8265b6c8f9833313b141db0cb41086badebbd3"
+    },
+    {
+      "path": "snapshots/kernel-000001.json",
+      "sha256": "sha256:3b2082e0f84b0973cbcdfca6c9cd14f4270ae6121422c5b48c2957bf778b5ad8"
+    },
+    {
+      "path": "snapshots/kernel-000002.json",
+      "sha256": "sha256:a2dd4d09ceaf3c317fcf8c09509f1fbd8b404be6f5c640c9891834f7a615a814"
+    }
+  ],
+  "status": {
+    "status": "complete"
+  }
+}

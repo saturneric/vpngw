@@ -1,0 +1,6 @@
+{
+  "outcome": "pass",
+  "violated": [],
+  "inconclusive": [],
+  "why": "Counters and handshake ages moved and nothing was configured differently. Guards the managed-state projection against being so broad that ordinary traffic looks like tampering."
+}
