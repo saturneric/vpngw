@@ -46,7 +46,7 @@ use vpngw_evidence::testing::PoisonAfter;
 use vpngw_evidence::writer::{EvidenceWriter, StartOpts};
 
 use vpngw_evidence::control::{ActorKind, NoActionReason, WriteOp, WriteTarget};
-use vpngw_evidence::records::DriftKind;
+use vpngw_evidence::records::{DriftKind, DriftRecord};
 use vpngw_evidence::schema::SnapshotPurpose;
 
 use super::fake_kernel::{Behaviour, Damage, FakeKernel, FaultPoint, InitialState};
@@ -470,6 +470,65 @@ pub fn check(dir: &Path, s: &Scenario, started: Started) {
         report.human()
     );
 
+    // --- damage -> observed drift -> action -> repaired, asserted for every row -------------
+    //
+    // The verifier already grades the middle of that chain (`INV-ACTION-JUSTIFIED` links each
+    // action to drift that was reported, `INV-ACTION-EFFECT` says the drift it claimed to fix
+    // went away, `INV-GENERATION` refuses a converged generation with actionable residual
+    // drift). What it cannot know is that this row *started* broken. So the two ends are
+    // asserted here, by default, for every row rather than row by row: a starting condition
+    // that is not already converged has to be *seen*, and a row that ends converged has to end
+    // with nothing actionable left. Without the first, a damage the observer cannot see reads
+    // exactly like a healthy gateway — no drift, no actions, immediate convergence, `Pass` —
+    // and the table would record "this produces nothing" as though it were a finding.
+    let drift_reports: Vec<Vec<&DriftRecord>> = loaded
+        .events
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::DriftDetected(d) => {
+                Some(d.drift.iter().filter(|x| !x.informational).collect())
+            }
+            _ => None,
+        })
+        .collect();
+
+    // A row starts from something the controller is entitled to repair unless every damage in
+    // it is one of the two that are deliberately not ours.
+    let ours = match &s.initial {
+        InitialState::Converged => false,
+        InitialState::Empty => true,
+        InitialState::Damaged(ds) => ds.iter().any(Damage::is_ours),
+    };
+    if ours && s.expect.started != Started::TimedOut {
+        // `FirstObserveFails` never gets a look at the kernel, and that is the row's point.
+        let blind = s.faults.iter().any(|f| matches!(f, FaultPoint::FirstObserveFails));
+        if !blind {
+            let first = drift_reports.first().unwrap_or_else(|| {
+                panic!("{name}: a run that did not start converged reported no drift at all")
+            });
+            assert!(
+                !first.is_empty(),
+                "{name}: started from {:?} and the first observation found nothing to do, so \
+                 whatever is wrong is invisible to the controller\n{}",
+                s.initial,
+                report.human()
+            );
+        }
+    }
+
+    if s.expect.phase == Some(Phase::Converged) {
+        let last = drift_reports
+            .last()
+            .unwrap_or_else(|| panic!("{name}: converged without ever reporting drift"));
+        assert!(
+            last.is_empty(),
+            "{name}: published Converged with {} actionable drift still reported: {:?}\n{}",
+            last.len(),
+            last.iter().map(|d| &d.kind).collect::<Vec<_>>(),
+            report.human()
+        );
+    }
+
     if let Some(extra) = s.expect.extra {
         extra(&loaded, &report);
     }
@@ -867,6 +926,54 @@ pub fn rows() -> Vec<Scenario> {
             freeze: None,
             expect: Expect {
                 actions: &["RedialUpstream"],
+                writes: true,
+                started: Started::Ok,
+                phase: Some(Phase::Converged),
+                generations: (1, 1),
+                outcome: Outcome::Pass,
+                violated: &[],
+                inconclusive: &[],
+                invalid_reason_contains: None,
+                extra: None,
+            },
+        },
+        Scenario {
+            name: "upstream-psk-mismatch",
+            plan: PlanChoice::Example,
+            initial: InitialState::Damaged(vec![Damage::UpstreamPsk]),
+            behaviour: Behaviour::Honest,
+            faults: vec![],
+            steps: vec![],
+            freeze: None,
+            expect: Expect {
+                // `RestoreUpstream`, not `RedialUpstream`: a redial writes an endpoint and a
+                // keepalive and cannot change a key, so pointing this drift at it would have
+                // produced a repair that runs every pass and fixes nothing.
+                actions: &["RestoreUpstream"],
+                writes: true,
+                started: Started::Ok,
+                phase: Some(Phase::Converged),
+                generations: (1, 1),
+                outcome: Outcome::Pass,
+                violated: &[],
+                inconclusive: &[],
+                invalid_reason_contains: None,
+                extra: None,
+            },
+        },
+        Scenario {
+            name: "upstream-key-mismatch",
+            plan: PlanChoice::Example,
+            initial: InitialState::Damaged(vec![Damage::UpstreamKey]),
+            behaviour: Behaviour::Honest,
+            faults: vec![],
+            steps: vec![],
+            freeze: None,
+            expect: Expect {
+                // The tunnel's own identity, which the client device has always had checked and
+                // the upstream had nobody looking at: an interface the provider cannot
+                // authenticate is structurally perfect and carries nothing.
+                actions: &["RestoreUpstream"],
                 writes: true,
                 started: Started::Ok,
                 phase: Some(Phase::Converged),

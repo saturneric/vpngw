@@ -15,7 +15,7 @@ mod common;
 
 use common::{direct_default, example, plan_for, two_upstream};
 use vpngw::actors::firewall::classify;
-use vpngw::config::Config;
+use vpngw::config::{Config, EgressTarget, Rule};
 use vpngw::net::firewall::{ruleset_objects, static_update};
 use vpngw::net::plan::SetKind;
 
@@ -254,4 +254,133 @@ fn a_foreign_object_in_our_table_is_reported_not_ignored() {
         "a foreign rule must be reported: {:#?}",
         present.unknown_objects
     );
+}
+
+/// The kernel stores a prefix, not the text somebody typed.
+///
+/// nftables holds an interval-set element as a range, so it accepts `10.0.0.1/8` and hands back
+/// `10.0.0.0/8`. Every static set is compared by contents, so a plan carrying the un-truncated
+/// prefix disagrees with its own readback on every pass: `FirewallPolicyStale(StaticSetDiffers)`
+/// forever, `UpdateStaticFirewallPolicy` rewriting exactly what is already there, the
+/// generation never advancing, and — since the device is gated on effective protection — no
+/// `wg0`. The same shape as the mark-ordering failure above, in a different collection, and
+/// reachable from an ordinary typo: `192.168.1.1/24` is how most people write their LAN.
+///
+/// Truncation costs nothing, because matching is `IpNet::contains`, which masks anyway. It can
+/// collapse two entries into one, which is why the result is deduplicated — nft rejects a
+/// duplicate element rather than ignoring it.
+///
+/// Verified against nft 1.0.6: `add element ... { 10.0.0.1/8 }` lists back as
+/// `{"prefix": {"addr": "10.0.0.0", "len": 8}}`.
+#[test]
+fn a_prefix_with_host_bits_reaches_the_plan_the_way_the_kernel_will_hold_it() {
+    let mut cfg = example();
+    cfg.routing.rules.push(Rule {
+        to: EgressTarget::Direct,
+        cidrs: vec![
+            "10.0.0.1/8".into(),
+            // Truncates onto the one above: two spellings of one range.
+            "10.9.9.9/8".into(),
+            // Inside it. nft would reject the pair outright.
+            "10.1.2.0/24".into(),
+            "2001:db8::1/32".into(),
+            "2001:db8:1::/48".into(),
+        ],
+        domains: vec![],
+        domain_keywords: vec![],
+        domain_regexes: vec![],
+        rule_sets: vec![],
+    });
+    cfg.validate().expect("fixture must validate");
+
+    for spec in &plan_for(&cfg).firewall.sets {
+        let SetKind::Static(nets) = &spec.kind else { continue };
+        for net in nets {
+            assert_eq!(
+                *net,
+                net.trunc(),
+                "set {} carries {net}, which the kernel will store as {} — a comparison that \
+                 can never come out equal",
+                spec.name,
+                net.trunc()
+            );
+        }
+        let mut seen = nets.clone();
+        seen.sort();
+        let before = seen.len();
+        seen.dedup();
+        assert_eq!(before, seen.len(), "set {} would be written a duplicate element", spec.name);
+
+        // And no element inside another. nft stores an interval set as ranges and refuses two
+        // that overlap — `Error: conflicting intervals specified` — failing the whole
+        // transaction, which for the firewall means the kill-switch never goes in and, with
+        // the firewall phase leading the ordering, nothing else does either.
+        for (i, a) in nets.iter().enumerate() {
+            for (j, b) in nets.iter().enumerate() {
+                assert!(
+                    i == j || !a.contains(b),
+                    "set {} holds {b} inside {a}; nft rejects the pair and takes the whole \
+                     ruleset with it",
+                    spec.name
+                );
+            }
+        }
+    }
+
+    // The direct set really did keep the covering prefix rather than dropping everything.
+    let plan = plan_for(&cfg);
+    let direct4 = plan
+        .firewall
+        .sets
+        .iter()
+        .find(|s| s.name == "direct4")
+        .expect("direct4 must exist");
+    let SetKind::Static(nets) = &direct4.kind else { panic!("direct4 is static") };
+    assert!(
+        nets.contains(&"10.0.0.0/8".parse().expect("cidr")),
+        "the covering prefix is what survives a merge: {nets:?}"
+    );
+}
+
+/// One policy, two kernel rules — and both have to be there.
+///
+/// The DNS interception is emitted as a udp rule and a tcp rule. Observed through a single
+/// flag set by whichever of them turned up first, a table missing the tcp half read as fully
+/// intercepting: no drift, no repair, and TCP port-53 traffic leaving through the ordinary
+/// steering plane instead of the resolver — so no query log, no filtering, and no `ddns`
+/// element learned for a `direct_domains` name, which then goes through the tunnel it was
+/// configured to avoid. The controller called that converged.
+///
+/// The same shape as a half-removed v4/v6 `ip rule` pair, which is the other place one logical
+/// object is realised as several kernel objects. Both now mean "all of them" by "present".
+#[test]
+fn half_the_dns_interception_is_not_the_dns_interception() {
+    for (name, cfg) in all_configs() {
+        let fw = plan_for(&cfg).firewall;
+        let whole = ruleset_objects(&fw);
+        let present = classify(&whole).present().expect("table present").clone();
+        assert!(present.dns_redirect, "{name}: a freshly rendered table intercepts DNS");
+
+        // Drop one of the two, the way an operator's `nft delete rule` would.
+        for drop_proto in ["udp", "tcp"] {
+            let mut half = whole.clone();
+            let mut dropped = 0;
+            half.objects.to_mut().retain(|o| {
+                let text = format!("{o:?}");
+                let is_target = text.contains("dnsnat")
+                    && text.contains("Redirect")
+                    && text.contains(&format!("\"{drop_proto}\""));
+                dropped += usize::from(is_target);
+                !is_target
+            });
+            assert_eq!(dropped, 1, "{name}: expected exactly one {drop_proto} redirect rule");
+
+            let half = classify(&half).present().expect("table present").clone();
+            assert!(
+                !half.dns_redirect,
+                "{name}: a table intercepting only {} port 53 was reported as intercepting DNS",
+                if drop_proto == "udp" { "tcp" } else { "udp" }
+            );
+        }
+    }
 }

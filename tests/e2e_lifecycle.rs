@@ -209,6 +209,17 @@ fn present(what: &str) -> bool {
 }
 
 /// Every action the run planned, by name, in order.
+/// Whether any observation found something actionable to do.
+///
+/// The other half of a repair: a run that planned actions without ever reporting drift is one
+/// that acted on something it never saw.
+fn drift_reported(run: &LoadedRun) -> bool {
+    run.events.iter().any(|e| match &e.event {
+        Event::DriftDetected(d) => d.drift.iter().any(|x| !x.informational),
+        _ => false,
+    })
+}
+
 fn planned(run: &LoadedRun) -> Vec<String> {
     run.events
         .iter()
@@ -283,6 +294,11 @@ fn a_restart_over_a_half_removed_gateway_repairs_only_what_is_missing() {
 
     let actions = planned(&repair);
     assert!(!actions.is_empty(), "the missing device is drift and must be repaired");
+    assert!(
+        drift_reported(&repair),
+        "a daemon that repaired the device without ever reporting it as drift repaired \
+         something it never saw"
+    );
     // Narrow, not a rebuild: the firewall and the routing are still correct, and touching them
     // would mean the daemon cannot tell "this is missing" from "this is all new".
     for a in &actions {
@@ -299,6 +315,11 @@ fn a_restart_over_a_half_removed_gateway_repairs_only_what_is_missing() {
 
     let report = verify_bundle(dir.path().join("repair"));
     assert_eq!(report.outcome, Outcome::Pass, "{}", report.human());
+    assert!(
+        report.summary.converged_proven_at_end,
+        "the repair has to end converged, not merely attempted:\n{}",
+        report.human()
+    );
 }
 
 #[test]

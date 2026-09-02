@@ -226,6 +226,66 @@ fn an_upstream_with_no_endpoint_is_redialled() {
 }
 
 #[test]
+fn an_upstream_pre_shared_key_the_plan_did_not_ask_for_is_drift() {
+    // Structurally the tunnel is perfect: right interface, right peer, right addresses, an
+    // endpoint. Keyed differently at the two ends it carries nothing at all, and until this
+    // comparison existed the controller reported that state as converged and only
+    // `controller::liveness` would ever have redialled — which cannot change a key. The repair
+    // is a rebuild for the same reason: `RedialUpstream` writes an endpoint and a keepalive.
+    // Both directions, because both are unrepairable-by-liveness in the same way: a key the
+    // provider does not have, and a missing one where the provider expects it. The fixture's
+    // upstream has no PSK, so the first half damages the kernel and the second half changes
+    // what the plan asks for.
+    let plan = plan_for(&example());
+    assert!(plan.upstreams[0].preshared_key.is_none(), "fixture assumption");
+
+    let k = FakeKernel::new(&plan, InitialState::Converged);
+    k.damage(|s| s.upstreams[0].preshared_key = true);
+    assert_eq!(
+        diff(&plan, &k.snapshot()).actions,
+        vec![Action::RestoreUpstream("airvpn".into())],
+        "a pre-shared key nobody asked for"
+    );
+
+    let mut wants_psk = plan.clone();
+    wants_psk.upstreams[0].preshared_key =
+        Some("dXBza3Vwc2t1cHNrdXBza3Vwc2t1cHNrdXBza3Vwc2s=".into());
+    let k = FakeKernel::new(&plan, InitialState::Converged);
+    assert_eq!(
+        diff(&wants_psk, &k.snapshot()).actions,
+        vec![Action::RestoreUpstream("airvpn".into())],
+        "a pre-shared key the plan asks for and the kernel does not have"
+    );
+}
+
+#[test]
+fn an_extra_address_on_an_upstream_is_not_drift_the_repair_could_not_undo() {
+    // Neither the upstream actor nor the device actor ever removes an address, so comparing
+    // the address set for equality states a desired state nothing in this program can reach.
+    // A provider reconfiguration that changes the tunnel address is enough to get there: the
+    // old one stays, the upstream reads as `UpstreamMissing` on every pass, `RestoreUpstream`
+    // re-adds what is already present, and the generation never advances again — so a restart
+    // into that state refuses to start at all. The device has always compared addresses as a
+    // subset; this asks the upstream to mean the same thing by "addressed".
+    let plan = plan_for(&example());
+    let k = FakeKernel::new(&plan, InitialState::Converged);
+    k.damage(|s| {
+        s.upstreams[0].addrs.insert("10.16.9.9/32".parse().expect("cidr"));
+    });
+
+    let d = diff(&plan, &k.snapshot());
+    assert!(d.is_empty(), "an address we cannot remove is not repairable drift: {:#?}", d.actions);
+
+    // And one the plan *does* want, missing, still is.
+    let k = FakeKernel::new(&plan, InitialState::Converged);
+    k.damage(|s| s.upstreams[0].addrs.clear());
+    assert_eq!(
+        diff(&plan, &k.snapshot()).actions,
+        vec![Action::RestoreUpstream("airvpn".into())]
+    );
+}
+
+#[test]
 fn a_stale_handshake_alone_is_never_drift() {
     // A quiet tunnel legitimately has an old handshake. Declaring it dead on that basis alone
     // would re-dial healthy tunnels; real evidence needs traffic offered and none returned,
@@ -376,6 +436,8 @@ fn damages(plan: &PolicyPlan) -> Vec<(&'static str, Vec<Damage>)> {
         ("device settings stale", vec![Damage::DeviceSettings]),
         ("upstream missing", vec![Damage::Upstream]),
         ("upstream not dialling", vec![Damage::UpstreamEndpoint]),
+        ("upstream pre-shared key not the one the plan asks for", vec![Damage::UpstreamPsk]),
+        ("upstream carrying somebody else's private key", vec![Damage::UpstreamKey]),
         (
             "several at once",
             vec![Damage::CtSave, Damage::PolicyRule(0), Damage::Route(Family::V4)],

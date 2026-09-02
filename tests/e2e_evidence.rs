@@ -15,6 +15,7 @@
 #[path = "common/tier.rs"]
 mod tier;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use tempfile::TempDir;
@@ -25,7 +26,8 @@ use vpngw_evidence::invariant::InvariantId;
 use vpngw_evidence::invariants::verify_bundle;
 use vpngw_evidence::reader::LoadedRun;
 use vpngw_evidence::report::{Outcome, Status};
-use vpngw_evidence::schema::Event;
+use vpngw_evidence::ids::DriftId;
+use vpngw_evidence::schema::{Event, TraceEnvelope};
 
 /// The harness re-executes this binary inside namespaces to listen and to send.
 fn helper_binary() -> PathBuf {
@@ -260,17 +262,27 @@ fn a_device_readback_carries_no_key_material() {
 /// the one where both of this tier's known bugs lived. The device is deleted with `ip` and the
 /// peer with `wg`, from outside the controller — a repair driven by the same code that caused
 /// the change would prove nothing.
+///
+/// What each row has to demonstrate is the whole chain, and by default all four links of it:
+/// the damage was **observed** as drift, an **action** was planned citing that drift, the run
+/// **converged** afterwards, and the drift the fault caused is **gone** from the final report.
+/// Any weaker assertion passes for a controller that never looked. "Some action happened after
+/// the fault" is the weakest of all — a resync tick that repairs something else entirely
+/// satisfies it — which is why the action must name a drift id that first appeared after the
+/// damage, and why the last drift report is checked to no longer contain those ids.
 #[test]
 #[ignore = "needs root, nft and the wireguard module; run via scripts/test-kernel.sh"]
 fn drift_in_the_real_devices_is_noticed_and_repaired() {
     require_tier!(Tier::E2eEvidence, probe);
     // Not every change to a converged gateway is drift, and the difference is the interesting
-    // part. `Repaired` means the diff must see it and fix it. `LeftAlone` means the controller
-    // is right to do nothing, and a test that demanded a repair would be pinning a bug.
-    #[derive(PartialEq)]
+    // part. `Repaired` is the default and demands the full chain. `LeftAlone` is the deliberate
+    // exception: the controller is right to do nothing, a test that demanded a repair would be
+    // pinning a bug, and the row still has to say what must *not* happen.
     enum Expect {
         Repaired,
-        LeftAlone,
+        /// No `ActionPlanned` whose kind starts with this prefix, and no drift at all traceable
+        /// to the damage. Restraint is a claim about what is absent, so it is stated as one.
+        LeftAlone(&'static str),
     }
     for (damage, expect) in [
         (Damage::Device, Expect::Repaired),
@@ -284,17 +296,20 @@ fn drift_in_the_real_devices_is_noticed_and_repaired() {
         // actually dead needs evidence across several observations, which is what
         // `controller::liveness` is for. So what this row pins is the restraint: no structural
         // rebuild of an upstream whose endpoint merely moved.
-        (Damage::Endpoint, Expect::LeftAlone),
-        // The two that are about key material rather than about a link existing. Both of this
+        (Damage::Endpoint, Expect::LeftAlone("RestoreUpstream")),
+        // The three that are about key material rather than about a link existing. Two of this
         // tier's known bugs were in exactly this comparison — a private key read back in a
-        // representation the kernel is free to change, and an absent pre-shared key reported
-        // as thirty-two zeroes — so the repairs have to be driven from a real `wg`, not from a
-        // fake that echoes whatever it was told. Both target the client device, because that
-        // is where the desired state says anything about key material: an upstream's
-        // `preshared_key` is carried in the plan and never compared to the kernel, so a row
-        // there would prove only that nobody is looking.
+        // representation the kernel is free to change, and an absent pre-shared key reported as
+        // thirty-two zeroes — so the repairs have to be driven from a real `wg`, not from a
+        // fake that echoes whatever it was told.
         (Damage::PrivateKey, Expect::Repaired),
         (Damage::Psk, Expect::Repaired),
+        // The provider peer's key, which until the comparison existed was the one damage on
+        // this list that nothing could see: a tunnel keyed differently at the two ends is
+        // structurally perfect and carries nothing, and the controller called it converged.
+        (Damage::UpstreamPsk, Expect::Repaired),
+        // And the tunnel's own identity, the other facet of an upstream nothing was reading.
+        (Damage::UpstreamKey, Expect::Repaired),
     ] {
         let (_d, out) = run_with(&format!("repair-{damage:?}"), Some(damage), false);
         let report = verify_bundle(&out);
@@ -313,36 +328,116 @@ fn drift_in_the_real_devices_is_noticed_and_repaired() {
             .expect("evaluated");
         assert_eq!(e.status, Status::Holds, "{damage:?}:\n{}", report.human());
 
-        // Repaired, not merely survived. A converged run proves nothing on its own here: a
-        // controller that never noticed the damage converges immediately and looks identical
-        // from the outside. The damage is declared, so the fault event is where "after" starts,
-        // and something has to have been planned after it.
+        // The damage is declared, so the fault event is where "after" starts.
         let loaded = LoadedRun::load(&out).expect("bundle loads");
         let broke_at = loaded
             .events
             .iter()
             .position(|e| matches!(&e.event, Event::FaultInjected(_)))
             .unwrap_or_else(|| panic!("{damage:?}: the damage should be declared"));
-        let repairs: Vec<String> = loaded.events[broke_at..]
+        let after = &loaded.events[broke_at..];
+
+        // Drift the damage introduced. The gateway was converged when the fault was injected —
+        // the harness will not damage anything until it is — so its last drift report before
+        // the fault is empty, and everything actionable reported afterwards is the damage.
+        //
+        // The baseline is that *last* report and not the union of every earlier one, which
+        // would have been wrong in a way worth stating: a drift id is content-derived, so the
+        // `PeerMissing` a cold boot reports and the `PeerMissing` a `wg set … remove` causes
+        // are deliberately the same id — that is what makes "did the repair work?" a set
+        // difference. Subtracting the whole history would therefore have cancelled out exactly
+        // the rows that damage something the cold boot also had to build.
+        let actionable = |e: &Event| match e {
+            Event::DriftDetected(d) => Some(
+                d.drift
+                    .iter()
+                    .filter(|x| !x.informational)
+                    .map(|x| x.id.clone())
+                    .collect::<BTreeSet<DriftId>>(),
+            ),
+            _ => None,
+        };
+        let before: BTreeSet<DriftId> = loaded.events[..broke_at]
+            .iter()
+            .rev()
+            .find_map(|e: &TraceEnvelope| actionable(&e.event))
+            .unwrap_or_default();
+        assert!(
+            before.is_empty(),
+            "{damage:?}: the gateway was damaged while it still had drift outstanding, so this \
+             row cannot say what the damage caused: {before:?}"
+        );
+        let caused: BTreeSet<DriftId> = after
+            .iter()
+            .filter_map(|e| actionable(&e.event))
+            .flatten()
+            .filter(|id| !before.contains(id))
+            .collect();
+
+        // Actions planned after the fault, and the drift each one cites.
+        let repairs: Vec<(String, BTreeSet<DriftId>)> = after
             .iter()
             .filter_map(|e| match &e.event {
-                Event::ActionPlanned(a) => Some(format!("{:?}", a.kind)),
+                Event::ActionPlanned(a) => Some((
+                    format!("{:?}", a.kind),
+                    a.justification.drift_ids().iter().cloned().collect(),
+                )),
                 _ => None,
             })
             .collect();
+
         match expect {
-            Expect::Repaired => assert!(
-                !repairs.is_empty(),
-                "{damage:?}: the controller planned nothing after the damage, so it never saw \
-                 it:\n{}",
-                report.human()
-            ),
-            Expect::LeftAlone => assert!(
-                !repairs.iter().any(|a| a.starts_with("RestoreUpstream")),
-                "{damage:?}: the controller rebuilt an upstream whose endpoint merely moved, \
-                 which is what a roaming provider looks like: {repairs:?}\n{}",
-                report.human()
-            ),
+            Expect::Repaired => {
+                assert!(
+                    !caused.is_empty(),
+                    "{damage:?}: nothing new was ever reported as drift, so the controller \
+                     never saw the damage:\n{}",
+                    report.human()
+                );
+                let cited: Vec<&String> = repairs
+                    .iter()
+                    .filter(|(_, d)| !d.is_disjoint(&caused))
+                    .map(|(k, _)| k)
+                    .collect();
+                assert!(
+                    !cited.is_empty(),
+                    "{damage:?}: drift was reported but nothing was planned to repair it — \
+                     actions after the fault were {:?}:\n{}",
+                    repairs.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+                    report.human()
+                );
+                // Repaired, not merely attempted: the last thing the run said about drift no
+                // longer mentions any of it. A repair that runs every pass and changes nothing
+                // converges on paper and fails here.
+                let last = after
+                    .iter()
+                    .rev()
+                    .find_map(|e| actionable(&e.event))
+                    .expect("a residual drift report");
+                let left: Vec<&DriftId> =
+                    last.iter().filter(|id| caused.contains(id)).collect();
+                assert!(
+                    left.is_empty(),
+                    "{damage:?}: {cited:?} claimed to repair the damage and it is still being \
+                     reported as drift: {left:?}\n{}",
+                    report.human()
+                );
+            }
+            Expect::LeftAlone(forbidden) => {
+                assert!(
+                    caused.is_empty(),
+                    "{damage:?}: this change is not drift, and something reported it as drift \
+                     anyway: {caused:?}\n{}",
+                    report.human()
+                );
+                assert!(
+                    !repairs.iter().any(|(k, _)| k.starts_with(forbidden)),
+                    "{damage:?}: the controller ran {forbidden} over a change it should have \
+                     left alone: {:?}\n{}",
+                    repairs.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+                    report.human()
+                );
+            }
         }
     }
 }
