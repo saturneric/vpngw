@@ -5,7 +5,10 @@ services:
   kerneltest:
     build:
       context: .
-      target: build # the build stage has cargo and the sources; the runtime stage has neither
+      # The build stage has cargo and the sources; the runtime stage has neither. `kerneltest`
+      # is that stage plus the tools these tests drive (`nft`, `ip`, `wg`), baked in because
+      # this container has no network to fetch them with.
+      target: kerneltest
     # Namespaces, nftables and veth manipulation need more than NET_ADMIN alone: the harness
     # creates named netns under /var/run/netns and enters them.
     privileged: true
@@ -13,18 +16,25 @@ services:
     working_dir: /src
     volumes:
       - .:/src
-      - cargo-registry:/usr/local/cargo/registry
+      # Only `target` is a volume. The cargo registry is deliberately *not* one: the image
+      # already carries every crate in Cargo.lock (`cargo fetch` in the build stage), and a
+      # named volume mounted at the registry path would shadow that with an empty directory —
+      # which, with no network, means the build cannot resolve a single dependency. `target`
+      # is a volume for the opposite reason: the bind above would otherwise have the container
+      # write its artifacts into the host's `target/`, built by a different toolchain.
       - target-cache:/src/target
     environment:
       VPNGW_SKIP_WEB_BUILD: "1"
       CARGO_TERM_COLOR: always
-    # `nft` and `nc` live in the runtime image, not the build one; install them here so the
-    # test stage does not need a bespoke image.
+    # `--offline` is not just an optimisation: without it, a crate missing from the image's
+    # registry turns into ~25 DNS retries per crate before failing, burying the real cause.
+    # The evidence tiers re-execute the `vpngw-test` binary inside namespaces to listen and to
+    # send, so it has to exist before the tests that use it run.
     command: >
-      sh -c "apt-get update -qq
-      && apt-get install -y -qq --no-install-recommends nftables iproute2 netcat-openbsd
-      && cargo test --test kernel_routing --test kernel_packets -- --ignored --include-ignored --test-threads=1"
+      sh -c "cargo build --offline --bin vpngw-test
+      && cargo test --offline --test kernel_routing --test kernel_packets
+      --test e2e_dataplane --test e2e_evidence
+      -- --include-ignored --test-threads=1"
 
 volumes:
-  cargo-registry:
   target-cache:
