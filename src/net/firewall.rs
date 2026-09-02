@@ -77,6 +77,14 @@ const PRIO_FILTER: i32 = 0;
 /// The evidence crate carries its own copy of this predicate over its own record types. That
 /// duplication is the point: a verifier importing this function would be checking the daemon's
 /// firewall against the daemon's own idea of what a firewall needs.
+/// Two mark lists holding the same marks, whatever order they arrived in.
+fn same_set(a: &[u32], b: &[u32]) -> bool {
+    let (mut a, mut b) = (a.to_vec(), b.to_vec());
+    a.sort_unstable();
+    b.sort_unstable();
+    a == b
+}
+
 pub fn effective_protection(
     observed: &crate::controller::state::FirewallState,
     fw: &FirewallSpec,
@@ -96,8 +104,12 @@ pub fn effective_protection(
         return Err("conntrack mark saving is not installed, so pinned flows lose their egress"
             .into());
     }
+    // Compared as a *set*: nftables returns set elements in its own (ascending) order, which
+    // is not necessarily the order they were written in. `known_marks` is canonically sorted
+    // for the same reason, so this is belt and braces — but an ordered comparison of an
+    // unordered thing is exactly how the daemon once refused to finish a cold boot.
     match &present.ct_restore_marks {
-        Some(marks) if marks == &fw.known_marks => {}
+        Some(marks) if same_set(marks, &fw.known_marks) => {}
         Some(marks) => {
             return Err(format!(
                 "the conntrack restore rule trusts {marks:x?}, but this policy owns {:x?}",

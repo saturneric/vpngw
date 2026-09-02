@@ -361,7 +361,19 @@ impl PolicyPlan {
             mss_clamp: cfg.performance.mss_clamp,
             sets,
             steer_order,
-            known_marks: egresses.iter().map(|e| e.mark).collect(),
+            // Sorted, because this is a *set* that gets compared to one the kernel gives
+            // back. nftables normalises set elements into ascending order, so an unsorted
+            // `known_marks` compares unequal to its own readback the moment the direct mark
+            // is not the smallest — which is a coin flip, since real marks are allocated at
+            // random. The result was a firewall reported permanently stale, a repair that
+            // rewrote exactly what was already there, and a cold boot that never converged
+            // and so never created `wg0`. Every test missed it because `Marks::preview`
+            // hands out the direct mark first and lowest, which is already sorted.
+            known_marks: {
+                let mut m: Vec<u32> = egresses.iter().map(|e| e.mark).collect();
+                m.sort_unstable();
+                m
+            },
         };
 
         // --- policy rules and default routes --------------------------------------

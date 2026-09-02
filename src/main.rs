@@ -210,11 +210,10 @@ async fn main() -> Result<()> {
         Err(e) => warn!(error = %e, "IPv6 backfill failed"),
     }
 
-    // Resolver plane: DNS server (DoH forward + domain steering). Publishes a flag the
-    // controller observes, instead of being probed with a fresh TCP connection every check.
+    // The flag the controller observes for resolver liveness, instead of being probed with a
+    // fresh TCP connection every check. Declared here because the controller is built with it;
+    // it is raised further down, once the resolver is actually listening.
     let resolver_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let routes = dns::spawn(&cfg, tracker.clone(), evidence.clone()).await?;
-    resolver_up.store(true, std::sync::atomic::Ordering::Relaxed);
 
     let store = Arc::new(tokio::sync::Mutex::new(store));
 
@@ -286,6 +285,18 @@ async fn main() -> Result<()> {
         Some(controller::start_traced(kernel, plan, build, evidence.clone()).await?)
     };
 
+    // Resolver plane: DNS server (DoH forward + domain steering).
+    //
+    // *After* the controller, not before: it binds the gateway's own address, and that address
+    // exists because the first reconcile pass created `wg0` and put it there. Started first, a
+    // genuinely cold boot — a fresh container, or any machine where the interface is not
+    // already up — died here with `Cannot assign requested address` before programming
+    // anything. Nothing in the reverse direction wants the resolver early: `resolver_listening`
+    // is reported in health, and gates nothing. `start_traced` has already failed the process
+    // if the pass did not converge, so by this line the address is there.
+    let routes = dns::spawn(&cfg, tracker.clone(), evidence.clone()).await?;
+    resolver_up.store(true, std::sync::atomic::Ordering::Relaxed);
+
     // Periodically re-fetch rule-sets, hot-swap the DNS steering table, and hand the
     // controller a new desired state when the resulting policy actually differs.
     spawn_ruleset_refresh(base_cfg.clone(), cfg.clone(), routes, ctrl.clone(), Some(store.clone()));
@@ -299,18 +310,9 @@ async fn main() -> Result<()> {
     // Tear the kernel data plane down only when we are really going away: an interactive
     // Ctrl-C, or an explicit --teardown-on-exit. A SIGTERM restart or upgrade leaves it in
     // place so forwarded traffic keeps flowing until the incoming process converges over it.
+    // Read while the controller still has something to report: after a teardown its status
+    // describes a gateway that no longer exists.
     let converged = ctrl.as_ref().is_some_and(|c| c.status().healthy());
-    if let Some(w) = evidence_writer.as_ref() {
-        if let Err(e) = w.finish(RunOutcome::Completed, converged) {
-            warn!(error = %e, "could not seal the evidence bundle");
-        } else if let Some(dir) = &cli.evidence_dir {
-            // Verify what was just written, and print the verdict beside the operational
-            // result. A `PASS` on its own would read as "the daemon succeeded", which is a
-            // different claim: a run that failed safely and never converged is an honest pass.
-            let report = vpngw_evidence::invariants::verify_bundle(dir);
-            info!("evidence sealed at {}\n{}", dir.display(), report.summary_block());
-        }
-    }
 
     if let Some(ctrl) = &ctrl {
         if cli.teardown_on_exit || reason == api::ShutdownReason::Interactive {
@@ -320,6 +322,22 @@ async fn main() -> Result<()> {
             }
         } else {
             info!("leaving kernel data plane in place for a seamless restart");
+        }
+    }
+
+    // Sealed *after* the teardown, because the teardown is part of the run. Sealed first, the
+    // writer is already poisoned when the removals happen, and the bundle silently ends one
+    // step before the most safety-critical sequence in it: the order the data plane comes down
+    // in. `INV-TEARDOWN-ORDER` had nothing to read from a real daemon until this moved.
+    if let Some(w) = evidence_writer.as_ref() {
+        if let Err(e) = w.finish(RunOutcome::Completed, converged) {
+            warn!(error = %e, "could not seal the evidence bundle");
+        } else if let Some(dir) = &cli.evidence_dir {
+            // Verify what was just written, and print the verdict beside the operational
+            // result. A `PASS` on its own would read as "the daemon succeeded", which is a
+            // different claim: a run that failed safely and never converged is an honest pass.
+            let report = vpngw_evidence::invariants::verify_bundle(dir);
+            info!("evidence sealed at {}\n{}", dir.display(), report.summary_block());
         }
     }
     info!("shutting down");

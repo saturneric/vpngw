@@ -989,8 +989,16 @@ pub fn effective_protection(
         return Err("conntrack mark saving is not installed, so pinned flows lose their egress"
             .into());
     }
+    // As a set: nftables returns set elements ascending, whatever order they were installed
+    // in, so an ordered comparison here would call a correct firewall ineffective.
+    let same_marks = |a: &[u32], b: &[u32]| {
+        let (mut a, mut b) = (a.to_vec(), b.to_vec());
+        a.sort_unstable();
+        b.sort_unstable();
+        a == b
+    };
     match &fw.ct_restore_marks {
-        Some(marks) if marks == &plan.known_marks => {}
+        Some(marks) if same_marks(marks, &plan.known_marks) => {}
         Some(marks) => {
             return Err(format!(
                 "the conntrack restore rule trusts {marks:?}, but this policy owns {:?}",

@@ -7,17 +7,25 @@
 //! ```text
 //!   client ns                gateway ns                 uplink ns / upstream ns
 //!   10.8.0.2 ── wg0c ⇄ wg0 ──┐
-//!                            ├── eth0   ⇄ eth0u    ──  192.168.1.1   (direct path)
-//!                            └── wgvpn0 ⇄ wgvpn0u  ──  10.16.1.2     (tunnel path)
+//!   fd00:8::2                ├── eth0   ⇄ eth0u    ──  192.168.1.1     (direct path)
+//!                            │                         2001:db8:1::1
+//!                            └── wgvpn0 ⇄ wgvpn0u  ──  10.16.1.2       (tunnel path)
+//!                                                      fd00:16::2
 //! ```
+//!
+//! Every link is dual-stack. The plan renders a v6 set, a v6 policy rule and a v6 default route
+//! per egress, and none of that had ever been executed by a kernel — only predicted by the
+//! simulator — so a v6-only regression in the renderer or the marking could not fail a test.
 //!
 //! At this tier a veth stands in for each WireGuard link. That is a deliberate limit: the
 //! question here is which interface a packet leaves by and whether the kill-switch stops it,
 //! and neither depends on what encrypts it. The full WireGuard shape belongs to the next tier.
 //!
-//! Both receiving namespaces carry `ip route add local 0.0.0.0/0 dev lo`, so a socket bound to
-//! `0.0.0.0` receives traffic for *any* destination. That is what lets one listener stand in
-//! for the whole internet without inventing addresses the scenario would then have to explain.
+//! Both receiving namespaces carry `ip route add local 0.0.0.0/0 dev lo` and its v6 twin, so a
+//! socket bound to `::` receives traffic for *any* destination in either family. That is what
+//! lets one listener stand in for the whole internet without inventing addresses the scenario
+//! would then have to explain — and it is also what answers neighbour discovery for a
+//! destination reached by a `default dev <veth>` route, since an AnyIP address is a local one.
 
 use std::process::Command;
 
@@ -40,6 +48,13 @@ pub const NS_UPSTREAM: &str = "vpngw-e2e-upstream";
 
 pub const CLIENT_IP: &str = "10.8.0.2";
 pub const GATEWAY_IP: &str = "10.8.0.1";
+
+/// The same topology in the other family. Every link is dual-stack because the policy is: the
+/// plan renders v6 sets, v6 rules and a v6 default route per upstream, and until a v6 packet
+/// crossed this gateway none of that had been executed by a kernel — only predicted by the
+/// simulator.
+pub const CLIENT_IP6: &str = "fd00:8::2";
+pub const GATEWAY_IP6: &str = "fd00:8::1";
 
 /// The observation table, kept separate from the daemon's own so it can never be mistaken for
 /// part of the policy under test.
@@ -116,34 +131,62 @@ impl Topology {
         s.push_str(&format!("ip link set {wg}c netns {NS_CLIENT}\n"));
         s.push_str(&format!("ip link set {wg} netns {NS_GW}\n"));
         s.push_str(&format!("ip -n {NS_CLIENT} addr add {CLIENT_IP}/24 dev {wg}c\n"));
+        s.push_str(&format!(
+            "ip -n {NS_CLIENT} addr add {CLIENT_IP6}/64 dev {wg}c nodad\n"
+        ));
         s.push_str(&format!("ip -n {NS_CLIENT} link set {wg}c up\n"));
         s.push_str(&format!("ip -n {NS_GW} addr add {GATEWAY_IP}/24 dev {wg}\n"));
+        s.push_str(&format!("ip -n {NS_GW} addr add {GATEWAY_IP6}/64 dev {wg} nodad\n"));
         s.push_str(&format!("ip -n {NS_GW} link set {wg} up\n"));
         s.push_str(&format!("ip -n {NS_CLIENT} route add default via {GATEWAY_IP} dev {wg}c\n"));
+        s.push_str(&format!(
+            "ip -6 -n {NS_CLIENT} route add default via {GATEWAY_IP6} dev {wg}c\n"
+        ));
 
         // gateway ⇄ uplink (the direct path)
         s.push_str(&format!("ip link add {uplink} type veth peer name {uplink}u\n"));
         s.push_str(&format!("ip link set {uplink} netns {NS_GW}\n"));
         s.push_str(&format!("ip link set {uplink}u netns {NS_UPLINK}\n"));
         s.push_str(&format!("ip -n {NS_GW} addr add 192.168.1.50/24 dev {uplink}\n"));
+        s.push_str(&format!(
+            "ip -n {NS_GW} addr add 2001:db8:1::50/64 dev {uplink} nodad\n"
+        ));
         s.push_str(&format!("ip -n {NS_GW} link set {uplink} up\n"));
         s.push_str(&format!("ip -n {NS_UPLINK} addr add 192.168.1.1/24 dev {uplink}u\n"));
+        s.push_str(&format!(
+            "ip -n {NS_UPLINK} addr add 2001:db8:1::1/64 dev {uplink}u nodad\n"
+        ));
         s.push_str(&format!("ip -n {NS_UPLINK} link set {uplink}u up\n"));
         s.push_str(&format!("ip -n {NS_GW} route add default via 192.168.1.1 dev {uplink}\n"));
+        s.push_str(&format!(
+            "ip -6 -n {NS_GW} route add default via 2001:db8:1::1 dev {uplink}\n"
+        ));
 
         // gateway ⇄ upstream (the tunnel path)
         s.push_str(&format!("ip link add {tunnel} type veth peer name {tunnel}u\n"));
         s.push_str(&format!("ip link set {tunnel} netns {NS_GW}\n"));
         s.push_str(&format!("ip link set {tunnel}u netns {NS_UPSTREAM}\n"));
         s.push_str(&format!("ip -n {NS_GW} addr add 10.16.1.1/24 dev {tunnel}\n"));
+        s.push_str(&format!("ip -n {NS_GW} addr add fd00:16::1/64 dev {tunnel} nodad\n"));
         s.push_str(&format!("ip -n {NS_GW} link set {tunnel} up\n"));
         s.push_str(&format!("ip -n {NS_UPSTREAM} addr add 10.16.1.2/24 dev {tunnel}u\n"));
+        s.push_str(&format!(
+            "ip -n {NS_UPSTREAM} addr add fd00:16::2/64 dev {tunnel}u nodad\n"
+        ));
         s.push_str(&format!("ip -n {NS_UPSTREAM} link set {tunnel}u up\n"));
 
         // Any destination is deliverable to a socket bound to 0.0.0.0, so one listener per
         // namespace stands in for everything reachable that way.
         for ns in [NS_UPLINK, NS_UPSTREAM] {
             s.push_str(&format!("ip -n {ns} route add local 0.0.0.0/0 dev lo\n"));
+            s.push_str(&format!("ip -6 -n {ns} route add local ::/0 dev lo\n"));
+            // The listener binds `::` and expects both families on it. Left at 1, the v6
+            // socket would take only v6 and every v4 probe would go unobserved — which reads
+            // as a drop, which is the one conclusion this harness is not allowed to reach by
+            // accident.
+            s.push_str(&format!(
+                "ip netns exec {ns} sysctl -qw net.ipv6.bindv6only=0\n"
+            ));
         }
 
         // Forwarding on, reverse-path filtering off: the split routing is deliberately
@@ -152,6 +195,9 @@ impl Topology {
         s.push_str(&format!("ip netns exec {NS_GW} sysctl -qw net.ipv4.conf.all.rp_filter=0\n"));
         s.push_str(&format!(
             "ip netns exec {NS_GW} sysctl -qw net.ipv4.conf.default.rp_filter=0\n"
+        ));
+        s.push_str(&format!(
+            "ip netns exec {NS_GW} sysctl -qw net.ipv6.conf.all.forwarding=1\n"
         ));
         sh(&s)?;
 
@@ -166,12 +212,13 @@ impl Topology {
     pub fn install_routing(&self, auth: &MutationAuthority, plan: &PolicyPlan) -> Result<()> {
         let mut s = String::from("set -e\n");
         for r in &plan.routing.routes {
-            if r.family != Family::V4 {
-                continue;
-            }
             auth.record(WriteOp::RouteAdd, WriteTarget::Route(r.record()))?;
+            let ip = match r.family {
+                Family::V4 => "ip",
+                Family::V6 => "ip -6",
+            };
             s.push_str(&format!(
-                "ip -n {NS_GW} route add default dev {} table {}\n",
+                "{ip} -n {NS_GW} route add default dev {} table {}\n",
                 r.oif, r.table
             ));
         }
@@ -181,10 +228,16 @@ impl Topology {
                 Selector::FwMark(m) => format!("fwmark {m}"),
                 Selector::Iif(i) => format!("iif {i}"),
             };
-            s.push_str(&format!(
-                "ip -n {NS_GW} rule add {sel} table {} priority {}\n",
-                r.table, r.priority
-            ));
+            // One rule, two commands: `PolicyRule` has no family because the selector and the
+            // table are identical in both, and the daemon installs each rule twice for the
+            // same reason. A v6 packet with no v6 rule would fall through to `main` and leave
+            // by the uplink — the exact failure this tier exists to catch.
+            for ip in ["ip", "ip -6"] {
+                s.push_str(&format!(
+                    "{ip} -n {NS_GW} rule add {sel} table {} priority {}\n",
+                    r.table, r.priority
+                ));
+            }
         }
         sh(&s)?;
         Ok(())
@@ -363,7 +416,20 @@ table inet {OBSERVE_TABLE} {{
     /// Taken straight from `ip`, never through the controller's observation path, so a snapshot
     /// that misdescribes the kernel can be caught.
     pub fn readback(&self) -> Result<ReadbackDoc> {
-        let rules_json = sh(&format!("ip -n {NS_GW} -j rule show"))?;
+        // Both families, and only what is in both — the same meaning the controller's own
+        // observation gives the word "installed". Asked in one family, this reader would call a
+        // half-removed pair present or absent depending on which half survived, and would
+        // disagree with a correct snapshot for a reason that has nothing to do with fidelity.
+        let mut rules: Vec<RuleRecord> = Vec::new();
+        for flag in ["-4", "-6"] {
+            let json = sh(&format!("ip -n {NS_GW} {flag} -j rule show"))?;
+            let seen = parse_rules(&json);
+            if flag == "-4" {
+                rules = seen;
+            } else {
+                rules.retain(|r| seen.contains(r));
+            }
+        }
         // Asked per family, because the answer differs by family and `ip -j route` does not say
         // which one a route belongs to. Reading both through one command and calling the result
         // v4 is how this reader spent its whole life disagreeing with the controller about
@@ -375,7 +441,7 @@ table inet {OBSERVE_TABLE} {{
             let json = sh(&format!("ip -n {NS_GW} {flag} -j route show table all"))?;
             routes.extend(parse_routes(&json, family));
         }
-        Ok(ReadbackDoc { rules: parse_rules(&rules_json), routes })
+        Ok(ReadbackDoc { rules, routes })
     }
 }
 

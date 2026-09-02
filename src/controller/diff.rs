@@ -273,7 +273,16 @@ fn diff_firewall(plan: &PolicyPlan, seen: &KernelSnapshot, d: &mut Diff) {
     if live.premark_steering != want_steering {
         stale.push(fw_stale(FirewallStale::SteeringOrder));
     }
-    if live.ct_restore_marks.as_deref() != Some(fw.known_marks.as_slice()) {
+    // A set, not a list: the kernel hands set elements back in ascending order regardless of
+    // how they were written, so comparing them as an ordered list made a policy whose direct
+    // mark was not the lowest permanently and unrepairably stale.
+    let same_marks = live.ct_restore_marks.as_deref().is_some_and(|live| {
+        let (mut live, mut want) = (live.to_vec(), fw.known_marks.clone());
+        live.sort_unstable();
+        want.sort_unstable();
+        live == want
+    });
+    if !same_marks {
         stale.push(fw_stale(FirewallStale::CtRestoreMarks));
     }
     if !live.ct_save {

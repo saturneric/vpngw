@@ -208,8 +208,24 @@ pub async fn used_tables(handle: &Handle) -> Result<HashSet<u32>> {
 /// A rule carrying neither a fwmark nor an `iif` (the kernel's own defaults) is skipped —
 /// we only ever ask whether *our* rules survived.
 pub async fn installed_rules(handle: &Handle) -> Result<Vec<PolicyRule>> {
-    let mut out: Vec<PolicyRule> = Vec::new();
-    for v in [IpVersion::V4, IpVersion::V6] {
+    // A rule counts as installed when it is installed in *both* families, because that is the
+    // only way it is ever installed: `AddPolicyRule` adds v4 and v6, and `del_policy_rule`
+    // removes both. "Present in one family" is therefore a half-removed pair — exactly what an
+    // operator's `ip rule del` leaves behind, since that command defaults to v4.
+    //
+    // Reported as present (this used to deduplicate across families), that half is never
+    // repaired: v4 client traffic falls through to `main`, the kill-switch eats it, and the
+    // daemon reports converged while the gateway carries no v4 traffic at all. Fail-closed, so
+    // not a leak — but a silent one, and a reading that substituted "somewhere" for "where it
+    // was asked about", which is the same mistake `routing::observe` used to make about the
+    // output interface.
+    //
+    // The trade-off is deliberate: an *unwanted* rule that exists in only one family is not
+    // reported as stale either. That state cannot arise from anything we did — we remove both
+    // halves — and a lingering rule pointing at a table we own is bounded by the kill-switch,
+    // whereas a missing one is not visible at all.
+    let mut seen: Vec<(PolicyRule, [bool; 2])> = Vec::new();
+    for (fam, v) in [IpVersion::V4, IpVersion::V6].into_iter().enumerate() {
         let mut rules = handle.rule().get(v).execute();
         while let Some(rule) = rules.try_next().await? {
             let mut selector = None;
@@ -227,12 +243,21 @@ pub async fn installed_rules(handle: &Handle) -> Result<Vec<PolicyRule>> {
             }
             let Some(selector) = selector else { continue };
             let found = PolicyRule { selector, table, priority };
-            if !out.contains(&found) {
-                out.push(found);
+            match seen.iter_mut().find(|(r, _)| *r == found) {
+                Some((_, families)) => families[fam] = true,
+                None => {
+                    let mut families = [false; 2];
+                    families[fam] = true;
+                    seen.push((found, families));
+                }
             }
         }
     }
-    Ok(out)
+    Ok(seen
+        .into_iter()
+        .filter(|(_, families)| families.iter().all(|&f| f))
+        .map(|(rule, _)| rule)
+        .collect())
 }
 
 /// Every address configured on a link, or an empty set if the link is absent.

@@ -207,17 +207,31 @@ impl Fault {
                         crate::net::routing::Selector::FwMark(m) => format!("fwmark {m}"),
                         crate::net::routing::Selector::Iif(i) => format!("iif {i}"),
                     };
-                    s.push_str(&format!(
-                        "ip -n {NS_GW} rule del {sel} table {} priority {} 2>/dev/null || true\n",
-                        r.table, r.priority
-                    ));
+                    // Both families. `ip rule del` alone removes the v4 half and leaves the
+                    // v6 one, which is a different fault from the one this is named after —
+                    // and one the daemon's own removal never produces.
+                    for ip in ["ip", "ip -6"] {
+                        s.push_str(&format!(
+                            "{ip} -n {NS_GW} rule del {sel} table {} priority {} \
+                             2>/dev/null || true\n",
+                            r.table, r.priority
+                        ));
+                    }
                 }
                 sh(&s)?;
             }
             Fault::RemoveUpstreamRoute => {
                 for r in &plan.routing.routes {
+                    // The route's own family: `ip route del` is v4, so without this the v6
+                    // default survives and the tunnel is only half broken — which shows up as
+                    // a v6 probe that neither arrives nor is proved dropped, and an
+                    // undecidable run.
+                    let ip = match r.family {
+                        crate::net::plan::Family::V4 => "ip",
+                        crate::net::plan::Family::V6 => "ip -6",
+                    };
                     sh(&format!(
-                        "ip -n {NS_GW} route del default dev {} table {} 2>/dev/null || true",
+                        "{ip} -n {NS_GW} route del default dev {} table {} 2>/dev/null || true",
                         r.oif, r.table
                     ))?;
                 }
@@ -227,7 +241,9 @@ impl Fault {
                 // what changes: the packet is now discarded at lookup instead of continuing on
                 // to `main` and meeting the kill-switch.
                 let table = plan.upstreams[0].table;
-                sh(&format!("ip -n {NS_GW} route replace blackhole default table {table}"))?;
+                for ip in ["ip", "ip -6"] {
+                    sh(&format!("{ip} -n {NS_GW} route replace blackhole default table {table}"))?;
+                }
             }
             Fault::RemoveCtSave => {
                 // The save rule is the last in `premark`; dropping the chain's contents removes
@@ -239,9 +255,11 @@ impl Fault {
                 // is wrong, which is the case a presence-only observer cannot see.
                 let table = plan.upstreams[0].table;
                 let uplink = &plan.firewall.uplink;
-                sh(&format!(
-                    "ip -n {NS_GW} route replace default dev {uplink} table {table}"
-                ))?;
+                for ip in ["ip", "ip -6"] {
+                    sh(&format!(
+                        "{ip} -n {NS_GW} route replace default dev {uplink} table {table}"
+                    ))?;
+                }
             }
             Fault::RemoveUpstreamLink => {
                 sh(&format!(

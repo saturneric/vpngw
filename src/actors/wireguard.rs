@@ -165,9 +165,17 @@ fn peer_config(spec: &PeerSpec) -> Result<PeerConfigBuilder> {
     // `replace_allowed_ips` so a peer whose address changed doesn't accumulate the old one —
     // a stale allowed-ip would let the previous holder of that address keep sending.
     let mut pc = PeerConfigBuilder::new(&parse_key(&spec.public_key)?).replace_allowed_ips();
-    if let Some(psk) = &spec.preshared_key {
-        pc = pc.set_preshared_key(parse_key(psk)?);
-    }
+    // Always stated, never merely omitted. The kernel keeps whatever pre-shared key a peer
+    // already has unless it is given a new one, and "no PSK" is expressed as thirty-two zero
+    // bytes — the same representation `observe` normalises back to `None`. Setting it only
+    // when the plan has one made a peer that had acquired a PSK the plan does not want
+    // permanently unrepairable: the drift was detected on every pass, `UpdatePeer` was issued
+    // on every pass, and it changed nothing, so the generation never converged. On a restart
+    // that is fatal — the initial reconcile fails and the daemon refuses to start.
+    pc = match &spec.preshared_key {
+        Some(psk) => pc.set_preshared_key(parse_key(psk)?),
+        None => pc.set_preshared_key(Key::zero()),
+    };
     for (ip, cidr) in &spec.allowed_ips {
         pc = pc.add_allowed_ip(*ip, *cidr);
     }

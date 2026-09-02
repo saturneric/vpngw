@@ -162,15 +162,19 @@ fn ct_restore_marks(exprs: &[Statement<'_>]) -> Option<Vec<u32>> {
                 Expression::Named(NamedExpression::Set(items)),
             ) = (&m.left, &m.right)
             {
-                return Some(
-                    items
-                        .iter()
-                        .filter_map(|i| match i {
-                            nftables::expr::SetItem::Element(Expression::Number(n)) => Some(*n),
-                            _ => None,
-                        })
-                        .collect(),
-                );
+                // Sorted on the way in, matching `PolicyPlan::known_marks`. The kernel
+                // already returns set elements ascending, so this is belt and braces against
+                // a future nft that does not — the comparison downstream is `Vec` equality,
+                // and a set that compares by order is a set that is sometimes wrong.
+                let mut marks: Vec<u32> = items
+                    .iter()
+                    .filter_map(|i| match i {
+                        nftables::expr::SetItem::Element(Expression::Number(n)) => Some(*n),
+                        _ => None,
+                    })
+                    .collect();
+                marks.sort_unstable();
+                return Some(marks);
             }
         }
     }

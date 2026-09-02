@@ -273,7 +273,12 @@ fn main() -> ExitCode {
         }
 
         Command::Listen { port } => {
-            let socket = match UdpSocket::bind(("0.0.0.0", port)) {
+            // One dual-stack socket rather than one per family: what makes an observation
+            // load-bearing is *which namespace* received the packet, and a second socket would
+            // split that answer in two for no gain. `::` with `bindv6only=0` (which the
+            // topology sets in every receiving namespace) takes both families; a host that
+            // refuses the v6 bind falls back to v4 rather than failing a run that only sends v4.
+            let socket = match UdpSocket::bind(("::", port)).or_else(|_| UdpSocket::bind(("0.0.0.0", port))) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("bind: {e}");
@@ -285,9 +290,19 @@ fn main() -> ExitCode {
                 let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
                 let Ok(text) = std::str::from_utf8(&buf[..n]) else { continue };
                 let Some((tag, dst, dport)) = parse_probe(text) else { continue };
+                // A v4 packet arriving on the dual-stack socket is reported as
+                // `::ffff:a.b.c.d`; unmap it so the same probe reads the same way whichever
+                // socket happened to receive it.
+                let src = match from.ip() {
+                    std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                        Some(v4) => std::net::IpAddr::V4(v4),
+                        None => std::net::IpAddr::V6(v6),
+                    },
+                    other => other,
+                };
                 let line = serde_json::json!({
                     "tag": tag,
-                    "src": from.ip().to_string(),
+                    "src": src.to_string(),
                     "dst": dst,
                     "dport": dport,
                 });
@@ -299,14 +314,26 @@ fn main() -> ExitCode {
 
         Command::Send { to, payload, sport } => {
             let Some((host, port)) = to.rsplit_once(':') else {
-                eprintln!("--to must be ip:port");
+                eprintln!("--to must be ip:port (v6 bracketed)");
                 return ExitCode::from(2);
             };
             let Ok(port) = port.parse::<u16>() else {
-                eprintln!("--to must be ip:port");
+                eprintln!("--to must be ip:port (v6 bracketed)");
                 return ExitCode::from(2);
             };
-            let bind = format!("0.0.0.0:{}", sport.unwrap_or(0));
+            // `[2001:db8::1]:4444` splits correctly on the last colon, but the brackets are
+            // part of the socket-address spelling, not of the address.
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            let Ok(dst) = host.parse::<std::net::IpAddr>() else {
+                eprintln!("--to must be ip:port (v6 bracketed)");
+                return ExitCode::from(2);
+            };
+            // The bind has to match the destination's family, and the source port has to
+            // survive it: a continuation is only a continuation if the five-tuple is the same.
+            let bind = match dst {
+                std::net::IpAddr::V4(_) => format!("0.0.0.0:{}", sport.unwrap_or(0)),
+                std::net::IpAddr::V6(_) => format!("[::]:{}", sport.unwrap_or(0)),
+            };
             let socket = match UdpSocket::bind(&bind) {
                 Ok(s) => s,
                 Err(e) => {
@@ -315,7 +342,7 @@ fn main() -> ExitCode {
                 }
             };
             let body = probe_payload(&payload, host, port);
-            match socket.send_to(body.as_bytes(), (host, port)) {
+            match socket.send_to(body.as_bytes(), (dst, port)) {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(e) => {
                     // A destination with no route is a legitimate outcome for a probe that is

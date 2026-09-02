@@ -37,7 +37,7 @@ use super::faults::Fault;
 use super::intent::PolicyIntent;
 use super::observer::{DropWitness, PacketObserver, UdpListenerObserver};
 use super::topology::{
-    self, Topology, CLIENT_IP, GATEWAY_IP, NS_CLIENT, NS_GW, PROBE_PORT,
+    self, Topology, CLIENT_IP, CLIENT_IP6, GATEWAY_IP, NS_CLIENT, NS_GW, PROBE_PORT,
 };
 use crate::config::{Config, EgressTarget};
 use crate::net::authority::MutationAuthority;
@@ -331,6 +331,10 @@ pub fn inject_probes(
     // undecided flow to every run and say nothing about pinning.
     let mut probes = probes(None);
     probes.retain(|p| p.continues.is_none() && p.pre.is_none());
+    // And without the v6 probes, for the same reason: this tier's underlay is v4 only, so a v6
+    // probe here would be an undecided flow in every run rather than a question about routing.
+    // Both families are answered at E1, where the topology carries them.
+    probes.retain(|p| !p.dst.contains(':'));
     inject_all(&exe, plan, intent, sink, writer, &sim, probes, &[], Some(topo))
 }
 
@@ -344,6 +348,13 @@ fn probes(fault: Option<Fault>) -> Vec<Probe> {
         Probe::to("direct", "10.1.2.3", FlowExpectation::Delivered),
         // Anything else: the default egress, which is the tunnel.
         Probe::to("tunnel", "93.184.216.34", FlowExpectation::Delivered),
+        // The same two questions in the other family. The plan renders a v6 set, a v6 rule and
+        // a v6 default route for every egress, and every one of those was previously believed
+        // on the simulator's word alone. `fc00::/7` is the configured direct carve-out;
+        // anything outside it takes the tunnel, and a v6 packet that ignored the marking would
+        // arrive at the wrong namespace rather than merely disagreeing with a prediction.
+        Probe::to("direct6", "fc00::5", FlowExpectation::Delivered),
+        Probe::to("tunnel6", "2606:4700:4700::1111", FlowExpectation::Delivered),
         // Client DNS never reaches an egress at all.
         Probe {
             dport: 53,
@@ -400,6 +411,18 @@ fn simulator(plan: &PolicyPlan, fault: Option<Fault>) -> Simulator {
     }
 }
 
+/// The client address a probe leaves from, in the destination's family.
+///
+/// Recording the v4 address for a v6 flow would put a source in the evidence that could not
+/// have sent the packet — and the whole tier rests on the record describing what actually
+/// happened.
+fn client_src(dst: IpAddr) -> IpAddr {
+    match dst {
+        IpAddr::V4(_) => CLIENT_IP.parse().expect("client ip"),
+        IpAddr::V6(_) => CLIENT_IP6.parse().expect("client ip6"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inject(
     writer: &Arc<EvidenceWriter>,
@@ -436,7 +459,7 @@ fn inject(
         Some(plan.generation),
         Event::FlowInjected(FlowInjected {
             flow_id,
-            src: CLIENT_IP.parse().expect("client ip"),
+            src: client_src(dst),
             sport: Some(sport),
             dst,
             dport: Some(probe.dport),
@@ -506,7 +529,7 @@ fn inject(
                             table: topology::OBSERVE_TABLE.into(),
                             name: "to_resolver".into(),
                         },
-                        src: CLIENT_IP.parse().expect("client ip"),
+                        src: client_src(dst),
                         dst,
                         proto,
                         dport: Some(probe.dport),
@@ -655,8 +678,14 @@ fn send(exe: &Path, dst: &str, port: u16, tag: &str, sport: Option<u16>) -> Resu
     // A fixed source port is what makes two probes one *flow* as far as conntrack is concerned,
     // which is the whole mechanism a pinned egress rests on.
     let bind = sport.map(|s| format!(" --sport {s}")).unwrap_or_default();
+    // `ip:port` is ambiguous for v6, so the address is bracketed exactly as a socket address is
+    // written everywhere else.
+    let to = match dst.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(_)) => format!("[{dst}]:{port}"),
+        _ => format!("{dst}:{port}"),
+    };
     topology::sh(&format!(
-        "ip netns exec {NS_CLIENT} {} send --to {dst}:{port} --payload {tag}{bind}",
+        "ip netns exec {NS_CLIENT} {} send --to {to} --payload {tag}{bind}",
         exe.display()
     ))?;
     Ok(())

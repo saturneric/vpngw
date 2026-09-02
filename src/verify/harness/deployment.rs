@@ -36,15 +36,15 @@ use crate::net::plan::PolicyPlan;
 use crate::wg::keys::KeyPair;
 
 /// The gateway's tunnel-side address towards the provider.
-const GW_UPLINK_TO_PROVIDER: &str = "192.168.2.1";
+pub const GW_UPLINK_TO_PROVIDER: &str = "192.168.2.1";
 /// The provider's address, which the upstream tunnel dials.
-const PROVIDER_ADDR: &str = "192.168.2.2";
+pub const PROVIDER_ADDR: &str = "192.168.2.2";
 /// The provider's WireGuard listen port.
-const PROVIDER_PORT: u16 = 51821;
+pub const PROVIDER_PORT: u16 = 51821;
 /// The client's address on the veth carrying its tunnel to the gateway.
-const CLIENT_UNDERLAY: &str = "10.99.0.2";
+pub const CLIENT_UNDERLAY: &str = "10.99.0.2";
 /// The gateway's address on that same veth.
-const GW_UNDERLAY: &str = "10.99.0.1";
+pub const GW_UNDERLAY: &str = "10.99.0.1";
 
 /// Every key a run needs, generated fresh so no fixture ever carries real material.
 pub struct Keys {
@@ -139,6 +139,10 @@ pub fn build_underlay(keys: &Keys, plan: &PolicyPlan) -> Result<()> {
     s.push_str(&format!("ip netns exec {NS_GW} sysctl -qw net.ipv4.ip_forward=1\n"));
     s.push_str(&format!("ip netns exec {NS_GW} sysctl -qw net.ipv4.conf.all.rp_filter=0\n"));
     s.push_str(&format!("ip netns exec {NS_GW} sysctl -qw net.ipv4.conf.default.rp_filter=0\n"));
+    // The scenario configuration carries v6 client and upstream addresses, so v6 forwarding is
+    // a prerequisite the daemon checks before it programs anything. Left at 0 the daemon is
+    // right to refuse to start, and the lifecycle tier would be testing the refusal.
+    s.push_str(&format!("ip netns exec {NS_GW} sysctl -qw net.ipv6.conf.all.forwarding=1\n"));
     sh(&s)?;
 
     // The client's own tunnel to the gateway. Real WireGuard, configured with `wg`.
@@ -359,6 +363,26 @@ pub enum Damage {
     Peer,
     /// Point the upstream at somewhere that is not the provider.
     Endpoint,
+    /// Replace the client device's private key with a different one.
+    ///
+    /// The kernel does not store a private key the way it was given: it clamps the scalar, so
+    /// the bytes read back need not be the bytes written. Comparing them directly is how this
+    /// tier's first bug worked — every pass saw drift that was not there and rewrote the key
+    /// forever. The comparison goes through the public key instead, and this is what proves
+    /// that a key that really *is* different is still noticed.
+    PrivateKey,
+    /// Put a pre-shared key on a client peer that the policy does not ask for.
+    ///
+    /// The other direction of the same normalisation: the kernel reports an absent PSK as
+    /// thirty-two zero bytes, which must read as "no PSK" rather than as a PSK the plan is
+    /// missing. Here there genuinely is one, so it is drift, and the repair has to put the
+    /// zeros back rather than leaving the tunnel keyed differently at the two ends.
+    ///
+    /// On a *client* peer, because that is where the desired state says anything about a PSK.
+    /// An upstream's `preshared_key` is in the plan but is never observed or compared — see
+    /// `diff_upstream`, which checks presence, peer key, addresses and whether an endpoint
+    /// exists, and nothing else — so damaging one there proves only that nobody is looking.
+    Psk,
 }
 
 impl Damage {
@@ -368,7 +392,34 @@ impl Damage {
             "upstream" => Some(Damage::Upstream),
             "peer" => Some(Damage::Peer),
             "endpoint" => Some(Damage::Endpoint),
+            "private-key" => Some(Damage::PrivateKey),
+            "psk" => Some(Damage::Psk),
             _ => None,
+        }
+    }
+
+    /// The subsystems this damage belongs to, so a declared fault can own what it broke.
+    fn subsystems(self) -> Vec<vpngw_evidence::control::ActorKind> {
+        use vpngw_evidence::control::ActorKind as A;
+        match self {
+            Damage::Device | Damage::Peer | Damage::PrivateKey => vec![A::Device],
+            // The link and the route that pointed at it both go.
+            Damage::Upstream => vec![A::Upstream, A::Routing],
+            Damage::Psk => vec![A::Device],
+            Damage::Endpoint => vec![A::Upstream],
+        }
+    }
+
+    fn detail(self, plan: &PolicyPlan) -> String {
+        let wg = &plan.device.iface;
+        let up = &plan.upstreams[0].iface;
+        match self {
+            Damage::Device => format!("ip link del {wg}"),
+            Damage::Upstream => format!("ip link del {up}"),
+            Damage::Peer => format!("wg set {wg} peer <client> remove"),
+            Damage::Endpoint => format!("wg set {up} peer <provider> endpoint 192.0.2.1:9"),
+            Damage::PrivateKey => format!("wg set {wg} private-key <a different key>"),
+            Damage::Psk => format!("wg set {wg} peer <client> preshared-key <one nobody has>"),
         }
     }
 
@@ -391,6 +442,24 @@ impl Damage {
                 up.iface, up.peer_public_key
             ))
             .map(|_| ()),
+            Damage::PrivateKey => {
+                let other = KeyPair::generate();
+                let path = tmp_file("vpngw-e2e-other.key", &other.private)?;
+                sh(&format!("ip netns exec {NS_GW} wg set {wg} private-key {path}")).map(|_| ())
+            }
+            Damage::Psk => {
+                let Some(peer) = plan.device.peers.first() else { return Ok(()) };
+                // 32 bytes of base64, and deliberately not a key either end has.
+                let path = tmp_file(
+                    "vpngw-e2e-psk.key",
+                    "cHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHM=",
+                )?;
+                sh(&format!(
+                    "ip netns exec {NS_GW} wg set {wg} peer {} preshared-key {path}",
+                    peer.public_key
+                ))
+                .map(|_| ())
+            }
         }
     }
 }
@@ -429,6 +498,25 @@ fn drive_controller(
         );
 
         if let Some(d) = damage {
+            // Declared, exactly as the data-plane tier declares its faults. A change the
+            // harness made and did not admit to is tampering, and `INV-NO-UNTRACED-MUTATION`
+            // is right to say so — it caught this the first time a damage touched something
+            // the state projection actually watches. Undeclared damage has its own test; this
+            // is not it.
+            let id = sink.alloc_fault();
+            sink.emit(
+                vpngw_evidence::schema::Origin::TestHarness,
+                Some(plan.generation),
+                vpngw_evidence::schema::Event::FaultInjected(
+                    vpngw_evidence::schema::FaultInjected {
+                        fault_id: id,
+                        name: format!("{d:?}").to_lowercase(),
+                        detail: d.detail(plan),
+                        subsystems: d.subsystems(),
+                        expect: Vec::new(),
+                    },
+                ),
+            )?;
             d.apply(plan)?;
             // Driven, not waited for: the pass happens because the scenario asked, so nothing
             // here depends on the resync timer.
