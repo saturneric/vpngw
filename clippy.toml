@@ -1,0 +1,13 @@
+# Kernel mutation has exactly one door per mechanism, and these are the doorways.
+#
+# The load-bearing enforcement is the type system: every mutating helper takes a
+# `MutationAuthority`, so a change with no authority behind it does not compile. This lint is
+# the backstop for the two calls that authority cannot itself constrain — the underlying
+# `apply` primitives — so a new call site has to opt out visibly rather than by omission.
+#
+# The legitimate sites carry an explicit `#[allow]`: `wg::apply::apply_update` and
+# `net::firewall::commit`.
+disallowed-methods = [
+    { path = "wireguard_control::DeviceUpdate::apply", reason = "go through wg::apply::apply_update, which records the write first" },
+    { path = "nftables::helper::apply_ruleset", reason = "go through net::firewall::commit, which records the transaction first" },
+]
