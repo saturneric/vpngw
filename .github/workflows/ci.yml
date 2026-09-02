@@ -26,18 +26,18 @@ jobs:
       # essentially every file without saying anything about correctness. Clippy carries the
       # weight instead.
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Build
-        run: cargo build --all-targets
+        run: cargo build --workspace --all-targets
 
       # The routing-conformance tier runs here too: `unshare -rn` needs no privileges, so the
       # oracle is checked against a real kernel on every push.
       - name: Test
-        run: cargo test --all-targets
+        run: cargo test --workspace --all-targets
 
   kernel:
-    name: kernel conformance (packets)
+    name: kernel conformance and data-plane evidence
     runs-on: ubuntu-latest
     # The packet tier needs root, nftables and the ability to create named namespaces.
     steps:
@@ -48,14 +48,16 @@ jobs:
       - name: Install kernel tooling
         run: sudo apt-get update -qq && sudo apt-get install -y -qq nftables iproute2 netcat-openbsd
 
-      - name: Build tests
-        run: cargo build --tests
+      # The evidence tier re-executes `vpngw-test` inside namespaces to listen and to send.
+      - name: Build tests and the verification harness
+        run: cargo build --tests --bin vpngw-test
 
       # `--test-threads=1`: the namespaces and their nftables tables are global state.
       - name: Kernel conformance
         run: |
           sudo -E env "PATH=$PATH" "VPNGW_SKIP_WEB_BUILD=1" \
             cargo test --test kernel_routing --test kernel_packets \
+            --test e2e_dataplane --test e2e_evidence \
             -- --include-ignored --test-threads=1
 
   web:
