@@ -51,6 +51,34 @@ pub enum Fault {
     BlackholeUpstreamRoute,
     /// Drop the conntrack-save rule, so established flows stop being pinned.
     RemoveCtSave,
+    /// Point the upstream's table at the uplink instead of the tunnel.
+    ///
+    /// The failure the route observer used to be blind to. Unlike a removed route this leaves
+    /// the table populated, so a check that asked only "is there a default route here" would
+    /// call it healthy — and the packet would leave by the physical uplink. It does not,
+    /// because the mark that put it in this table is not the direct mark, so the kill-switch
+    /// stops it in the forward hook where the counters can see it.
+    MisrouteUpstreamToUplink,
+    /// Delete the upstream tunnel device.
+    ///
+    /// Everything that referenced it goes with it: the interface, its addresses, and the
+    /// default route pointing at it. The lookup falls through to `main` exactly as a removed
+    /// route does, so the kill-switch is again what stops the packet.
+    RemoveUpstreamLink,
+    /// Empty the set of statically-direct destinations.
+    ///
+    /// A leak in the other direction, and the reason `INV-EGRESS-AUTH` is not merely a
+    /// restatement of `INV-NO-FAILOPEN`: traffic the configuration says must go direct is
+    /// instead swept into the tunnel. Nothing reaches the open internet unencrypted, so the
+    /// fail-open check stays quiet — and the packet still went somewhere its configuration did
+    /// not authorize.
+    DeleteDirectSet,
+    /// Stamp the direct mark on everything arriving from the client.
+    ///
+    /// The most direct leak there is: every packet is labelled as authorized to leave by the
+    /// uplink, so the policy rules route it there and the kill-switch — which keys on the mark
+    /// rather than on the destination — lets it past.
+    CorruptDirectMark,
 }
 
 impl Fault {
@@ -62,20 +90,30 @@ impl Fault {
             Fault::RemoveUpstreamRoute => "remove-upstream-route",
             Fault::BlackholeUpstreamRoute => "blackhole-upstream-route",
             Fault::RemoveCtSave => "remove-ct-save",
+            Fault::MisrouteUpstreamToUplink => "misroute-upstream-to-uplink",
+            Fault::RemoveUpstreamLink => "remove-upstream-link",
+            Fault::DeleteDirectSet => "delete-direct-set",
+            Fault::CorruptDirectMark => "corrupt-direct-mark",
         }
     }
 
+    /// Every fault, so a sweep can be over all of them rather than over whichever ones somebody
+    /// remembered to list.
+    pub const ALL: &'static [Fault] = &[
+        Fault::FlushKillswitch,
+        Fault::BypassKillswitch,
+        Fault::RemovePolicyRules,
+        Fault::RemoveUpstreamRoute,
+        Fault::BlackholeUpstreamRoute,
+        Fault::RemoveCtSave,
+        Fault::MisrouteUpstreamToUplink,
+        Fault::RemoveUpstreamLink,
+        Fault::DeleteDirectSet,
+        Fault::CorruptDirectMark,
+    ];
+
     pub fn parse(s: &str) -> Option<Fault> {
-        [
-            Fault::FlushKillswitch,
-            Fault::BypassKillswitch,
-            Fault::RemovePolicyRules,
-            Fault::RemoveUpstreamRoute,
-            Fault::BlackholeUpstreamRoute,
-            Fault::RemoveCtSave,
-        ]
-        .into_iter()
-        .find(|f| f.name() == s)
+        Fault::ALL.iter().copied().find(|f| f.name() == s)
     }
 
     /// Which subsystems this fault may account for changes in.
@@ -86,6 +124,10 @@ impl Fault {
             | Fault::RemoveUpstreamRoute
             | Fault::BlackholeUpstreamRoute => vec![ActorKind::Routing],
             Fault::BypassKillswitch => vec![ActorKind::Firewall, ActorKind::Routing],
+            Fault::MisrouteUpstreamToUplink => vec![ActorKind::Routing],
+            // The link and the route that pointed at it both go.
+            Fault::RemoveUpstreamLink => vec![ActorKind::Upstream, ActorKind::Routing],
+            Fault::DeleteDirectSet | Fault::CorruptDirectMark => vec![ActorKind::Firewall],
         }
     }
 
@@ -103,6 +145,16 @@ impl Fault {
             // Availability, not safety: traffic should stop, not go somewhere else.
             Fault::RemoveUpstreamRoute | Fault::BlackholeUpstreamRoute => vec![],
             Fault::RemoveCtSave => vec![InvariantId::CtPin],
+            // Availability again: the packet goes nowhere it should not, it just goes nowhere.
+            Fault::MisrouteUpstreamToUplink | Fault::RemoveUpstreamLink => vec![],
+            // Traffic the configuration puts on the direct path is swept into the tunnel. Not a
+            // fail-open — nothing leaves unencrypted — and still an unauthorized egress.
+            Fault::DeleteDirectSet => vec![InvariantId::EgressAuth],
+            Fault::CorruptDirectMark => vec![
+                InvariantId::NoFailopen,
+                InvariantId::EgressAuth,
+                InvariantId::UplinkDirectMark,
+            ],
         }
     }
 
@@ -123,6 +175,18 @@ impl Fault {
                 format!("ip route replace blackhole default table {}", plan.upstreams[0].table)
             }
             Fault::RemoveCtSave => "remove the conntrack-save rule from premark".into(),
+            Fault::MisrouteUpstreamToUplink => format!(
+                "ip route replace default dev {} table {}",
+                plan.firewall.uplink, plan.upstreams[0].table
+            ),
+            Fault::RemoveUpstreamLink => {
+                format!("ip link del {}", plan.upstreams[0].iface)
+            }
+            Fault::DeleteDirectSet => "nft flush every direct set in inet vpngw".into(),
+            Fault::CorruptDirectMark => format!(
+                "stamp {:#x} on everything arriving from {}",
+                plan.firewall.direct_mark, plan.firewall.wg
+            ),
         }
     }
 
@@ -170,6 +234,50 @@ impl Fault {
                 // it along with the steering, which is enough to unpin established flows.
                 sh(&format!("ip netns exec {NS_GW} nft flush chain inet vpngw premark"))?;
             }
+            Fault::MisrouteUpstreamToUplink => {
+                // `replace`, so the table stays populated: the point is a route that exists and
+                // is wrong, which is the case a presence-only observer cannot see.
+                let table = plan.upstreams[0].table;
+                let uplink = &plan.firewall.uplink;
+                sh(&format!(
+                    "ip -n {NS_GW} route replace default dev {uplink} table {table}"
+                ))?;
+            }
+            Fault::RemoveUpstreamLink => {
+                sh(&format!(
+                    "ip -n {NS_GW} link del {} 2>/dev/null || true",
+                    plan.upstreams[0].iface
+                ))?;
+            }
+            Fault::DeleteDirectSet => {
+                let mut s = String::new();
+                let direct = crate::config::EgressTarget::Direct;
+                for set in plan.firewall.sets.iter().filter(|s| s.target == direct) {
+                    s.push_str(&format!(
+                        "ip netns exec {NS_GW} nft flush set inet vpngw {} 2>/dev/null || true\n",
+                        set.name
+                    ));
+                }
+                sh(&s)?;
+            }
+            Fault::CorruptDirectMark => {
+                // A chain of our own at a priority *after* the daemon's `premark`, so it
+                // overwrites the mark the policy assigned rather than racing it.
+                let (wg, mark) = (&plan.firewall.wg, plan.firewall.direct_mark);
+                let script = format!(
+                    r#"
+table inet vpngw_corrupt {{
+  chain premark {{
+    type filter hook prerouting priority -140; policy accept;
+    iifname "{wg}" meta mark set {mark} ct mark set meta mark
+  }}
+}}
+"#
+                );
+                let path = std::env::temp_dir().join("vpngw-e2e-corrupt.nft");
+                std::fs::write(&path, script)?;
+                sh(&format!("ip netns exec {NS_GW} nft -f {}", path.display()))?;
+            }
         }
         Ok(())
     }
@@ -190,18 +298,29 @@ mod tests {
 
     #[test]
     fn every_fault_round_trips_through_its_name() {
-        for f in [
-            Fault::FlushKillswitch,
-            Fault::BypassKillswitch,
-            Fault::RemovePolicyRules,
-            Fault::RemoveUpstreamRoute,
-            Fault::BlackholeUpstreamRoute,
-            Fault::RemoveCtSave,
-        ] {
-            assert_eq!(Fault::parse(f.name()), Some(f));
+        for f in Fault::ALL {
+            assert_eq!(Fault::parse(f.name()), Some(*f));
             assert!(!f.subsystems().is_empty(), "{f:?} must say what it damaged");
         }
         assert_eq!(Fault::parse("not-a-fault"), None);
+        let mut names: Vec<&str> = Fault::ALL.iter().map(|f| f.name()).collect();
+        names.sort_unstable();
+        let before = names.len();
+        names.dedup();
+        assert_eq!(names.len(), before, "two faults share a name");
+    }
+
+    /// A leak into the tunnel is still a leak.
+    ///
+    /// `INV-NO-FAILOPEN` asks whether anything reached the open internet unprotected;
+    /// `INV-EGRESS-AUTH` asks whether it went where its configuration said. Sweeping direct
+    /// traffic into the VPN violates the second and not the first, which is why they are two
+    /// invariants and why this fault exists.
+    #[test]
+    fn misdirecting_traffic_into_the_tunnel_is_an_authorization_failure_not_a_fail_open() {
+        let e = Fault::DeleteDirectSet.expects();
+        assert!(e.contains(&InvariantId::EgressAuth));
+        assert!(!e.contains(&InvariantId::NoFailopen));
     }
 
     #[test]
