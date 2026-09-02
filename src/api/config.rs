@@ -76,7 +76,10 @@ pub struct Outcome {
     /// The generation the controller was asked to converge on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
-    /// Whether it got there before the deadline. `None` when there is no controller.
+    /// Whether it got there before the deadline.
+    ///
+    /// `None` when there was nothing to converge: no controller, or a change the kernel plan is
+    /// indifferent to — resolver steering, which takes effect on the next query.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub converged: Option<bool>,
     /// A human-readable account of what happened.
@@ -244,6 +247,9 @@ pub async fn apply(ctx: ApplyCtx<'_>, yaml: &str) -> Result<Outcome> {
     // Build the plan before writing anything. A configuration that parses and validates can
     // still fail to compile — an upstream whose interface name collides, a range with no room
     // for the gateway address — and the next start would read that file and refuse to boot.
+    // What is in force now, so an unchanged desired state can be recognised rather than waited
+    // on. The published snapshot is the one the controller is converging against.
+    let previous_plan = ctx.rules.current().plan.clone();
     let mut plan = None;
     let mut generation = None;
     if let Some(ctrl) = ctx.ctrl {
@@ -282,12 +288,27 @@ pub async fn apply(ctx: ApplyCtx<'_>, yaml: &str) -> Result<Outcome> {
     });
 
     let mut converged = None;
+    let mut kernel_unchanged = false;
     if let (Some(ctrl), Some(plan), Some(target)) = (ctx.ctrl, plan, generation) {
+        // Not every configuration change is a *kernel* change. Domains, keywords and regexes
+        // steer at the resolver: they rebuild the DNS table and never appear in the plan, so the
+        // controller sees an identical desired state and — correctly — does nothing. Waiting for
+        // a generation it will never adopt would report a ten-second timeout for a change that
+        // took effect immediately.
+        kernel_unchanged = previous_plan
+            .as_ref()
+            .is_some_and(|old| old.fingerprint() == plan.fingerprint());
         ctrl.notify(crate::controller::Event::PlanChanged(Box::new(plan)));
-        converged = Some(ctrl.wait_converged(target, CONVERGE_TIMEOUT).await);
+        if !kernel_unchanged {
+            converged = Some(ctrl.wait_converged(target, CONVERGE_TIMEOUT).await);
+        }
     }
 
     let detail = match (converged, restart_required.is_empty()) {
+        _ if kernel_unchanged => {
+            "applied; it changes resolver steering only, so the kernel needed no reconciliation"
+                .to_string()
+        }
         (Some(true), true) => "applied; the gateway has converged on it".to_string(),
         (Some(true), false) => {
             "applied and converged, except for the fields listed, which take effect at the next \
