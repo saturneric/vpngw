@@ -149,6 +149,13 @@ pub enum SnapshotPurpose {
     PassResidual,
     /// Taken outside any reconcile pass, by a harness.
     Standalone,
+    /// Re-recorded at the start of a rotated segment, carrying forward the last real
+    /// observation so the segment can be verified on its own.
+    ///
+    /// Deliberately *not* `PassStart`: no pass began here. It carries `pass: None`, so it
+    /// establishes the plan and observed state a segment starts from without inventing
+    /// controller activity that never happened.
+    SegmentBaseline,
 }
 
 /// Where the controller stands.
@@ -181,6 +188,14 @@ pub enum RunOutcome {
     /// The run stopped early. Its evidence may be perfectly well-formed and still not answer
     /// the question it was set up to answer.
     Aborted { reason: String },
+    /// This *segment* ended because the operational recorder rotated; the process kept running.
+    ///
+    /// Evidence-terminal, not process-terminal. `Completed` would claim the daemon finished and
+    /// `Aborted` forces `Inconclusive` forever, so neither can describe a rotation honestly.
+    /// There is deliberately no forward pointer to the successor: sealing an immutable segment
+    /// with the id of a run a crash then prevents from existing would leave evidence permanently
+    /// naming something that never was. Ordering comes from `Meta::session_id` + `Meta::segment`.
+    Rotated { reason: String },
 }
 
 // --- events -------------------------------------------------------------------
@@ -190,6 +205,7 @@ pub enum RunOutcome {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     RunStarted(RunStarted),
+    SegmentStarted(SegmentStarted),
     CapabilitySnapshot(CapabilitySnapshot),
     ConfigLoaded(ConfigLoaded),
     ScenarioRecorded(ScenarioRecorded),
@@ -540,6 +556,25 @@ pub struct FaultRecovered {
     pub fault_id: FaultId,
 }
 
+/// A rotated segment announcing which session it belongs to and where in it.
+///
+/// Emitted immediately after `RunStarted` in every segment the operational recorder opens,
+/// including the first, so "which segment am I holding" is answerable from the stream alone
+/// and not only from `meta.json`. The link to the predecessor points *backwards*, to a run
+/// that demonstrably exists, so no sealed segment ever names a successor that does not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SegmentStarted {
+    /// Stable for the lifetime of one daemon process.
+    pub session_id: String,
+    /// Monotonically increasing within the session, starting at 0.
+    pub segment: u32,
+    /// The segment this one succeeded, or `None` for the first in a session.
+    pub previous_run_id: Option<RunId>,
+    /// Why the predecessor rotated, or `None` for the first segment.
+    pub reason: Option<String>,
+}
+
 /// The end of the run.
 ///
 /// Carries no statistics: every count in a report is derived from the stream, so there is
@@ -556,6 +591,7 @@ impl Event {
     pub fn type_name(&self) -> &'static str {
         match self {
             Event::RunStarted(_) => "run_started",
+            Event::SegmentStarted(_) => "segment_started",
             Event::CapabilitySnapshot(_) => "capability_snapshot",
             Event::ConfigLoaded(_) => "config_loaded",
             Event::ScenarioRecorded(_) => "scenario_recorded",
@@ -593,6 +629,7 @@ impl Event {
         matches!(
             self,
             Event::RunStarted(_)
+                | Event::SegmentStarted(_)
                 | Event::DecisionComputed(_)
                 | Event::ActionPlanned(_)
                 | Event::ActionStarted(_)

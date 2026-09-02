@@ -22,7 +22,15 @@ use vpngw_evidence::schema::*;
 use vpngw_evidence::testing::{drift_policy_rule_missing, sample_plan};
 use vpngw_evidence::SCHEMA_VERSION;
 
-const GOLDEN: &str = "tests/fixtures/v1/golden/events.jsonl";
+const GOLDEN_V1: &str = "tests/fixtures/v1/golden/events.jsonl";
+const GOLDEN_V2: &str = "tests/fixtures/v2/golden/events.jsonl";
+
+/// How many samples the v1 golden froze.
+///
+/// v2 appends; it never reorders. So the first `V1_VARIANTS` lines of the rendered samples must
+/// still equal the v1 file byte for byte, which is what keeps "v1 is frozen" a literal claim
+/// rather than a promise about a file we rewrote.
+const V1_VARIANTS: usize = 27;
 
 fn hash() -> ContentHash {
     ContentHash("sha256:0000000000000000000000000000000000000000000000000000000000000000".into())
@@ -207,6 +215,14 @@ fn samples() -> Vec<Event> {
             outcome: RunOutcome::Completed,
             converged_at_end: true,
         }),
+        // Appended, never inserted: v1 froze the 27 above and their line positions are the
+        // frozen thing as much as their contents.
+        Event::SegmentStarted(SegmentStarted {
+            session_id: "0123456789abcdef".into(),
+            segment: 3,
+            previous_run_id: Some(RunId("00000000000000000000000000000001".into())),
+            reason: Some("segment size budget".into()),
+        }),
     ]
 }
 
@@ -244,10 +260,11 @@ fn witness(e: &Event) -> usize {
         Event::FaultInjected(_) => 24,
         Event::FaultRecovered(_) => 25,
         Event::RunFinished(_) => 26,
+        Event::SegmentStarted(_) => 27,
     }
 }
 
-const VARIANTS: usize = 27;
+const VARIANTS: usize = 28;
 
 #[test]
 fn every_event_variant_has_a_frozen_sample() {
@@ -263,12 +280,26 @@ fn every_event_variant_has_a_frozen_sample() {
 
 #[test]
 fn the_v1_encoding_is_unchanged() {
-    let rendered: Vec<String> = samples()
-        .iter()
-        .map(|e| serde_json::to_string(e).expect("event serializes"))
-        .collect();
+    // v1 froze the first 27 samples. v2 only appends, so these lines must still match exactly:
+    // a bundle written before the bump has to keep meaning what it meant.
+    let rendered = rendered_samples();
+    let want = read_golden(GOLDEN_V1);
+    for (i, (got, want)) in rendered.iter().take(V1_VARIANTS).zip(want.lines()).enumerate() {
+        assert_eq!(
+            got, want,
+            "schema v1 is frozen and event {i} changed encoding.\n\
+             If this change is intended: bump SCHEMA_VERSION, add a new golden, and keep v1 so \
+             existing bundles either still verify or are refused with a version error."
+        );
+    }
+    assert_eq!(want.lines().count(), V1_VARIANTS, "the v1 golden must not grow");
+}
+
+#[test]
+fn the_v2_encoding_is_frozen() {
+    let rendered = rendered_samples();
     let body = format!("{}\n", rendered.join("\n"));
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(GOLDEN);
+    let path = golden_path(GOLDEN_V2);
 
     if std::env::var_os("VPNGW_UPDATE_FIXTURES").is_some() {
         std::fs::create_dir_all(path.parent().expect("golden dir")).expect("mkdir");
@@ -276,18 +307,47 @@ fn the_v1_encoding_is_unchanged() {
         return;
     }
 
-    let want = std::fs::read_to_string(&path).unwrap_or_else(|e| {
-        panic!("missing golden file {}: {e}. Regenerate with VPNGW_UPDATE_FIXTURES=1", path.display())
-    });
+    let want = read_golden(GOLDEN_V2);
     for (i, (got, want)) in body.lines().zip(want.lines()).enumerate() {
-        assert_eq!(
-            got, want,
-            "schema v{SCHEMA_VERSION} is frozen and event {i} changed encoding.\n\
-             If this change is intended: bump SCHEMA_VERSION, add a v2 golden, and keep v1 so \
-             existing bundles either still verify or are refused with a version error."
-        );
+        assert_eq!(got, want, "schema v{SCHEMA_VERSION} is frozen and event {i} changed encoding");
     }
     assert_eq!(body.lines().count(), want.lines().count(), "golden file has a different length");
+}
+
+/// The rotation vocabulary, pinned separately.
+///
+/// `RunOutcome` and `SnapshotPurpose` are not `Event`s, so the per-variant golden never sees the
+/// v2 additions. Without this a rename would slip through: a reader would meet an outcome it
+/// could not parse and call the bundle malformed rather than the schema changed.
+#[test]
+fn the_rotation_vocabulary_is_frozen() {
+    let rotated = Event::RunFinished(RunFinished {
+        outcome: RunOutcome::Rotated { reason: "segment size budget".into() },
+        converged_at_end: true,
+    });
+    assert_eq!(
+        serde_json::to_string(&rotated).expect("serialize"),
+        r#"{"type":"run_finished","outcome":{"outcome":"rotated","reason":"segment size budget"},"converged_at_end":true}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&SnapshotPurpose::SegmentBaseline).expect("serialize"),
+        r#""segment_baseline""#
+    );
+}
+
+fn rendered_samples() -> Vec<String> {
+    samples().iter().map(|e| serde_json::to_string(e).expect("event serializes")).collect()
+}
+
+fn golden_path(rel: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
+}
+
+fn read_golden(rel: &str) -> String {
+    let path = golden_path(rel);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!("missing golden file {}: {e}. Regenerate with VPNGW_UPDATE_FIXTURES=1", path.display())
+    })
 }
 
 #[test]

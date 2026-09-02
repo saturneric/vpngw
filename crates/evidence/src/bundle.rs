@@ -147,7 +147,24 @@ pub struct Meta {
     pub events: EventsMeta,
     pub artifacts: Vec<ArtifactMeta>,
     pub status: BundleStatus,
+    /// What wrote this bundle. The positive discriminator retention needs before it deletes
+    /// anything: "contains a meta.json" identifies nothing, and every other field here is
+    /// either a bare integer or a value some other tool could plausibly produce.
+    ///
+    /// `Option` with a default so v1 bundles, which predate it, still read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer: Option<String>,
+    /// The daemon process this segment belongs to, stable across its rotations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Position within that session, from 0. With `session_id` this orders segments without
+    /// any segment needing to name its successor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment: Option<u32>,
 }
+
+/// The value [`Meta::producer`] carries in every bundle this crate writes.
+pub const PRODUCER: &str = "vpngw-evidence";
 
 impl Meta {
     pub fn is_complete(&self) -> bool {

@@ -63,7 +63,16 @@ pub mod writer;
 ///
 /// A reader refuses any version it does not know: old evidence either verifies correctly or
 /// fails with an explicit schema error, and never silently reinterprets.
-pub const SCHEMA_VERSION: u32 = 1;
+/// v2 added `RunOutcome::Rotated`, the `SegmentStarted` event and
+/// `SnapshotPurpose::SegmentBaseline`, so an operational recorder can rotate segments without
+/// either claiming the process finished or condemning every segment to `Inconclusive`. A v1
+/// reader meeting those encodings fails as malformed rather than with a clean version error,
+/// which is why this is a version bump and not a silent addition.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Versions this build can read.
-pub const SUPPORTED_SCHEMAS: &[u32] = &[1];
+///
+/// v1 stays readable: every committed v1 bundle must keep drawing the verdict it was frozen
+/// with. A bundle is a file, and a file does not get to stop being evidence because the
+/// producer moved on.
+pub const SUPPORTED_SCHEMAS: &[u32] = &[1, 2];

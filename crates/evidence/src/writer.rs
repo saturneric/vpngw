@@ -30,7 +30,7 @@ use crate::ids::{
 use crate::records::PlanRecord;
 use crate::schema::{
     BuildInfo, CapabilitySnapshot, ConfigLoaded, Event, EvidenceSource, HostInfo,
-    KernelSnapshotObserved, Origin, PlanBuilt, RunFinished, RunOutcome, RunStarted,
+    KernelSnapshotObserved, Origin, PlanBuilt, RunFinished, RunOutcome, RunStarted, SegmentStarted,
     ScenarioRecorded, TraceEnvelope, WallTime,
 };
 use crate::sink::{
@@ -55,7 +55,31 @@ pub struct StartOpts {
     pub harness_rev: String,
     pub host: HostInfo,
     /// Which stream within the run. `main` unless a producer has several.
+    ///
+    /// Note this is *not* the segment axis: `stream` is reserved for several producers writing
+    /// one bundle concurrently, each with its own `seq`. Sequential segments of one process are
+    /// `session_id` + `segment`.
     pub stream: String,
+    /// Where this bundle sits in a rotating operational recording.
+    ///
+    /// `None` for a one-shot strict run, which is what keeps `--evidence-dir` byte-identical:
+    /// no session, no `SegmentStarted`, nothing added to `meta.json`.
+    pub segment: Option<SegmentIdentity>,
+}
+
+/// One segment's place in a session of rotating operational evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentIdentity {
+    /// Stable for the lifetime of one daemon process.
+    pub session_id: String,
+    /// Position within that session, from 0.
+    pub segment: u32,
+    /// The segment this one succeeded. Points *backwards*, at a run that demonstrably exists,
+    /// so a crash between sealing one segment and creating the next cannot leave evidence
+    /// naming a successor that never was.
+    pub previous_run_id: Option<RunId>,
+    /// Why the predecessor rotated.
+    pub reason: Option<String>,
 }
 
 impl StartOpts {
@@ -75,6 +99,7 @@ impl StartOpts {
             harness_rev: String::new(),
             host: HostInfo { kernel: String::new(), hostname: String::new() },
             stream: "main".to_string(),
+            segment: None,
         }
     }
 }
@@ -87,13 +112,40 @@ struct WriterState {
     digest: Sha256,
     since_flush: usize,
     poisoned: Option<String>,
+    /// Bytes this writer has written: event lines plus artifact payloads. Counted as we go so
+    /// reporting a live bundle's size never has to walk the directory.
+    bytes: u64,
+    /// Set by `finish`. Distinct from `poisoned`, which `finish` also sets — without it,
+    /// "sealed cleanly" and "failed halfway" are the same observable state.
+    sealed: bool,
     artifacts: Vec<ArtifactMeta>,
     config_sha256: Option<ContentHash>,
     plan_hash: Option<ContentHash>,
-    last_plan: Option<PlanRecord>,
+    last_plan: Option<(u64, PlanRecord)>,
 }
 
 /// Records one run into one bundle.
+/// A point-in-time reading of a writer's own bookkeeping.
+///
+/// Deliberately not `Serialize`: this is internal accounting, and how it is presented to an API
+/// is the daemon's business. Keeping it unserialized is what stops a transport DTO drifting into
+/// this crate, which must stay unable to see `vpngw`.
+#[derive(Debug, Clone)]
+pub struct WriterStats {
+    pub run_id: RunId,
+    pub scenario_id: ScenarioId,
+    pub session_id: Option<String>,
+    pub segment: Option<u32>,
+    pub started_wall: Option<WallTime>,
+    pub elapsed_ns: u64,
+    pub events: u64,
+    pub last_seq: u64,
+    pub artifacts: usize,
+    pub bytes: u64,
+    pub sealed: bool,
+    pub poisoned: Option<String>,
+}
+
 pub struct EvidenceWriter {
     layout: BundleLayout,
     opts: StartOpts,
@@ -131,6 +183,8 @@ impl EvidenceWriter {
                 config_sha256: None,
                 plan_hash: None,
                 last_plan: None,
+                bytes: 0,
+                sealed: false,
             }),
             opts,
         };
@@ -147,6 +201,19 @@ impl EvidenceWriter {
             host: writer.opts.host.clone(),
         });
         writer.emit(Origin::TestHarness, None, started)?;
+
+        // Immediately after `RunStarted`, so a segment can say which session it belongs to from
+        // the stream alone. Only when this bundle *is* a segment: a one-shot strict run has no
+        // session and emits nothing here, which keeps `--evidence-dir` byte-identical.
+        if let Some(id) = writer.opts.segment.clone() {
+            let seg = Event::SegmentStarted(SegmentStarted {
+                session_id: id.session_id,
+                segment: id.segment,
+                previous_run_id: id.previous_run_id,
+                reason: id.reason,
+            });
+            writer.emit(Origin::TestHarness, None, seg)?;
+        }
         Ok(writer)
     }
 
@@ -230,6 +297,7 @@ impl EvidenceWriter {
             // Sealed. The digest in `meta.json` now describes exactly the bytes on disk, and a
             // later append would silently invalidate it — so a later append fails instead.
             st.poisoned = Some("the run has already finished".to_string());
+            st.sealed = true;
             meta
         };
 
@@ -253,6 +321,44 @@ impl EvidenceWriter {
         if st.poisoned.is_none() {
             st.poisoned = Some(reason.into());
         }
+    }
+
+    /// What this writer can honestly say about itself mid-run.
+    ///
+    /// Read from the writer's own counters, never from `meta.json`: that file is written once at
+    /// start and describes t=0 until `finish` replaces it, so anything reading it during a run
+    /// reports a bundle that no longer exists.
+    pub fn stats(&self) -> WriterStats {
+        let st = self.state.lock().expect("evidence writer mutex");
+        WriterStats {
+            run_id: self.opts.run_id.clone(),
+            scenario_id: self.opts.scenario_id.clone(),
+            session_id: self.opts.segment.as_ref().map(|s| s.session_id.clone()),
+            segment: self.opts.segment.as_ref().map(|s| s.segment),
+            started_wall: self.started_wall,
+            elapsed_ns: self.elapsed_ns(),
+            events: st.count,
+            last_seq: st.seq.saturating_sub(1),
+            artifacts: st.artifacts.len(),
+            bytes: st.bytes,
+            sealed: st.sealed,
+            poisoned: st.poisoned.clone(),
+        }
+    }
+
+    /// Whether `finish` has sealed this writer. A sealed writer is also poisoned; only this
+    /// distinguishes a clean seal from a write that failed.
+    pub fn sealed(&self) -> bool {
+        self.state.lock().expect("evidence writer mutex").sealed
+    }
+
+    /// The most recently recorded desired state, with its generation.
+    ///
+    /// This is what a successor segment re-records as its baseline, so it can be verified on its
+    /// own without reading the predecessor — held in memory from when the plan was really built,
+    /// never read back off disk.
+    pub fn last_plan(&self) -> Option<(u64, PlanRecord)> {
+        self.state.lock().expect("evidence writer mutex").last_plan.clone()
     }
 
     fn write_meta(
@@ -287,6 +393,9 @@ impl EvidenceWriter {
             finished_wall: finished,
             config_sha256: st.config_sha256.clone(),
             plan_hash: st.plan_hash.clone(),
+            producer: Some(crate::bundle::PRODUCER.to_string()),
+            session_id: self.opts.segment.as_ref().map(|s| s.session_id.clone()),
+            segment: self.opts.segment.as_ref().map(|s| s.segment),
             events: EventsMeta {
                 count: st.count,
                 last_seq: st.seq.saturating_sub(1),
@@ -343,6 +452,7 @@ impl TraceSink for EvidenceWriter {
             return Err(SinkError::Io(e));
         }
         st.digest.update(&line);
+        st.bytes += line.len() as u64;
         st.seq += 1;
         st.count += 1;
         st.since_flush += 1;
@@ -393,7 +503,7 @@ impl TraceSink for EvidenceWriter {
         {
             let mut st = self.state.lock().expect("evidence writer mutex");
             st.plan_hash.get_or_insert_with(|| plan_hash.clone());
-            st.last_plan = Some(record);
+            st.last_plan = Some((generation, record));
         }
 
         self.emit(
@@ -421,6 +531,7 @@ impl TraceSink for EvidenceWriter {
             return Err(SinkError::Io(e));
         }
         let art = ArtifactMeta { path: name.to_string(), sha256: hash_bytes(bytes) };
+        st.bytes += bytes.len() as u64;
         st.artifacts.push(art.clone());
         Ok(ArtifactRef { path: art.path, sha256: art.sha256 })
     }

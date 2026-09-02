@@ -230,7 +230,11 @@ impl Timeline {
                                 p.residual_at = Some(i);
                                 p.residual_seen = true;
                             }
-                            SnapshotPurpose::Standalone => {}
+                            // A baseline is not a pass: it carries `pass: None` and never
+                            // reaches here, and if a producer ever sets one it must still not
+                            // be mistaken for the observation a decision was based on.
+                            SnapshotPurpose::Standalone
+                            | SnapshotPurpose::SegmentBaseline => {}
                         }
                     }
                 }
@@ -253,7 +257,8 @@ impl Timeline {
                                 p.residual_drift.clone_from(&e.drift);
                                 p.residual_drift_reported = true;
                             }
-                            SnapshotPurpose::Standalone => {}
+                            SnapshotPurpose::Standalone
+                            | SnapshotPurpose::SegmentBaseline => {}
                         }
                     }
                 }

@@ -130,6 +130,60 @@ pub trait TraceSink: Send + Sync + 'static {
     fn elapsed_ns(&self) -> u64 {
         0
     }
+
+    /// Bracket a logically indivisible sequence of records.
+    ///
+    /// Some operations are one thing to a reader and several calls to this trait. The resolver's
+    /// steer is the case that forces this: it emits `DynamicSteerApplied`, then does the kernel
+    /// write and its `KernelWrite` events on a *later* blocking thread. A lock around each call
+    /// makes each call atomic and does nothing whatever for the sequence.
+    ///
+    /// So a producer holds a guard across the whole operation, and a sink that segments its
+    /// output waits for every guard to drop before it rotates. For every other sink this is a
+    /// zero-cost no-op — nothing is being segmented, so nothing needs to wait.
+    ///
+    /// Dropping the guard must stay cheap: it may release the barrier and signal a waiting
+    /// coordinator, never compress, hash or walk a directory. It runs on whatever thread the
+    /// operation happened to finish on.
+    fn operation_scope(&self) -> OperationScope {
+        OperationScope::inert()
+    }
+}
+
+/// A guard held for the length of one logically indivisible evidence operation.
+///
+/// Inert unless the sink is one that segments its output; see [`TraceSink::operation_scope`].
+pub struct OperationScope {
+    /// Called once on drop. `None` for the inert guard, which is the common case.
+    release: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl OperationScope {
+    /// A guard that does nothing, for sinks with nothing to coordinate.
+    pub fn inert() -> OperationScope {
+        OperationScope { release: None }
+    }
+
+    /// A guard that runs `release` when it is dropped.
+    pub fn new(release: impl FnOnce() + Send + 'static) -> OperationScope {
+        OperationScope { release: Some(Box::new(release)) }
+    }
+}
+
+impl std::fmt::Debug for OperationScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperationScope")
+            .field("active", &self.release.is_some())
+            .finish()
+    }
+}
+
+impl Drop for OperationScope {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
 }
 
 /// Records nothing. The production default.

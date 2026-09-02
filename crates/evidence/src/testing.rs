@@ -345,6 +345,7 @@ impl EvidenceBuilder {
             harness_rev: "test".into(),
             host: HostInfo { kernel: "test".into(), hostname: "test".into() },
             stream: "main".into(),
+            segment: None,
         };
         Ok(EvidenceBuilder { writer: EvidenceWriter::start(root, opts)? })
     }

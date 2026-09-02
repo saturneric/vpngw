@@ -82,6 +82,11 @@ pub fn verify(run: &LoadedRun) -> VerificationReport {
         .iter()
         .any(|v| v.invariant.category() != InvariantCategory::Architecture);
     let undecided = invariants.iter().any(|e| e.status == Status::Inconclusive);
+    // `Aborted` only. A rotated segment is *evidence-terminal, not process-terminal*: the file
+    // ended because the operational recorder started a new one, and the daemon carried on. Its
+    // events are complete and digest-sealed, so it reaches a verdict on its own merits. Reading
+    // `Rotated` as "stopped early" would condemn every segment of a long-lived gateway to
+    // `Inconclusive`, which is exactly the outcome rotation exists to avoid.
     let aborted = run.events.iter().any(|env| {
         matches!(&env.event, Event::RunFinished(e) if matches!(e.outcome, RunOutcome::Aborted { .. }))
     });
