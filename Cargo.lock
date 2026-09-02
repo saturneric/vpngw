@@ -2733,8 +2733,21 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+ "vpngw-evidence",
  "wireguard-control",
  "x25519-dalek",
+]
+
+[[package]]
+name = "vpngw-evidence"
+version = "0.1.0"
+dependencies = [
+ "ipnet",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

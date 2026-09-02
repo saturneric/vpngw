@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/evidence"]
+
 [package]
 name = "vpngw"
 version = "0.1.0"
@@ -13,7 +16,19 @@ path = "src/lib.rs"
 name = "vpngw"
 path = "src/main.rs"
 
+# Verification harness + offline evidence verifier. Kept out of the daemon binary so a
+# production build carries no test-topology or scenario code.
+[[bin]]
+name = "vpngw-test"
+path = "src/bin/vpngw-test.rs"
+
 [dependencies]
+# --- verification evidence ---
+# Schema, writer, reader and invariant verifier. A separate crate so the dependency direction
+# is the architecture: evidence cannot import the controller, which is what stops the verifier
+# from quietly growing into a second reconciliation planner.
+vpngw-evidence = { path = "crates/evidence" }
+
 # --- runtime / plumbing ---
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "fs"] }
 anyhow = "1"
