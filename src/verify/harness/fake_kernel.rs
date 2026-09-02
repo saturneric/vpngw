@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use async_trait::async_trait;
 use ipnet::IpNet;
-use vpngw_evidence::control::{WriteOp, WriteTarget};
+use vpngw_evidence::control::{ActorKind, WriteOp, WriteTarget};
 use vpngw_evidence::records::ReadbackDoc;
 use vpngw_evidence::schema::SnapshotPurpose;
 
@@ -107,6 +107,39 @@ pub enum Damage {
     PeerExtra(String),
     /// An object inside our table the plan cannot account for.
     UnknownObject(String),
+}
+
+impl Damage {
+    /// Which subsystem this damage belongs to.
+    ///
+    /// A declared fault accounts for the state it wrecked, which is what keeps a deliberate
+    /// break from also tripping `INV-NO-UNTRACED-MUTATION` and muddying which invariant a
+    /// scenario actually proves. Getting this wrong in either direction is a bad trade: too
+    /// narrow and a declared fault still reads as tampering, too broad and real tampering
+    /// hides behind one.
+    pub fn subsystem(&self) -> ActorKind {
+        match self {
+            Damage::FirewallTable
+            | Damage::StaticSet(_)
+            | Damage::DynamicSet(_)
+            | Damage::CtSave
+            | Damage::KillswitchRule
+            | Damage::SteeringOrder
+            | Damage::UnknownObject(_) => ActorKind::Firewall,
+            Damage::PolicyRule(_)
+            | Damage::StaleOwnedRule
+            | Damage::ForeignRule
+            | Damage::Route(_)
+            | Damage::RouteWrongOif(_)
+            | Damage::RouteBlackhole(_) => ActorKind::Routing,
+            Damage::Upstream | Damage::UpstreamEndpoint => ActorKind::Upstream,
+            Damage::Device
+            | Damage::DeviceSettings
+            | Damage::PeerMissing(_)
+            | Damage::PeerStale(_)
+            | Damage::PeerExtra(_) => ActorKind::Device,
+        }
+    }
 }
 
 /// What the kernel looked like before the controller arrived.

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::{prelude::*, EnvFilter};
 
 use vpngw_evidence::bundle::BundleLayout;
@@ -25,7 +25,7 @@ use vpngw_evidence::sink::{NoopSink, TraceSink};
 use vpngw_evidence::writer::{EvidenceWriter, StartOpts};
 
 use vpngw::config::{self, Config};
-use vpngw::{actors, api, controller, dns, net, ruleset, state, trace};
+use vpngw::{actors, api, controller, dns, net, platform, ruleset, state, trace};
 
 /// `--version` string: crate version plus the git sha embedded by `build.rs`.
 const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("VPNGW_GIT_SHA"), ")");
@@ -57,6 +57,15 @@ struct Cli {
     /// Print the nftables ruleset that would be applied, then exit.
     #[arg(long)]
     dump_nft: bool,
+
+    /// Report what this platform can do, what it is configured to do, and exit.
+    ///
+    /// Three different problems, kept apart: a kernel that cannot implement something
+    /// (exit 4), a host that can but is not set up for it (exit 5), and drift in state this
+    /// daemon owns — which is not reported here at all, because it is repaired continuously
+    /// rather than being a reason not to start. Touches nothing.
+    #[arg(long)]
+    doctor: bool,
 
     /// Report which egress a destination would take, and why, then exit.
     ///
@@ -155,6 +164,15 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if cli.doctor {
+        let report = platform::probe(&cfg);
+        print!("{}", report.human());
+        return match report.blocking() {
+            Some(block) => std::process::exit(block.exit_code() as i32),
+            None => Ok(()),
+        };
+    }
+
     if cli.dump_nft {
         let uplink = net::routing::uplink(&cfg).unwrap_or_else(|_| "eth0".to_string());
         print!("{}", net::firewall::ruleset(&preview_plan(&cfg, &uplink)?.firewall));
@@ -207,9 +225,30 @@ async fn main() -> Result<()> {
         warn!("--no-kernel: skipping WireGuard/routing/firewall (dev mode)");
         None
     } else {
+        // Before anything is programmed. A kernel that cannot finish the job, or a host not
+        // set up for it, must stop the daemon *here* — the state this design exists to avoid is
+        // a half-configured data plane, and the way to reach one is to start building and
+        // discover the problem three actions in.
+        //
+        // Recorded into the bundle first, so a run that refused to start still explains why.
+        let platform = platform::probe(&cfg);
+        if let Some(w) = evidence_writer.as_ref() {
+            if let Ok(bytes) = serde_json::to_vec_pretty(&platform) {
+                if let Err(e) = w.artifact("platform.json", &bytes) {
+                    warn!(error = %e, "could not record the platform report");
+                }
+            }
+        }
+        if let Some(block) = platform.blocking() {
+            error!("this machine cannot run the configured gateway; nothing has been changed");
+            eprint!("{}", platform.human());
+            std::process::exit(block.exit_code() as i32);
+        }
+
         // The physical uplink: the firewall needs it for source NAT and the kill-switch.
         // Forwarding and rp_filter sysctls belong to Docker's compose `sysctls:` block, not
-        // the daemon — under bridge mode `/proc/sys` is read-only, so it could not set them.
+        // the daemon — under bridge mode `/proc/sys` is read-only, so it could not set them,
+        // which is also why a wrong one is reported above as the operator's to fix.
         let uplink = net::routing::uplink(&cfg)?;
         // Auto-allocated, persisted, collision-free marks and table ids shared by every plane.
         let (marks, tables) = {

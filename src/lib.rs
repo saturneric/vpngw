@@ -11,6 +11,7 @@ pub mod controller;
 pub mod dns;
 pub mod health;
 pub mod net;
+pub mod platform;
 pub mod netlink;
 pub mod ruleset;
 pub mod state;

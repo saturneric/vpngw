@@ -231,6 +231,9 @@ impl Topology {
         let script = format!(
             r#"
 table inet {OBSERVE_TABLE} {{
+  chain forge {{
+    type filter hook prerouting priority -160; policy accept;
+  }}
   chain fwd_pre {{
     type filter hook forward priority -10; policy accept;
     iifname "{wg}" oifname "{uplink}" counter name "pre_uplink"
@@ -259,17 +262,120 @@ table inet {OBSERVE_TABLE} {{
         Ok(())
     }
 
+    /// Stamp a conntrack mark on one client flow, before the daemon's own steering runs.
+    ///
+    /// The `forge` chain sits at prerouting priority -160; the daemon's `premark` is at -150. So
+    /// a packet reaches the policy already carrying this mark, exactly as an established flow
+    /// pinned by a previous generation would — which is the only way to put the *observational*
+    /// half of `INV-STALE-MARK` in front of a real kernel. Without it the invariant can only be
+    /// checked against hand-built evidence, and a check that has never seen a packet is a
+    /// statement about a data structure.
+    ///
+    /// In its own table, never in `inet vpngw`: this is the scenario speaking, and the daemon's
+    /// table must stay exactly what the plan rendered.
+    pub fn forge_ct_mark(&self, auth: &MutationAuthority, sport: u16, mark: u32) -> Result<()> {
+        auth.record(
+            WriteOp::NftApply {
+                cmds: vec![NftCmd {
+                    cmd: NftCmdKind::Add,
+                    object: NftObject::Chain,
+                    name: "forge".into(),
+                }],
+            },
+            WriteTarget::NftTable { name: OBSERVE_TABLE.into() },
+        )?;
+        let wg = &self.wg;
+        sh(&format!(
+            "ip netns exec {NS_GW} nft add rule inet {OBSERVE_TABLE} forge \
+             iifname \"{wg}\" udp sport {sport} ct mark set {mark}"
+        ))?;
+        Ok(())
+    }
+
+    /// Publish a resolver-learned steering decision into the daemon's own dynamic set.
+    ///
+    /// The real mechanism, not a paraphrase: this is the write the resolver makes when a steered
+    /// domain resolves. Using it rather than editing a static set matters for what the run
+    /// proves — dynamic set *contents* are resolver state, deliberately outside the managed-state
+    /// projection, so a policy change arriving mid-flow does not also register as somebody
+    /// tampering with the kernel.
+    pub fn steer_dynamic(
+        &self,
+        auth: &MutationAuthority,
+        set: &str,
+        addr: std::net::IpAddr,
+    ) -> Result<()> {
+        auth.record(
+            WriteOp::NftApply {
+                cmds: vec![NftCmd {
+                    cmd: NftCmdKind::Add,
+                    object: NftObject::Set,
+                    name: set.to_string(),
+                }],
+            },
+            WriteTarget::NftSetElements {
+                table: "vpngw".into(),
+                set: set.to_string(),
+                count: 1,
+            },
+        )?;
+        sh(&format!(
+            "ip netns exec {NS_GW} nft add element inet vpngw {set} {{ {addr} timeout 60s }}"
+        ))?;
+        Ok(())
+    }
+
+    /// Withdraw a resolver-learned steering, as an expiring element does.
+    ///
+    /// The other half of the pin: once this is gone, nothing in the policy says that address is
+    /// direct any more, and an established flow keeps going there only because its conntrack
+    /// mark was saved and is still trusted. A fresh flow to the same address would be
+    /// re-classified, which is the behaviour being distinguished.
+    pub fn unsteer_dynamic(
+        &self,
+        auth: &MutationAuthority,
+        set: &str,
+        addr: std::net::IpAddr,
+    ) -> Result<()> {
+        auth.record(
+            WriteOp::NftApply {
+                cmds: vec![NftCmd {
+                    cmd: NftCmdKind::Delete,
+                    object: NftObject::Set,
+                    name: set.to_string(),
+                }],
+            },
+            WriteTarget::NftSetElements {
+                table: "vpngw".into(),
+                set: set.to_string(),
+                count: 1,
+            },
+        )?;
+        sh(&format!(
+            "ip netns exec {NS_GW} nft delete element inet vpngw {set} {{ {addr} }} \
+             2>/dev/null || true"
+        ))?;
+        Ok(())
+    }
+
     /// An independent read of the gateway's routing state.
     ///
     /// Taken straight from `ip`, never through the controller's observation path, so a snapshot
     /// that misdescribes the kernel can be caught.
     pub fn readback(&self) -> Result<ReadbackDoc> {
         let rules_json = sh(&format!("ip -n {NS_GW} -j rule show"))?;
-        let routes_json = sh(&format!("ip -n {NS_GW} -j route show table all"))?;
-        Ok(ReadbackDoc {
-            rules: parse_rules(&rules_json),
-            routes: parse_routes(&routes_json),
-        })
+        // Asked per family, because the answer differs by family and `ip -j route` does not say
+        // which one a route belongs to. Reading both through one command and calling the result
+        // v4 is how this reader spent its whole life disagreeing with the controller about
+        // every v6 default route — invisible at the tier where only v4 routes are installed,
+        // and a false `INV-SNAPSHOT-FIDELITY` violation the moment a real controller created
+        // both.
+        let mut routes = Vec::new();
+        for (flag, family) in [("-4", Family::V4), ("-6", Family::V6)] {
+            let json = sh(&format!("ip -n {NS_GW} {flag} -j route show table all"))?;
+            routes.extend(parse_routes(&json, family));
+        }
+        Ok(ReadbackDoc { rules: parse_rules(&rules_json), routes })
     }
 }
 
@@ -317,7 +423,7 @@ fn table_id(v: &serde_json::Value) -> Option<u32> {
     }
 }
 
-fn parse_routes(json: &str) -> Vec<RouteRecord> {
+fn parse_routes(json: &str, family: Family) -> Vec<RouteRecord> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return Vec::new() };
     let Some(items) = v.as_array() else { return Vec::new() };
     let mut out = Vec::new();
@@ -332,7 +438,10 @@ fn parse_routes(json: &str) -> Vec<RouteRecord> {
         out.push(RouteRecord {
             table,
             oif: oif.to_string(),
-            family: vpngw_evidence::records::Family::V4,
+            family: match family {
+                Family::V4 => vpngw_evidence::records::Family::V4,
+                Family::V6 => vpngw_evidence::records::Family::V6,
+            },
         });
     }
     out
@@ -375,16 +484,28 @@ mod tests {
           {"dst":"10.8.0.0/24","dev":"wg0","table":"main"},
           {"dst":"default","gateway":"192.168.1.1","dev":"eth0","table":"main"}
         ]"#;
-        let got = parse_routes(json);
+        let got = parse_routes(json, Family::V4);
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].oif, "wgvpn0");
         assert_eq!(got[1].table, 254);
     }
 
+    /// The family comes from which question was asked, not from the answer.
+    ///
+    /// `ip -j route` does not label a route with its family, so reading both families through
+    /// one command and tagging the result leaves every v6 route mislabelled — which reads as
+    /// the controller claiming a route the kernel does not have, on every run where one exists.
+    #[test]
+    fn a_route_is_tagged_with_the_family_it_was_asked_for() {
+        let json = r#"[{"dst":"default","dev":"wgvpn0","table":536870913}]"#;
+        assert_eq!(parse_routes(json, Family::V4)[0].family, vpngw_evidence::records::Family::V4);
+        assert_eq!(parse_routes(json, Family::V6)[0].family, vpngw_evidence::records::Family::V6);
+    }
+
     #[test]
     fn a_malformed_readback_is_empty_rather_than_a_panic() {
         assert!(parse_rules("not json").is_empty());
-        assert!(parse_routes("{}").is_empty());
+        assert!(parse_routes("{}", Family::V4).is_empty());
         assert!(parse_rules("[{}]").is_empty());
     }
 }

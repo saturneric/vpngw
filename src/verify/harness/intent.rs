@@ -21,6 +21,7 @@
 //! Those are implementation, and implementing them twice would produce two things to keep in
 //! step rather than one thing to check against.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use ipnet::IpNet;
@@ -44,6 +45,8 @@ pub struct PolicyIntent {
     dns_port: u16,
     carveouts: Vec<Carveout>,
     local_addrs: Vec<IpAddr>,
+    /// Addresses a scenario has stated are answers for a configured domain rule.
+    learned: BTreeMap<IpAddr, EgressTarget>,
 }
 
 impl PolicyIntent {
@@ -68,7 +71,29 @@ impl PolicyIntent {
             dns_port: cfg.dns_listen().port(),
             carveouts,
             local_addrs,
+            learned: BTreeMap::new(),
         }
+    }
+
+    /// State that an address is an answer for a domain the configuration steers to `to`.
+    ///
+    /// The configuration says which *domains* egress where; it cannot say which addresses those
+    /// domains resolve to, and neither can this module — a resolver does, at query time. So a
+    /// scenario supplies that half explicitly, and the egress still comes from the
+    /// configuration. Without it, a flow the resolver has correctly steered direct would be
+    /// authorized against the default egress and read as a leak: the check would be measuring
+    /// this module's ignorance rather than the gateway's behaviour.
+    pub fn learn(&mut self, addr: IpAddr, to: EgressTarget) {
+        self.learned.insert(addr, to);
+    }
+
+    /// Forget a learned address, as an expiring set element does.
+    ///
+    /// Only affects *new* flows. An established one keeps the egress it started on, which is a
+    /// question about pinning rather than about authorization — and is why a continuation is
+    /// authorized as `Pinned` rather than being asked about again.
+    pub fn forget(&mut self, addr: IpAddr) {
+        self.learned.remove(&addr);
     }
 
     /// Which egress the configuration allows for a flow.
@@ -115,7 +140,12 @@ impl PolicyIntent {
     /// documented precedence: a destination listed under both a direct rule and an upstream
     /// rule goes direct.
     fn egress_for(&self, dst: IpAddr) -> EgressTarget {
-        let mut chosen: Option<EgressTarget> = None;
+        // A resolver-learned answer participates exactly as a configured carve-out does,
+        // including the direct-wins precedence below.
+        let mut chosen: Option<EgressTarget> = self.learned.get(&dst).cloned();
+        if chosen.as_ref().is_some_and(|c| *c == EgressTarget::Direct) {
+            return EgressTarget::Direct;
+        }
         for c in &self.carveouts {
             if c.cidrs.iter().any(|n| n.contains(&dst)) {
                 match &c.to {

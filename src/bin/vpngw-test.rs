@@ -96,6 +96,13 @@ enum Command {
         /// Where to write the bundle. Must not already contain a run.
         #[arg(long)]
         out: PathBuf,
+        /// Break something once the gateway has converged, and require it to be repaired:
+        /// `device`, `upstream`, `peer` or `endpoint`.
+        #[arg(long)]
+        damage: Option<String>,
+        /// Tear the data plane down at the end, so the ordering can be observed.
+        #[arg(long)]
+        teardown: bool,
         #[arg(long, default_value = "config.example.yaml")]
         config: PathBuf,
         #[arg(long, default_value = "e2-deployment")]
@@ -229,7 +236,15 @@ fn main() -> ExitCode {
             }
         }
 
-        Command::Deploy { out, config, scenario, seed } => {
+        Command::Deploy { out, damage, teardown, config, scenario, seed } => {
+            let damage = match damage.as_deref().map(deployment::Damage::parse) {
+                Some(Some(d)) => Some(d),
+                Some(None) => {
+                    eprintln!("unknown damage");
+                    return ExitCode::from(2);
+                }
+                None => None,
+            };
             let exe = match std::env::current_exe() {
                 Ok(e) => e,
                 Err(e) => {
@@ -237,7 +252,15 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            match deployment::run(deployment::Options { out, config, scenario, seed, exe }) {
+            match deployment::run(deployment::Options {
+                out,
+                config,
+                scenario,
+                seed,
+                exe,
+                damage,
+                teardown,
+            }) {
                 Ok(dir) => {
                     println!("{}", dir.display());
                     ExitCode::SUCCESS

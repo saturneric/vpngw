@@ -26,6 +26,7 @@ use vpngw_evidence::schema::{
     BuildInfo, CapabilitySnapshot, EvidenceSource, HostInfo, RunOutcome,
 };
 use vpngw_evidence::ids::{RunId, ScenarioId, Seed};
+use vpngw_evidence::records::{Cidr, WgDeviceReadback, WgPeerReadback, WgReadbackDoc};
 use vpngw_evidence::sink::TraceSink;
 use vpngw_evidence::writer::{EvidenceWriter, StartOpts};
 
@@ -71,6 +72,10 @@ pub struct Options {
     pub seed: u64,
     /// This binary, re-executed inside namespaces to listen and to send.
     pub exe: PathBuf,
+    /// Break something after the gateway has converged, and require it to be repaired.
+    pub damage: Option<Damage>,
+    /// Tear the data plane down at the end, so the ordering can be observed.
+    pub teardown: bool,
 }
 
 /// Whether this environment can create WireGuard interfaces at all.
@@ -287,7 +292,8 @@ pub fn run(opts: Options) -> Result<PathBuf> {
 
     let writer = start_bundle(&opts, &cfg)?;
     let sink = sink(&writer);
-    let intent = super::intent::PolicyIntent::from_config(&cfg, vec![gateway_ip(&plan)]);
+    let mut intent =
+        super::intent::PolicyIntent::from_config(&cfg, vec![gateway_ip(&plan)]);
     writer.record_scenario(&serde_json::to_vec_pretty(&serde_json::json!({
         "tier": "e2-deployment",
         "intent": intent.describe(),
@@ -298,16 +304,32 @@ pub fn run(opts: Options) -> Result<PathBuf> {
 
     // Everything from here happens inside the gateway namespace: netlink, nft and the
     // WireGuard genl socket all act on the calling thread's namespace.
-    let outcome = enter_gateway(|| drive_controller(&plan, &sink));
+    let outcome = enter_gateway(|| drive_controller(&plan, &sink, opts.damage));
 
     // With the data plane up, send traffic through it. The observation table goes on *after*
     // the controller has built the gateway, so it watches the real thing rather than a
     // half-configured one.
     let traffic = outcome.as_ref().ok().map(|()| {
-        run_traffic(&opts, &plan, &intent, &writer, &sink)
+        run_traffic(&opts, &plan, &mut intent, &writer, &sink)
     });
     if let Some(Err(e)) = &traffic {
         tracing::warn!(error = %e, "traffic could not be injected");
+    }
+
+    // Down it comes, between two observations. The first is what makes the device readback
+    // worth having — devices that still exist — and the second is what forces the removal to be
+    // accounted for by something, which is how a clean shutdown reading as tampering was found.
+    if opts.teardown && outcome.is_ok() {
+        // Inside the namespace, like everything else that touches this kernel. Outside it the
+        // calls succeed against the wrong machine and remove nothing — which the ordering
+        // invariant caught, because the protection was recorded as removed with no device
+        // removal before it.
+        if let Err(e) = enter_gateway(|| tear_down(&plan, &sink)) {
+            tracing::warn!(error = %e, "teardown failed");
+        }
+        if let Err(e) = corroborate(&writer, &sink, &plan, "after-teardown") {
+            tracing::warn!(error = %e, "could not observe the torn-down gateway");
+        }
     }
 
     let converged = outcome.is_ok();
@@ -320,8 +342,70 @@ pub fn run(opts: Options) -> Result<PathBuf> {
     outcome.map(|()| opts.out.clone()).or(Ok(opts.out))
 }
 
-/// Start the real controller and wait for it to converge on a kernel that has nothing yet.
-fn drive_controller(plan: &PolicyPlan, sink: &Arc<dyn TraceSink>) -> Result<()> {
+/// One thing done to a converged gateway, and what the controller must make of it.
+///
+/// Damage applied with `wg` and `ip` rather than through the controller, because the question is
+/// whether it *notices* — a repair driven from the same code that caused the change proves
+/// nothing. Every one of these is something that really happens: an interface deleted by an
+/// operator, a peer removed by a botched script, an endpoint left pointing at an address that
+/// has moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Damage {
+    /// Delete the client-facing device.
+    Device,
+    /// Delete the upstream tunnel.
+    Upstream,
+    /// Remove a client peer from `wg0`.
+    Peer,
+    /// Point the upstream at somewhere that is not the provider.
+    Endpoint,
+}
+
+impl Damage {
+    pub fn parse(s: &str) -> Option<Damage> {
+        match s {
+            "device" => Some(Damage::Device),
+            "upstream" => Some(Damage::Upstream),
+            "peer" => Some(Damage::Peer),
+            "endpoint" => Some(Damage::Endpoint),
+            _ => None,
+        }
+    }
+
+    fn apply(self, plan: &PolicyPlan) -> Result<()> {
+        let wg = &plan.device.iface;
+        let up = &plan.upstreams[0];
+        match self {
+            Damage::Device => sh(&format!("ip -n {NS_GW} link del {wg}")).map(|_| ()),
+            Damage::Upstream => sh(&format!("ip -n {NS_GW} link del {}", up.iface)).map(|_| ()),
+            Damage::Peer => {
+                let Some(peer) = plan.device.peers.first() else { return Ok(()) };
+                sh(&format!(
+                    "ip netns exec {NS_GW} wg set {wg} peer {} remove",
+                    peer.public_key
+                ))
+                .map(|_| ())
+            }
+            Damage::Endpoint => sh(&format!(
+                "ip netns exec {NS_GW} wg set {} peer {} endpoint 192.0.2.1:9",
+                up.iface, up.peer_public_key
+            ))
+            .map(|_| ()),
+        }
+    }
+}
+
+/// Start the real controller, converge, optionally break something and converge again.
+///
+/// The second half is what a cold boot cannot reach. Creating `wg0` from nothing exercises
+/// `RestoreDevice` on a kernel that will refuse a mistake; noticing that `wg0` has *gone* and
+/// putting it back exercises the observation path, which is where both of this tier's known
+/// bugs lived.
+fn drive_controller(
+    plan: &PolicyPlan,
+    sink: &Arc<dyn TraceSink>,
+    damage: Option<Damage>,
+) -> Result<()> {
     // Built here, not by the caller: see `enter_gateway` on why the runtime's threads have to
     // be created while this thread is already in the gateway namespace.
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -343,15 +427,132 @@ fn drive_controller(plan: &PolicyPlan, sink: &Arc<dyn TraceSink>) -> Result<()> 
             "the controller did not converge: {:?}",
             status.drift
         );
+
+        if let Some(d) = damage {
+            d.apply(plan)?;
+            // Driven, not waited for: the pass happens because the scenario asked, so nothing
+            // here depends on the resync timer.
+            let mut converged = false;
+            for _ in 0..4 {
+                let s = handle.tick(std::time::Duration::from_secs(10)).await?;
+                if s.phase == crate::controller::state::Phase::Converged {
+                    converged = true;
+                    break;
+                }
+            }
+            anyhow::ensure!(converged, "the controller did not repair {d:?}");
+        }
         Ok(())
     })
+}
+
+/// Take the data plane down, in the order that never opens a window.
+///
+/// The same call the daemon makes on shutdown: the device first, so nothing can enter while the
+/// kill-switch and the policy rules come down behind it.
+///
+/// Separate from the controller drive so it can be sequenced properly around the observations —
+/// one before, while there is still something to read, and one after, so the removal itself has
+/// to be accounted for by something.
+fn tear_down(plan: &PolicyPlan, sink: &Arc<dyn TraceSink>) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    rt.block_on(async {
+        let kernel =
+            crate::actors::RealKernel::new(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let auth = crate::net::authority::MutationAuthority::teardown(sink.clone());
+        crate::actors::Kernel::teardown(&kernel, &auth, plan).await
+    })
+}
+
+/// The harness's view of the gateway's interfaces, for the observation helpers.
+fn topo_for(plan: &PolicyPlan) -> topology::Topology {
+    topology::Topology {
+        wg: plan.device.iface.clone(),
+        uplink: plan.firewall.uplink.clone(),
+        tunnel: plan.upstreams[0].iface.clone(),
+        dns_port: plan.firewall.dns_port,
+    }
+}
+
+/// Observe the gateway with the daemon's actors and corroborate it with `ip` and `wg`.
+fn corroborate(
+    writer: &Arc<EvidenceWriter>,
+    sink: &Arc<dyn TraceSink>,
+    plan: &PolicyPlan,
+    label: &str,
+) -> Result<()> {
+    let (state, devices) = enter_gateway(|| {
+        let state = super::runner::observe_now(plan)?;
+        let devices = wg_readback(plan)?;
+        Ok((state, devices))
+    })?;
+    let _ = state;
+    super::runner::observe(writer, sink, plan, &topo_for(plan), label, Some(devices))
+}
+
+/// Read the WireGuard devices straight from `wg`, never through the controller.
+///
+/// The independent half of `INV-DEVICE-FIDELITY`. Both deployment-tier bugs this project has
+/// found were the controller misreading WireGuard state, and a snapshot cannot corroborate
+/// itself — so this asks the same kernel through a different tool.
+///
+/// # No key ever reaches a record
+///
+/// `wg show dump` prints the device's private key and each peer's pre-shared key in full. They
+/// are reduced to booleans here, in the parser, before any struct is built: [`WgReadbackDoc`]
+/// has nowhere to put one, and this is the only place their text is ever in scope. A bundle is
+/// committed to a repository, where a leaked key cannot be taken back by deleting the file.
+pub fn wg_readback(plan: &PolicyPlan) -> Result<WgReadbackDoc> {
+    let mut devices = Vec::new();
+    let ifaces = std::iter::once(plan.device.iface.clone())
+        .chain(plan.upstreams.iter().map(|u| u.iface.clone()));
+    for iface in ifaces {
+        // A device that is not there is not an error: "the controller says it exists and the
+        // kernel disagrees" is exactly the finding, and it needs the absence recorded rather
+        // than the read abandoned.
+        let Ok(dump) = topology::sh(&format!("wg show {iface} dump")) else { continue };
+        let mut lines = dump.lines();
+        let Some(head) = lines.next() else { continue };
+        let f: Vec<&str> = head.split('\t').collect();
+        if f.len() < 3 {
+            continue;
+        }
+        let mut device = WgDeviceReadback {
+            name: iface.clone(),
+            // Field 0 is the private key. Only whether there is one survives this line.
+            private_key_present: f[0] != "(none)" && !f[0].is_empty(),
+            public_key: f[1].to_string(),
+            listen_port: f[2].parse().ok(),
+            peers: Vec::new(),
+        };
+        for line in lines {
+            let p: Vec<&str> = line.split('\t').collect();
+            if p.len() < 4 {
+                continue;
+            }
+            device.peers.push(WgPeerReadback {
+                public_key: p[0].to_string(),
+                // Field 1 is the pre-shared key, and likewise becomes a boolean here.
+                preshared_key: p[1] != "(none)" && !p[1].is_empty(),
+                endpoint: (p[2] != "(none)").then(|| p[2].to_string()),
+                allowed_ips: p[3]
+                    .split(',')
+                    .filter(|s| *s != "(none)" && !s.is_empty())
+                    .filter_map(|s| s.trim().parse::<ipnet::IpNet>().ok())
+                    .map(|n| Cidr::new(n.addr(), n.prefix_len()))
+                    .collect(),
+            });
+        }
+        devices.push(device);
+    }
+    Ok(WgReadbackDoc { devices })
 }
 
 /// Inject the scenario's probes and record where they went.
 fn run_traffic(
     opts: &Options,
     plan: &PolicyPlan,
-    intent: &super::intent::PolicyIntent,
+    intent: &mut super::intent::PolicyIntent,
     writer: &Arc<EvidenceWriter>,
     sink: &Arc<dyn TraceSink>,
 ) -> Result<()> {
@@ -364,6 +565,14 @@ fn run_traffic(
     };
     // The counters straddling the forward hook, so a drop can be proved rather than inferred.
     enter_gateway(|| topo.install_observers(&harness))?;
+
+    // An observation of the converged gateway, corroborated two ways: `ip` for the routing
+    // state and `wg` for the devices. This is the only tier where the second one means
+    // anything, and it is the tier whose bugs have all been misreadings.
+    if let Err(e) = corroborate(writer, sink, plan, "converged") {
+        tracing::warn!(error = %e, "could not corroborate the converged gateway");
+    }
+
     super::runner::inject_probes(opts.exe.clone(), plan, intent, sink, writer, &topo)
 }
 
