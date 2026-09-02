@@ -335,6 +335,37 @@ fn the_rotation_vocabulary_is_frozen() {
     );
 }
 
+/// The observer vocabulary, pinned separately.
+///
+/// `ObserverKind` is not an `Event`, so the per-variant golden never sees it — the same gap
+/// that `the_rotation_vocabulary_is_frozen` exists to close for `RunOutcome`. Without this, a
+/// rename would leave a reader calling the bundle malformed rather than the schema changed.
+///
+/// Note this is also why v3 needs no golden *file*: no `Event` variant changed, so v3 renders
+/// byte-for-byte as v2 does. The v3 bump is about what a v2 reader can honestly say when it
+/// meets `direct_system`, not about a new event encoding.
+#[test]
+fn the_observer_vocabulary_is_frozen() {
+    let cases: &[(ObserverKind, &str)] = &[
+        (ObserverKind::DirectUplink, r#"{"observer":"direct_uplink"}"#),
+        (
+            ObserverKind::DirectSystem { link: "br-local".into() },
+            r#"{"observer":"direct_system","link":"br-local"}"#,
+        ),
+        (
+            ObserverKind::Upstream { name: "airvpn".into() },
+            r#"{"observer":"upstream","name":"airvpn"}"#,
+        ),
+        (ObserverKind::GatewayLocal, r#"{"observer":"gateway_local"}"#),
+    ];
+    for (kind, want) in cases {
+        let got = serde_json::to_string(kind).expect("serialize");
+        assert_eq!(&got, want, "{kind} changed encoding");
+        let back: ObserverKind = serde_json::from_str(&got).expect("round-trips");
+        assert_eq!(&back, kind);
+    }
+}
+
 fn rendered_samples() -> Vec<String> {
     samples().iter().map(|e| serde_json::to_string(e).expect("event serializes")).collect()
 }

@@ -68,11 +68,17 @@ pub mod writer;
 /// either claiming the process finished or condemning every segment to `Inconclusive`. A v1
 /// reader meeting those encodings fails as malformed rather than with a clean version error,
 /// which is why this is a version bump and not a silent addition.
-pub const SCHEMA_VERSION: u32 = 2;
+///
+/// v3 added `ObserverKind::DirectSystem`, which names a Direct-authorized flow whose concrete
+/// attachment was chosen by host routing and is not the public uplink. Same argument as v2: a
+/// v2 reader meeting `{"observer":"direct_system",...}` fails to parse an enum tag it does not
+/// know, so without the bump a legitimate newer bundle would be indistinguishable from a
+/// corrupt one. A version is what makes "I cannot read this" different from "this is broken".
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Versions this build can read.
 ///
 /// v1 stays readable: every committed v1 bundle must keep drawing the verdict it was frozen
 /// with. A bundle is a file, and a file does not get to stop being evidence because the
 /// producer moved on.
-pub const SUPPORTED_SCHEMAS: &[u32] = &[1, 2];
+pub const SUPPORTED_SCHEMAS: &[u32] = &[1, 2, 3];

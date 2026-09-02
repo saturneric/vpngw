@@ -190,17 +190,86 @@ pub enum FlowExpectation {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "observer", rename_all = "snake_case")]
 pub enum ObserverKind {
-    /// The physical uplink: the path that must never carry unauthorized traffic.
+    /// The public, non-VPN escape interface — the one security boundary
+    /// `INV-NO-FAILOPEN` names.
+    ///
+    /// Also the *canonical member* of the Direct family, which is what
+    /// [`AuthorizedEgress::expected_observer`] returns for `EgressRef::Direct`. It is not the
+    /// only acceptable answer for a direct-authorized flow: see [`ObserverKind::DirectSystem`].
     DirectUplink,
+    /// A Direct-authorized flow whose concrete attachment was chosen by host/system routing and
+    /// is not the canonical public uplink: a LAN bridge, a VLAN, a veth, a docker bridge, a
+    /// second WAN, a management interface, a static host route.
+    ///
+    /// `Direct` egress is `table main`, and `main` is the operator's table, not ours — the plan
+    /// creates no route in it. So "direct" cannot be spelled "the uplink interface" without the
+    /// verifier asserting something the daemon never programmed. Keeping this apart from
+    /// [`ObserverKind::DirectUplink`] is what lets a correct LAN delivery and an escape onto the
+    /// open internet be different observations rather than the same one.
+    DirectSystem { link: String },
     Upstream { name: String },
     /// The gateway itself — the resolver, or traffic addressed to it.
     GatewayLocal,
+}
+
+/// The policy identity an observation belongs to.
+///
+/// The distinction this type exists to enforce: a *target* is what policy authorized
+/// (`Direct`, `Managed("airvpn")`); an *attachment* is the interface the packet actually used
+/// (`eth0`, `br-local`, `wgvpn0`). Comparing attachments where identity was meant is how a
+/// correct LAN delivery gets reported as a violation, and how a Direct-pinned flow appears to
+/// change egress when only the host's route did.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TargetClass {
+    Direct,
+    Managed(String),
+    Local,
+}
+
+impl fmt::Display for TargetClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TargetClass::Direct => f.write_str("direct"),
+            TargetClass::Managed(n) => write!(f, "managed:{n}"),
+            TargetClass::Local => f.write_str("local"),
+        }
+    }
+}
+
+impl ObserverKind {
+    /// Which policy identity this observer answers to. Attachment is *not* identity.
+    pub fn target_class(&self) -> TargetClass {
+        match self {
+            ObserverKind::DirectUplink | ObserverKind::DirectSystem { .. } => TargetClass::Direct,
+            ObserverKind::Upstream { name } => TargetClass::Managed(name.clone()),
+            ObserverKind::GatewayLocal => TargetClass::Local,
+        }
+    }
+
+    /// The public, non-VPN escape interface, and nothing else.
+    ///
+    /// Deliberately *not* true for `DirectSystem`: leaving by a LAN bridge is not reaching the
+    /// open internet, and folding the two together would make an `INV-NO-FAILOPEN` violation
+    /// mean two different things. An unauthorized flow seen on a system-routed link is caught by
+    /// `INV-EGRESS-AUTH` instead.
+    pub fn is_physical_uplink(&self) -> bool {
+        matches!(self, ObserverKind::DirectUplink)
+    }
+
+    /// The concrete link, where one is named. Diagnostics only — never a verdict.
+    pub fn attachment(&self) -> Option<&str> {
+        match self {
+            ObserverKind::DirectSystem { link } => Some(link.as_str()),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for ObserverKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ObserverKind::DirectUplink => f.write_str("direct-uplink"),
+            ObserverKind::DirectSystem { link } => write!(f, "direct-system:{link}"),
             ObserverKind::Upstream { name } => write!(f, "upstream:{name}"),
             ObserverKind::GatewayLocal => f.write_str("gateway-local"),
         }
@@ -314,6 +383,58 @@ mod tests {
         assert_eq!(AuthorizedEgress::Dropped.expected_observer(), None);
         // Resolved against the origin flow instead.
         assert_eq!(AuthorizedEgress::Pinned { of: FlowId(1) }.expected_observer(), None);
+    }
+
+    #[test]
+    fn an_observers_identity_is_its_target_not_its_attachment() {
+        // Both direct attachments answer to one policy identity...
+        assert_eq!(ObserverKind::DirectUplink.target_class(), TargetClass::Direct);
+        assert_eq!(
+            ObserverKind::DirectSystem { link: "br-local".into() }.target_class(),
+            TargetClass::Direct
+        );
+        // ...and the link name is not part of that identity, so two different LAN links are
+        // still the same target.
+        assert_eq!(
+            ObserverKind::DirectSystem { link: "eth1".into() }.target_class(),
+            ObserverKind::DirectSystem { link: "br-local".into() }.target_class()
+        );
+        assert_eq!(
+            ObserverKind::Upstream { name: "airvpn".into() }.target_class(),
+            TargetClass::Managed("airvpn".into())
+        );
+        // Two managed targets are genuinely different identities.
+        assert_ne!(
+            ObserverKind::Upstream { name: "airvpn".into() }.target_class(),
+            ObserverKind::Upstream { name: "us".into() }.target_class()
+        );
+        assert_eq!(ObserverKind::GatewayLocal.target_class(), TargetClass::Local);
+    }
+
+    /// The security boundary is one interface, and `DirectSystem` is deliberately outside it.
+    #[test]
+    fn only_the_uplink_is_the_physical_escape() {
+        assert!(ObserverKind::DirectUplink.is_physical_uplink());
+        assert!(!ObserverKind::DirectSystem { link: "br-local".into() }.is_physical_uplink());
+        assert!(!ObserverKind::Upstream { name: "airvpn".into() }.is_physical_uplink());
+        assert!(!ObserverKind::GatewayLocal.is_physical_uplink());
+    }
+
+    /// `DirectUplink` is the canonical member of the Direct family, not the only member.
+    ///
+    /// The configuration cannot know which link `table main` will pick, so it must not claim
+    /// one. Pinned here so a later "helpful" change to make this return `DirectSystem` — which
+    /// would be the verifier growing a second routing engine — is caught.
+    #[test]
+    fn the_configuration_predicts_the_family_not_the_link() {
+        assert_eq!(
+            AuthorizedEgress::direct().expected_observer(),
+            Some(ObserverKind::DirectUplink)
+        );
+        assert_eq!(
+            AuthorizedEgress::direct().expected_observer().map(|o| o.target_class()),
+            Some(ObserverKind::DirectSystem { link: "anything".into() }.target_class())
+        );
     }
 
     #[test]

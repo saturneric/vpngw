@@ -21,7 +21,7 @@
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
-use crate::dataplane::{
+use crate::dataplane::{TargetClass, 
     AuthorizedEgress, DispositionEvidence, FlowExpectation, ObserverKind,
 };
 use crate::ids::FlowId;
@@ -61,7 +61,11 @@ pub fn egress_auth(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
                     f.undecided(InvariantId::EgressAuth);
                     continue;
                 }
-                (_, Some(want)) => want == seen,
+                // Identity, not attachment. A direct-authorized flow may leave by whichever
+                // link `table main` chose; what must not happen is leaving by a *different
+                // policy target*. Comparing observers directly would report a correct LAN
+                // delivery as a violation.
+                (_, Some(want)) => want.target_class() == seen.target_class(),
                 (_, None) => true,
             };
 
@@ -96,7 +100,7 @@ pub fn no_failopen(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
     for flow in &tl.flows {
         let permitted = permits_uplink(tl, &flow.injected.authorized, 0);
         for (at, observed) in &flow.observations {
-            if observed.observation.observer != ObserverKind::DirectUplink {
+            if !observed.observation.observer.is_physical_uplink() {
                 continue;
             }
             f.checked(InvariantId::NoFailopen);
@@ -191,7 +195,9 @@ pub fn uplink_direct_mark(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
     // --- observational ---
     for flow in &tl.flows {
         for (at, observed) in &flow.observations {
-            if observed.observation.observer != ObserverKind::DirectUplink {
+            // Any Direct-family attachment, not just the uplink: a packet that reached a LAN
+            // bridge still has to be one the policy in force claimed for direct egress.
+            if observed.observation.observer.target_class() != TargetClass::Direct {
                 continue;
             }
             f.checked(InvariantId::UplinkDirectMark);
@@ -265,7 +271,11 @@ pub fn stale_mark(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
         for (at, observed) in &flow.observations {
             f.checked(InvariantId::StaleMark);
             let seen = &observed.observation.observer;
-            if allowed.as_ref().is_some_and(|want| want != seen) {
+            // Same distinction as `ct_pin`: identity, not attachment.
+            if allowed
+                .as_ref()
+                .is_some_and(|want| want.target_class() != seen.target_class())
+            {
                 f.violate(Violation {
                     invariant: InvariantId::StaleMark,
                     seq: run.seq_of(*at),
@@ -298,7 +308,12 @@ pub fn ct_pin(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
         for (at, observed) in &flow.observations {
             f.checked(InvariantId::CtPin);
             let seen = &observed.observation.observer;
-            if seen == &origin_observer {
+            // Conntrack pins the *policy egress identity* — the mark — not the concrete Linux
+            // interface `table main` happened to choose. A Direct-pinned flow whose host route
+            // moves from the uplink to a LAN link has not changed egress in any sense the
+            // policy knows about, and reporting it would be a false violation. Pinning to a
+            // managed target stays strict: Direct, or a different upstream, is still a change.
+            if seen.target_class() == origin_observer.target_class() {
                 continue;
             }
             // Did the policy stop trusting the mark this flow was pinned to?

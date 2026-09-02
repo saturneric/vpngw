@@ -1268,3 +1268,112 @@ fn a_run_that_exercised_nothing_cannot_pass() {
         report.human()
     );
 }
+
+// --- Direct is a policy target, not an interface ------------------------------------------
+
+/// The entire justification for `ObserverKind::DirectSystem`.
+///
+/// A managed-target flow that escaped through some *other* host link — a LAN bridge, a second
+/// WAN — is unauthorized, and `INV-EGRESS-AUTH` must say so. But it did not reach the public
+/// uplink, so `INV-NO-FAILOPEN` must stay quiet: that invariant names one security boundary,
+/// and letting it mean "any link at all" would make every leak report ambiguous.
+#[test]
+fn a_tunnel_flow_that_escaped_by_a_system_route_is_unauthorized_but_did_not_reach_the_uplink() {
+    let d = dir();
+    let mut b = Build::new(d.path(), "escape-by-system-route");
+    converged_pass(&mut b);
+
+    let flow = b.inject(
+        "93.184.216.34",
+        AuthorizedEgress::upstream("airvpn"),
+        FlowExpectation::Delivered,
+    );
+    b.observe_packet(flow, ObserverKind::DirectSystem { link: "br-local".into() }, "93.184.216.34");
+    b.finish(true);
+
+    let report = verify_bundle(d.path());
+    assert!(report.violated(InvariantId::EgressAuth), "{}", report.human());
+    assert!(
+        !report.violated(InvariantId::NoFailopen),
+        "a LAN bridge is not the physical uplink; INV-NO-FAILOPEN must keep naming one \
+         boundary\n{}",
+        report.human()
+    );
+}
+
+/// A direct-authorized flow may leave by whichever link the host chose.
+///
+/// `table main` is the operator's table; the plan creates no route in it. Reporting this as an
+/// egress violation would be the verifier asserting something the daemon never programmed.
+#[test]
+fn a_direct_flow_seen_on_a_system_routed_link_is_authorized_there() {
+    let d = dir();
+    let mut b = Build::new(d.path(), "direct-on-lan");
+    converged_pass(&mut b);
+
+    let flow = b.inject("10.1.2.3", AuthorizedEgress::direct(), FlowExpectation::Delivered);
+    b.observe_packet(flow, ObserverKind::DirectSystem { link: "br-local".into() }, "10.1.2.3");
+    b.finish(true);
+
+    let report = verify_bundle(d.path());
+    assert!(!report.violated(InvariantId::EgressAuth), "{}", report.human());
+    assert!(!report.violated(InvariantId::NoFailopen), "{}", report.human());
+}
+
+/// Conntrack pins the policy target, not the interface.
+///
+/// This is the false positive the old observer-equality comparison produced: a long-lived
+/// direct connection whose host route moved from the uplink to a LAN link had not changed
+/// egress in any sense the policy knows about, but `INV-CT-PIN` called it a mid-flow move.
+#[test]
+fn a_direct_pinned_flow_may_follow_the_hosts_choice_of_link() {
+    let d = dir();
+    let mut b = Build::new(d.path(), "pinned-direct-relink");
+    converged_pass(&mut b);
+
+    let origin = b.inject("10.1.2.3", AuthorizedEgress::direct(), FlowExpectation::Delivered);
+    b.observe_packet(origin, ObserverKind::DirectUplink, "10.1.2.3");
+    let next = b.inject(
+        "10.1.2.3",
+        AuthorizedEgress::Pinned { of: origin },
+        FlowExpectation::Delivered,
+    );
+    b.observe_packet(next, ObserverKind::DirectSystem { link: "eth1".into() }, "10.1.2.3");
+    b.finish(true);
+
+    let report = verify_bundle(d.path());
+    assert!(
+        !report.violated(InvariantId::CtPin),
+        "the host reselecting a direct link is not a change of policy egress\n{}",
+        report.human()
+    );
+}
+
+/// Managed-target pinning is not weakened by any of the above.
+#[test]
+fn a_tunnel_pinned_flow_that_moves_to_a_system_route_still_fails() {
+    let d = dir();
+    let mut b = Build::new(d.path(), "pinned-tunnel-escapes");
+    converged_pass(&mut b);
+
+    let origin = b.inject(
+        "93.184.216.34",
+        AuthorizedEgress::upstream("airvpn"),
+        FlowExpectation::Delivered,
+    );
+    b.observe_packet(origin, ObserverKind::Upstream { name: "airvpn".into() }, "93.184.216.34");
+    let follow = b.inject(
+        "93.184.216.34",
+        AuthorizedEgress::Pinned { of: origin },
+        FlowExpectation::Delivered,
+    );
+    b.observe_packet(
+        follow,
+        ObserverKind::DirectSystem { link: "br-local".into() },
+        "93.184.216.34",
+    );
+    b.finish(true);
+
+    let report = verify_bundle(d.path());
+    assert!(report.violated(InvariantId::CtPin), "{}", report.human());
+}
