@@ -615,7 +615,12 @@ impl<'a> Cursor<'a> {
         // would then pass the bounds check below and mis-parse rather than fail.
         let want = len.checked_mul(8).context("u64 slice length overflows")?;
         let bytes = self.take(want)?;
-        Ok(bytes.chunks_exact(8).map(|c| u64::from_be_bytes(c.try_into().unwrap())).collect())
+        // `take` yields exactly `want` bytes and `want` is a multiple of 8, so the remainder is
+        // empty by construction — `as_chunks` gives fixed-size arrays and drops the runtime
+        // length check that `chunks_exact` + `try_into().unwrap()` needed.
+        let (words, rest) = bytes.as_chunks::<8>();
+        debug_assert!(rest.is_empty(), "take({want}) returned a partial word");
+        Ok(words.iter().copied().map(u64::from_be_bytes).collect())
     }
 
     /// `len(uvarint)` then `len` raw bytes (`readByteSlice`).

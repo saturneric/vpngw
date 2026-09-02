@@ -316,32 +316,59 @@ fn have_nft() -> bool {
         .unwrap_or(false)
 }
 
+/// Ask `nft` to check a rendered ruleset, inside a namespace.
+///
+/// `None` means nft could not run here at all; `Some(Err(stderr))` means it ran and rejected the
+/// input. The distinction is the whole point: a run that cannot start proves nothing about the
+/// ruleset and must skip, while a rejection is a real failure and must be loud.
+///
+/// The namespace is not optional, even though `-c` only checks. `nft` builds its cache from the
+/// kernel before it looks at the input, and that needs `CAP_NET_ADMIN` — on an unprivileged
+/// runner it dies with "cache initialization failed: Operation not permitted" having never
+/// parsed a byte. `unshare -rn` supplies a namespace where the check is meaningful, exactly as
+/// it does for the routing cases above.
+fn nft_check(json: &str) -> Option<Result<(), String>> {
+    use std::io::Write;
+    let mut child = Command::new("unshare")
+        .args(["-rn", "sh", "-c", "nft -c -j -f -"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    child.stdin.as_mut()?.write_all(json.as_bytes()).ok()?;
+    let out = child.wait_with_output().ok()?;
+    if out.status.success() {
+        return Some(Ok(()));
+    }
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    // Environment, not input: no namespaces available, or nft denied the kernel.
+    if err.contains("Operation not permitted")
+        || err.contains("unshare failed")
+        || err.contains("cache initialization failed")
+    {
+        return None;
+    }
+    Some(Err(err))
+}
+
 #[test]
 fn the_rendered_ruleset_is_accepted_by_nft() {
     // Valid JSON is not the same as a valid ruleset: a malformed set element or an unsupported
-    // expression is only rejected when `nft` actually parses it. `nft -c` checks without
-    // applying, so this needs no namespace — only the binary.
+    // expression is only rejected when `nft` actually parses it.
     if !have_nft() {
         eprintln!("skipping: `nft` is not installed");
         return;
     }
     for cfg in [example(), two_upstream()] {
         let json = vpngw::net::firewall::ruleset(&plan_for(&cfg).firewall);
-        let mut child = Command::new("nft")
-            .args(["-c", "-j", "-f", "-"])
-            .stdin(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("nft must be spawnable");
-        {
-            use std::io::Write;
-            child.stdin.as_mut().unwrap().write_all(json.as_bytes()).unwrap();
+        match nft_check(&json) {
+            Some(Ok(())) => {}
+            Some(Err(err)) => panic!("nft rejected the rendered ruleset: {err}"),
+            None => {
+                eprintln!("skipping: nft cannot check a ruleset here (no usable namespace)");
+                return;
+            }
         }
-        let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "nft rejected the rendered ruleset: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
     }
 }
