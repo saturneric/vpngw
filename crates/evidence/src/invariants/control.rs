@@ -710,8 +710,17 @@ pub fn snapshot_fidelity(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
             .filter(|r| tables.contains(&r.table))
             .cloned()
             .collect();
-        let their_routes: BTreeSet<_> =
-            readback.routes.iter().filter(|r| tables.contains(&r.table)).cloned().collect();
+        // A readback is a raw dump, and the controller's `routes` are not: they hold only the
+        // routes that are the ones the plan asked for, because a table pointing at some other
+        // interface is a route the plan does not have and the controller reports as *missing*.
+        // Comparing the raw list against that filtered one would turn every misrouted table into
+        // a fidelity violation, when the controller's account of it is exactly right.
+        let their_routes: BTreeSet<_> = readback
+            .routes
+            .iter()
+            .filter(|r| plan.egress_for_table(r.table).is_some_and(|e| e.oif == r.oif))
+            .cloned()
+            .collect();
 
         let mut problems: Vec<String> = Vec::new();
         for r in mine.difference(&theirs) {
@@ -884,23 +893,17 @@ pub fn effective_protection(
         }
         None => return Err("no conntrack mark restore rule is installed".into()),
     }
-    let steering: Vec<&str> = fw.premark_steering.iter().map(|s| s.set.as_str()).collect();
-    let wanted: Vec<&str> = plan.steer_order.iter().map(|s| s.as_str()).collect();
+    // Order is policy: every steering rule fires and the last write wins, so the comparison is
+    // the whole sequence, name and mark together.
+    let wanted: Vec<(&str, u32)> = plan
+        .steer_order
+        .iter()
+        .filter_map(|n| plan.sets.iter().find(|s| &s.name == n).map(|s| (n.as_str(), s.mark)))
+        .collect();
+    let steering: Vec<(&str, u32)> =
+        fw.premark_steering.iter().map(|s| (s.set.as_str(), s.mark)).collect();
     if steering != wanted {
-        return Err(format!(
-            "steering evaluates {steering:?}, but this policy orders {wanted:?}"
-        ));
-    }
-    for s in &fw.premark_steering {
-        let Some(spec) = plan.sets.iter().find(|x| x.name == s.set) else {
-            return Err(format!("{} steers on a set this policy does not declare", s.set));
-        };
-        if spec.mark != s.mark {
-            return Err(format!(
-                "{} marks {:#x}, but this policy assigns it {:#x}",
-                s.set, s.mark, spec.mark
-            ));
-        }
+        return Err(format!("steering evaluates {steering:?}, but this policy orders {wanted:?}"));
     }
     Ok(())
 }

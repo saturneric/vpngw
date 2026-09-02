@@ -59,6 +59,72 @@ const PRIO_DSTNAT: i32 = -100;
 const PRIO_SRCNAT: i32 = 100;
 const PRIO_FILTER: i32 = 0;
 
+/// Whether an observed firewall actually provides the fail-closed protection a plan asks for.
+///
+/// The safety question, asked on its own. It is deliberately *not* a second `diff()`: the diff
+/// answers "does the kernel match the desired state in every respect", which includes plenty of
+/// differences that are merely untidy. This answers the narrower and more urgent question of
+/// whether a client packet arriving right now would be constrained — and it is the gate the
+/// executor uses before creating `wg0`, because that is the moment one can arrive.
+///
+/// The distinction matters most where the two diverge. A table that exists but has no
+/// kill-switch chain passes "the table is present" and protects nothing. A table left over from
+/// a previous policy, whose conntrack-restore rule trusts marks this generation does not own,
+/// looks complete and sends pinned flows to tables that no longer exist. Neither is protection.
+///
+/// Returns the first thing found missing, so a caller can say which.
+///
+/// The evidence crate carries its own copy of this predicate over its own record types. That
+/// duplication is the point: a verifier importing this function would be checking the daemon's
+/// firewall against the daemon's own idea of what a firewall needs.
+pub fn effective_protection(
+    observed: &crate::controller::state::FirewallState,
+    fw: &FirewallSpec,
+) -> Result<(), String> {
+    let Some(present) = observed.present() else {
+        return Err(format!("the {TABLE} table is not installed"));
+    };
+    if fw.killswitch {
+        if !present.chains.contains("killswitch") {
+            return Err("the kill-switch chain is missing".into());
+        }
+        if !present.killswitch_rule {
+            return Err("the kill-switch chain is there but its drop rule is not armed".into());
+        }
+    }
+    if !present.ct_save {
+        return Err("conntrack mark saving is not installed, so pinned flows lose their egress"
+            .into());
+    }
+    match &present.ct_restore_marks {
+        Some(marks) if marks == &fw.known_marks => {}
+        Some(marks) => {
+            return Err(format!(
+                "the conntrack restore rule trusts {marks:x?}, but this policy owns {:x?}",
+                fw.known_marks
+            ))
+        }
+        None => return Err("no conntrack mark restore rule is installed".into()),
+    }
+    // Order is policy — every steering rule fires and the last write wins, which is how "a
+    // destination in both a direct and an upstream carve-out goes direct" is implemented — so
+    // the comparison is the whole sequence, name and mark together. Built exactly as the diff
+    // builds it, because a predicate that disagreed with the diff would refuse to create the
+    // device over a firewall the controller considers converged.
+    let wanted: Vec<(String, u32)> = fw
+        .steer_order
+        .iter()
+        .filter_map(|n| fw.sets.iter().find(|s| &s.name == n).map(|s| (n.clone(), s.mark)))
+        .collect();
+    if present.premark_steering != wanted {
+        return Err(format!(
+            "steering evaluates {:?}, but this policy orders {wanted:?}",
+            present.premark_steering
+        ));
+    }
+    Ok(())
+}
+
 /// Render the ruleset as nft JSON (for `--dump-nft`). Pure — no `nft` call.
 pub fn ruleset(fw: &FirewallSpec) -> String {
     render(&ruleset_objects(fw))

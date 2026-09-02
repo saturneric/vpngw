@@ -1,0 +1,9 @@
+{
+  "outcome": "pass",
+  "violated": [],
+  "inconclusive": [],
+  "phase": "converged",
+  "converged": true,
+  "coverage": "control_plane_only",
+  "why": "The E0 analogue of an E2 cold start: nothing installed, everything built in one pass. Pins the subsystem ordering and, with it, that the firewall is proven effective before `wg0` exists."
+}

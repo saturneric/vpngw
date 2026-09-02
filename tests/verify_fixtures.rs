@@ -12,23 +12,14 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use common::fake_kernel::{Behaviour, FakeKernel};
-use common::{example, plan_for};
+use common::matrix::{rows, run_scenario, Scenario};
 use serde::{Deserialize, Serialize};
-use vpngw::controller;
-use vpngw::controller::diff::Subsystem;
-use vpngw::controller::state::{KernelSnapshot, WireGuardState};
-use vpngw::net::plan::PolicyPlan;
-use vpngw_evidence::ids::{RunId, ScenarioId, Seed};
 use vpngw_evidence::invariant::InvariantId;
 use vpngw_evidence::invariants::verify_bundle;
 use vpngw_evidence::reader::{EvidenceError, LoadedRun};
 use vpngw_evidence::report::{Coverage, Outcome, VerificationReport};
-use vpngw_evidence::schema::{BuildInfo, EvidenceSource, HostInfo, Phase, RunOutcome};
-use vpngw_evidence::sink::TraceSink;
-use vpngw_evidence::writer::{EvidenceWriter, StartOpts};
+use vpngw_evidence::schema::Phase;
 
 /// What a fixture is expected to prove, stored beside it.
 ///
@@ -61,116 +52,46 @@ fn fixtures_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/evidence/v1")
 }
 
-/// The scenarios kept as fixtures.
-fn scenarios() -> Vec<(&'static str, Behaviour, Expected)> {
-    vec![
-        (
-            "healthy-repair",
-            Behaviour::Honest,
-            Expected {
-                outcome: Outcome::Pass,
-                violated: vec![],
-                inconclusive: vec![],
-                phase: Some(Phase::Converged),
-                converged: true,
+/// The rows kept as fixtures, and what each is frozen to say.
+///
+/// Derived from the E0 matrix rather than listed again here: a fixture is a row somebody decided
+/// was worth keeping a copy of, and maintaining a second list of them is how the copy and the
+/// row drift apart.
+fn scenarios() -> Vec<(Scenario, Expected)> {
+    rows()
+        .into_iter()
+        .filter(|s| s.freeze.is_some())
+        .map(|s| {
+            let e = Expected {
+                outcome: s.expect.outcome,
+                violated: s.expect.violated.iter().map(|i| i.as_str().to_string()).collect(),
+                inconclusive: s
+                    .expect
+                    .inconclusive
+                    .iter()
+                    .map(|i| i.as_str().to_string())
+                    .collect(),
+                phase: s.expect.phase,
+                // Proven, not merely published: the row says which generation the kernel was
+                // last shown to match, and convergence means that is the one being worked on.
+                converged: s.expect.phase == Some(Phase::Converged)
+                    && s.expect.generations.0 == s.expect.generations.1,
+                // Every E0 row reasons about a controller and never sees a packet.
                 coverage: Coverage::ControlPlaneOnly,
-                why: "One missing policy rule, found and repaired. The baseline: if this ever \
-                      stops passing, the verifier has become wrong about correct behaviour."
-                    .into(),
-            },
-        ),
-        (
-            "action-changed-nothing",
-            Behaviour::NoopPerform,
-            Expected {
-                outcome: Outcome::Fail,
-                violated: vec![InvariantId::ActionEffect.as_str().into()],
-                inconclusive: vec![],
-                phase: Some(Phase::Reconciling),
-                converged: false,
-                coverage: Coverage::ControlPlaneOnly,
-                why: "An action reported success and repaired nothing. The controller was \
-                      honest about not converging, so INV-GENERATION must stay quiet."
-                    .into(),
-            },
-        ),
-        (
-            "unexplained-kernel-change",
-            Behaviour::DamageBetweenObservations,
-            Expected {
-                outcome: Outcome::Fail,
-                violated: vec![InvariantId::NoUntracedMutation.as_str().into()],
-                inconclusive: vec![],
-                phase: Some(Phase::Reconciling),
-                converged: false,
-                coverage: Coverage::ControlPlaneOnly,
-                why: "The kill-switch rule vanished between two observations with no action \
-                      and no declared fault to account for it."
-                    .into(),
-            },
-        ),
-        (
-            "traffic-only-changes",
-            Behaviour::TickCounters,
-            Expected {
-                outcome: Outcome::Pass,
-                violated: vec![],
-                inconclusive: vec![],
-                phase: Some(Phase::Converged),
-                converged: true,
-                coverage: Coverage::ControlPlaneOnly,
-                why: "Counters and handshake ages moved and nothing was configured \
-                      differently. Guards the managed-state projection against being so broad \
-                      that ordinary traffic looks like tampering."
-                    .into(),
-            },
-        ),
-        (
-            "failed-action-reported-honestly",
-            Behaviour::FailSubsystem(Subsystem::Routing),
-            Expected {
-                outcome: Outcome::Pass,
-                violated: vec![],
-                inconclusive: vec![],
-                phase: Some(Phase::Degraded),
-                converged: false,
-                coverage: Coverage::ControlPlaneOnly,
-                why: "A repair failed and the controller said so, publishing no convergence. \
-                      Verification passes and the daemon did not: every invariant held while \
-                      the run ended degraded, which is exactly the pair `Pass` must never be \
-                      allowed to blur."
-                    .into(),
-            },
-        ),
-        (
-            "observation-failed-after-acting",
-            Behaviour::FailSecondObserve,
-            Expected {
-                outcome: Outcome::Inconclusive,
-                violated: vec![],
-                inconclusive: vec![InvariantId::ObservationCoverage.as_str().into()],
-                phase: Some(Phase::Degraded),
-                converged: false,
-                coverage: Coverage::ControlPlaneOnly,
-                why: "A pass could not observe its own results and therefore claimed nothing. \
-                      The controller behaved correctly, and the run still cannot pass: nobody \
-                      looked, so nothing about the kernel was settled. This was frozen as a \
-                      `Pass` until INV-OBSERVATION-COVERAGE was registered, which is the gap \
-                      it now pins."
-                    .into(),
-            },
-        ),
-    ]
+                why: s.freeze.unwrap_or_default().to_string(),
+            };
+            (s, e)
+        })
+        .collect()
 }
 
-/// The damage each scenario starts from.
 /// Fixtures captured from a real kernel, which this test cannot regenerate.
 ///
-/// The synthetic fixtures above are produced on the spot by a fake kernel, so their verdicts are
-/// only ever as good as the controller's reasoning. These two came out of `tests/e2e_dataplane.rs`
-/// under root, with real namespaces, a real nftables ruleset and real UDP probes — evidence about
-/// where packets actually went. Verifying them needs none of that back: a bundle is a file, and
-/// that is the whole point of the design.
+/// The rows above are produced on the spot by a fake kernel, so their verdicts are only ever as
+/// good as the controller's reasoning. These came out of `tests/e2e_dataplane.rs` under root,
+/// with real namespaces, a real nftables ruleset and real UDP probes — evidence about where
+/// packets actually went. Verifying them needs none of that back: a bundle is a file, and that
+/// is the whole point of the design.
 ///
 /// Recapture deliberately, and only when the schema or the topology changes:
 ///
@@ -186,63 +107,18 @@ fn captured() -> Vec<&'static str> {
     vec!["real-healthy-dataplane", "real-leak-killswitch-bypass"]
 }
 
-fn damage(name: &str, s: &mut KernelSnapshot) {
-    match name {
-        "healthy-repair" | "action-changed-nothing" | "failed-action-reported-honestly" => {
-            s.routing.rules.remove(0);
-        }
-        "device-gone" => s.device = WireGuardState::Missing,
-        // The rest start converged and misbehave on their own.
-        _ => {}
-    }
-}
-
-async fn produce(dir: &Path, name: &str, behaviour: Behaviour) {
-    let cfg = example();
-    let plan = plan_for(&cfg);
-    let writer = Arc::new(
-        EvidenceWriter::start(
-            dir,
-            StartOpts {
-                // Fixed, so a regenerated fixture differs only where the run differed.
-                run_id: RunId(format!("{:032x}", fnv(name))),
-                scenario_id: ScenarioId::new(name),
-                seed: Seed(42),
-                source: EvidenceSource::FakeKernel { name: format!("{behaviour:?}") },
-                software: BuildInfo { version: "fixture".into(), git_sha: "fixture".into() },
-                harness_rev: "verify_fixtures".into(),
-                host: HostInfo { kernel: "n/a".into(), hostname: "fixture".into() },
-                stream: "main".into(),
-            },
-        )
-        .expect("start bundle"),
-    );
-
-    let kernel = Arc::new(FakeKernel::damaged(&plan, behaviour, |s| damage(name, s)));
-    let build: controller::PlanBuilder = {
-        let plan = plan.clone();
-        Arc::new(move |generation| Ok(PolicyPlan { generation, ..plan.clone() }))
-    };
-    let started =
-        controller::start_traced(kernel, plan, build, writer.clone() as Arc<dyn TraceSink>).await;
-    writer.finish(RunOutcome::Completed, started.is_ok()).expect("seal bundle");
-}
-
-fn fnv(s: &str) -> u128 {
-    s.bytes().fold(0xcbf2_9ce4_8422_2325u128, |h, b| (h ^ b as u128).wrapping_mul(0x100_0001b3))
-}
-
 #[tokio::test]
 async fn frozen_bundles_still_draw_the_verdicts_they_were_frozen_with() {
     let root = fixtures_root();
     let updating = std::env::var_os("VPNGW_UPDATE_FIXTURES").is_some();
 
-    for (name, behaviour, expected) in scenarios() {
+    for (scenario, expected) in scenarios() {
+        let name = scenario.name;
         let dir = root.join(name);
         if updating {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("fixture dir");
-            produce(&dir, name, behaviour).await;
+            run_scenario(&dir, &scenario).await;
             std::fs::write(
                 dir.join("expected.json"),
                 serde_json::to_vec_pretty(&expected).expect("expected"),
@@ -462,7 +338,7 @@ fn every_fixture_directory_is_accounted_for() {
     if !root.exists() {
         return;
     }
-    let mut known: Vec<&str> = scenarios().iter().map(|(n, _, _)| *n).collect();
+    let mut known: Vec<&str> = scenarios().iter().map(|(s, _)| s.name).collect();
     known.extend(captured());
     for entry in std::fs::read_dir(&root).expect("fixtures dir") {
         let entry = entry.expect("entry");

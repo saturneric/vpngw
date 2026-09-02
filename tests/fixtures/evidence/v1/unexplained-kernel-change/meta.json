@@ -8,28 +8,28 @@
     "name": "DamageBetweenObservations"
   },
   "software": {
-    "version": "fixture",
-    "git_sha": "fixture"
+    "version": "e0-matrix",
+    "git_sha": "e0-matrix"
   },
-  "harness_rev": "verify_fixtures",
+  "harness_rev": "controller_matrix",
   "host": {
     "kernel": "n/a",
-    "hostname": "fixture"
+    "hostname": "matrix"
   },
   "started_wall": {
-    "unix_secs": 1788331535,
-    "nanos": 28729319
+    "unix_secs": 1788346226,
+    "nanos": 520038929
   },
   "finished_wall": {
-    "unix_secs": 1788331535,
-    "nanos": 31377064
+    "unix_secs": 1788346226,
+    "nanos": 523181925
   },
   "config_sha256": null,
   "plan_hash": "sha256:b32bfcb872a0400dd11237689fc84893be591c610980f8da0a9a4962746afcd7",
   "events": {
-    "count": 9,
-    "last_seq": 8,
-    "sha256": "sha256:b49aef877890b5aeacb8af35c5cf16ddbd3b15290c07d6eef12055592f725243"
+    "count": 11,
+    "last_seq": 10,
+    "sha256": "sha256:0c4044a0af03fbb62e66a50ff3dd0d3f606a03b94b5a23ac7cede479475eff3b"
   },
   "artifacts": [
     {
@@ -38,11 +38,19 @@
     },
     {
       "path": "snapshots/kernel-000001.json",
-      "sha256": "sha256:bc5a37973dd27de7a0f08f381b1bca6620f47c1e2e852df18500efe2e5a6f662"
+      "sha256": "sha256:fe8dc9ee703e908bf0eb2fe07fb3943ec89e2782c3b26082da2ea2e97f766831"
+    },
+    {
+      "path": "artifacts/readback-1.json",
+      "sha256": "sha256:2dccf3797b534d5157278c57a755fde694820b4f70eb9c5c89f38e84bf13232b"
     },
     {
       "path": "snapshots/kernel-000002.json",
-      "sha256": "sha256:81f2a888d52853d21b917ff21936da936d99f0850ac4a256cc1bbe3674d58702"
+      "sha256": "sha256:3f3e6fa8fbaba192e66adda0ba31b6b03b651f13797d766591040d6322fe2e16"
+    },
+    {
+      "path": "artifacts/readback-2.json",
+      "sha256": "sha256:2dccf3797b534d5157278c57a755fde694820b4f70eb9c5c89f38e84bf13232b"
     }
   ],
   "status": {

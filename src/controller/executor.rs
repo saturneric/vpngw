@@ -21,19 +21,19 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use tracing::warn;
+use tracing::{info, warn};
 use vpngw_evidence::control::{
     ActorKind, DecisionReason, Justification, NoActionReason, Trigger,
 };
 use vpngw_evidence::ids::{ActionId, DecisionId, SnapshotId};
 use vpngw_evidence::schema::{
     ActionCompleted, ActionFailed, ActionPlanned, ActionSkipped, ActionStarted, DecisionComputed,
-    Event, Origin,
+    DriftDetected, Event, Origin, SnapshotPurpose,
 };
-use vpngw_evidence::sink::TraceSink;
+use vpngw_evidence::sink::{SnapshotRequest, TraceSink};
 
 use crate::actors::Kernel;
-use crate::controller::diff::{Action, Subsystem};
+use crate::controller::diff::{diff, Action, Subsystem};
 use crate::net::authority::MutationAuthority;
 use crate::net::plan::PolicyPlan;
 use crate::verify::convert;
@@ -158,23 +158,32 @@ impl Executor {
     /// Carry out a round in subsystem order.
     ///
     /// A failure stops that subsystem's remaining actions — they are usually dependent on the
-    /// one that failed — but later subsystems still get their turn. The ordering itself is the
-    /// fail-closed guarantee: the firewall goes in before anything can forward, and the device
-    /// comes last.
+    /// one that failed. A *firewall* failure stops everything: the ordering exists because
+    /// nothing downstream is safe without it, so carrying on to create `wg0` after failing to
+    /// install the kill-switch would be doing the one thing the ordering was for.
+    ///
+    /// Before the client-facing device is created, the firewall is observed again and checked
+    /// against [`crate::net::firewall::effective_protection`]. Ordering alone does not prove
+    /// protection: the firewall action can report success having installed a table that is
+    /// missing the kill-switch chain, or one left over from an earlier policy. The device is
+    /// what makes client ingress possible, so that is where the check belongs.
     pub(crate) async fn run<K: Kernel>(
         &self,
         kernel: &K,
         round: &Round,
+        pass: u64,
         generation: u64,
         plan: &PolicyPlan,
     ) -> Result<Outcome> {
         let mut out = Outcome::default();
         let mut blocked: Option<(Subsystem, ActionId)> = None;
+        // Taken at most once, and only if this round is going to create the device.
+        let mut checkpointed = false;
 
         for planned in &round.actions {
             let subsystem = planned.action.subsystem();
             if let Some((failed_subsystem, because)) = blocked {
-                if failed_subsystem == subsystem {
+                if failed_subsystem == subsystem || failed_subsystem == Subsystem::Firewall {
                     self.sink.emit(
                         Origin::Controller,
                         Some(generation),
@@ -194,8 +203,23 @@ impl Executor {
                 Event::ActionStarted(ActionStarted { action_id: planned.id, attempt: 1 }),
             )?;
 
-            let ctx = ActionCtx::new(planned.id, planned.actor, self.sink.clone());
-            match kernel.perform(&ctx, &planned.action, plan).await {
+            // The gate. Only for the write that makes client ingress possible, and only once.
+            let refused = if matches!(planned.action, Action::RestoreDevice) && !checkpointed {
+                checkpointed = true;
+                self.checkpoint(kernel, round.decision, pass, generation, plan).await?
+            } else {
+                None
+            };
+
+            let result = match refused {
+                Some(why) => Err(anyhow::anyhow!(
+                    "refused to create {}: the firewall does not protect the client path — {why}",
+                    plan.device.iface
+                )),
+                None => kernel.perform(&ctx_for(planned, &self.sink), &planned.action, plan).await,
+            };
+
+            match result {
                 Ok(()) => {
                     self.sink.emit(
                         Origin::Controller,
@@ -226,6 +250,59 @@ impl Executor {
         }
         Ok(out)
     }
+
+    /// Observe the firewall between the actions that build it and the one that opens the door.
+    ///
+    /// Returns `Some(why)` when the client path is not protected. An observation that fails is
+    /// treated as a refusal too: not knowing whether the kill-switch is armed is not a reason to
+    /// proceed as though it were.
+    async fn checkpoint<K: Kernel>(
+        &self,
+        kernel: &K,
+        decision: DecisionId,
+        pass: u64,
+        generation: u64,
+        plan: &PolicyPlan,
+    ) -> Result<Option<String>> {
+        let state = match kernel.observe(plan, SnapshotPurpose::Standalone).await {
+            Ok(state) => state,
+            Err(e) => return Ok(Some(format!("it could not be observed: {e}"))),
+        };
+
+        // On the record, with the drift the controller itself read from it, so the evidence
+        // shows what the gate was looking at rather than only what it concluded.
+        let now_ns = self.sink.elapsed_ns();
+        let taken_ns = now_ns.saturating_sub(state.taken_at.elapsed().as_nanos() as u64);
+        let id = self.sink.snapshot(SnapshotRequest {
+            purpose: SnapshotPurpose::Standalone,
+            pass: Some(pass),
+            caused_by: Some(decision),
+            record: &|| convert::snapshot(&state, taken_ns),
+        })?;
+        let seen = diff(plan, &state);
+        self.sink.emit(
+            Origin::Controller,
+            Some(generation),
+            Event::DriftDetected(DriftDetected {
+                pass: Some(pass),
+                snapshot_id: id,
+                purpose: SnapshotPurpose::Standalone,
+                drift: seen.drift.iter().map(convert::drift).collect(),
+            }),
+        )?;
+        match crate::net::firewall::effective_protection(&state.firewall, &plan.firewall) {
+            Ok(()) => {
+                info!(iface = %plan.device.iface, "firewall verified before creating the device");
+                Ok(None)
+            }
+            Err(why) => Ok(Some(why)),
+        }
+    }
+}
+
+/// The permission an actor needs, minted for one planned action.
+fn ctx_for(planned: &Planned, sink: &Arc<dyn TraceSink>) -> ActionCtx {
+    ActionCtx::new(planned.id, planned.actor, sink.clone())
 }
 
 /// Which actor owns an action.

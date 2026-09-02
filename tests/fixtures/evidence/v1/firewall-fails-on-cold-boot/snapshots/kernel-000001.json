@@ -1,0 +1,1 @@
+{"taken_monotonic_ns":1253313,"firewall":{"state":"missing"},"routing":{"rules":[],"routes":[]},"device":{"state":"missing"},"upstreams":[{"name":"airvpn","present":false,"addrs":[],"peer_public_key":null,"endpoint":null,"handshake_age_secs":null,"tx_bytes":1024,"rx_bytes":2048}],"resolver_listening":true}

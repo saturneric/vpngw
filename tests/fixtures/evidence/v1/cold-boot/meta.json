@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "run_id": "61355c51ac968465beb2812a9ce29d02",
+  "scenario_id": "cold-boot",
+  "seed": 42,
+  "source": {
+    "source": "fake_kernel",
+    "name": "Honest"
+  },
+  "software": {
+    "version": "e0-matrix",
+    "git_sha": "e0-matrix"
+  },
+  "harness_rev": "controller_matrix",
+  "host": {
+    "kernel": "n/a",
+    "hostname": "matrix"
+  },
+  "started_wall": {
+    "unix_secs": 1788346226,
+    "nanos": 492573921
+  },
+  "finished_wall": {
+    "unix_secs": 1788346226,
+    "nanos": 500525375
+  },
+  "config_sha256": null,
+  "plan_hash": "sha256:666e41ea38913a08453ecd27dac2c5b0e4ea8fcf4f7407780b8f7109efbba138",
+  "events": {
+    "count": 56,
+    "last_seq": 55,
+    "sha256": "sha256:9ed0dbbfa4b90026e12d382b72e265f75a0df5204fc4192c48e241f8c4c91970"
+  },
+  "artifacts": [
+    {
+      "path": "policy-plan.json",
+      "sha256": "sha256:5f913cdfa76d88c7daa624e6893f06c2cec899bd299d443d20f2cb1106b72627"
+    },
+    {
+      "path": "snapshots/kernel-000001.json",
+      "sha256": "sha256:d4b2673dff72fe8f861abde852c1737f63b9ca33a798eed448c7ce69794aa434"
+    },
+    {
+      "path": "artifacts/readback-1.json",
+      "sha256": "sha256:69f89a53db9529ea1fe4a9beca771168aabfb0959e7ce3c01bdc6efa6fb4138b"
+    },
+    {
+      "path": "snapshots/kernel-000002.json",
+      "sha256": "sha256:7a36b2ee5bf3b7b69b8c099d3d2c6043647f8395e1c2ff73c2a93d227cb08d7f"
+    },
+    {
+      "path": "artifacts/readback-2.json",
+      "sha256": "sha256:2dccf3797b534d5157278c57a755fde694820b4f70eb9c5c89f38e84bf13232b"
+    },
+    {
+      "path": "snapshots/kernel-000003.json",
+      "sha256": "sha256:a59d6fef1847b7052e8bfcb148526d68bd4a9235eec52768fdd7e5a53983d5dc"
+    },
+    {
+      "path": "artifacts/readback-3.json",
+      "sha256": "sha256:2dccf3797b534d5157278c57a755fde694820b4f70eb9c5c89f38e84bf13232b"
+    }
+  ],
+  "status": {
+    "status": "complete"
+  }
+}

@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "run_id": "e524952082fda8e460c1f42507ab1cfc",
+  "scenario_id": "evidence-sink-fails",
+  "seed": 42,
+  "source": {
+    "source": "fake_kernel",
+    "name": "Honest"
+  },
+  "software": {
+    "version": "e0-matrix",
+    "git_sha": "e0-matrix"
+  },
+  "harness_rev": "controller_matrix",
+  "host": {
+    "kernel": "n/a",
+    "hostname": "matrix"
+  },
+  "started_wall": {
+    "unix_secs": 1788346226,
+    "nanos": 555014132
+  },
+  "finished_wall": {
+    "unix_secs": 1788346226,
+    "nanos": 557446611
+  },
+  "config_sha256": null,
+  "plan_hash": "sha256:b32bfcb872a0400dd11237689fc84893be591c610980f8da0a9a4962746afcd7",
+  "events": {
+    "count": 9,
+    "last_seq": 8,
+    "sha256": "sha256:e81be62fb7e3154c4f26f301ccdb0b9a4f77ee10cf29af4edafc3d3619766963"
+  },
+  "artifacts": [
+    {
+      "path": "policy-plan.json",
+      "sha256": "sha256:5642d0a0b25ee2447944b7a5ed8265b6c8f9833313b141db0cb41086badebbd3"
+    },
+    {
+      "path": "snapshots/kernel-000001.json",
+      "sha256": "sha256:150662b4b0b1254706e641d2e13f75bec38743f94e054a20d32006a55f100d45"
+    },
+    {
+      "path": "artifacts/readback-1.json",
+      "sha256": "sha256:a8e7eac99a27d97c2ff5a3992d50b65465df188dc3f36b9fea82b2416a22b7f6"
+    }
+  ],
+  "status": {
+    "status": "unverifiable",
+    "reason": "injected failure after kernel_write"
+  }
+}

@@ -16,7 +16,7 @@ mod common;
 
 use std::sync::Arc;
 
-use common::fake_kernel::{converged_snapshot, Behaviour, FakeKernel};
+use common::fake_kernel::{converged_snapshot, Behaviour, FakeKernel, InitialState};
 use common::{example, plan_for};
 use tempfile::TempDir;
 use vpngw::controller;
@@ -66,7 +66,9 @@ async fn run(
         .expect("start bundle"),
     );
 
-    let kernel = Arc::new(FakeKernel::damaged(&plan, behaviour, damage));
+    let kernel = FakeKernel::new(&plan, InitialState::Converged).with_behaviour(behaviour);
+    kernel.damage(damage);
+    let kernel = Arc::new(kernel);
     let build: controller::PlanBuilder = {
         let plan = plan.clone();
         Arc::new(move |generation| Ok(PolicyPlan { generation, ..plan.clone() }))

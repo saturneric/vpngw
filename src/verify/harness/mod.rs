@@ -15,6 +15,7 @@
 //! E2's orchestration is in the picture.
 
 pub mod deployment;
+pub mod fake_kernel;
 pub mod faults;
 pub mod intent;
 pub mod observer;

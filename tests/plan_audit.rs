@@ -122,6 +122,68 @@ fn rendered_output_round_trips_to_the_desired_state() {
     }
 }
 
+/// What the renderer produces must satisfy the gate that stands in front of the device.
+///
+/// The executor observes the firewall between installing it and creating `wg0`, and refuses to
+/// create the device unless that observation shows the protection the plan asks for. That gate
+/// is only safe to have if a correctly rendered ruleset passes it: a predicate stricter than the
+/// renderer would refuse every cold boot, on a real kernel, with the daemon unable to start.
+///
+/// This closes that loop without a kernel — render, classify, then ask the gate — which is the
+/// same round trip the test above makes, aimed at the one question the gate decides.
+#[test]
+fn a_freshly_rendered_ruleset_satisfies_the_gate_in_front_of_the_device() {
+    for (name, cfg) in all_configs() {
+        let fw = plan_for(&cfg).firewall;
+        let state = classify(&ruleset_objects(&fw));
+        assert_eq!(
+            vpngw::net::firewall::effective_protection(&state, &fw),
+            Ok(()),
+            "{name}: a correct render must not be refused by the gate that reads it"
+        );
+    }
+}
+
+/// And the gate must not wave through a table that only looks installed.
+///
+/// The pair matters more than either half: a predicate that accepted everything would also pass
+/// the test above. Each of these is a way a firewall can be present and protect nothing.
+#[test]
+fn a_table_missing_its_protection_does_not_satisfy_the_gate() {
+    use vpngw::controller::state::FirewallState;
+    use vpngw::net::firewall::effective_protection;
+
+    let fw = plan_for(&example()).firewall;
+    assert!(fw.killswitch, "the example config is the fail-closed one");
+    let rendered = classify(&ruleset_objects(&fw));
+
+    let damaged = |f: fn(&mut vpngw::controller::state::FirewallPresent)| {
+        let mut p = rendered.present().expect("table present").clone();
+        f(&mut p);
+        FirewallState::Present(Box::new(p))
+    };
+
+    for (what, state) in [
+        ("no table at all", FirewallState::Missing),
+        ("no kill-switch chain", damaged(|p| {
+            p.chains.remove("killswitch");
+        })),
+        ("the chain, with no drop rule in it", damaged(|p| p.killswitch_rule = false)),
+        ("no conntrack mark saving", damaged(|p| p.ct_save = false)),
+        ("no conntrack restore rule", damaged(|p| p.ct_restore_marks = None)),
+        (
+            "marks from some other policy",
+            damaged(|p| p.ct_restore_marks = Some(vec![0xdead_0001])),
+        ),
+        ("steering evaluated the other way round", damaged(|p| p.premark_steering.reverse())),
+    ] {
+        assert!(
+            effective_protection(&state, &fw).is_err(),
+            "the gate accepted a firewall with {what}, which protects nothing"
+        );
+    }
+}
+
 #[test]
 fn a_foreign_object_in_our_table_is_reported_not_ignored() {
     // An operator's own rule inside `inet vpngw` must show up as unknown — that is what makes

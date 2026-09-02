@@ -8,6 +8,7 @@
 #![allow(dead_code)]
 
 pub mod fake_kernel; // each test binary uses a different subset
+pub mod matrix;
 
 use std::path::PathBuf;
 
@@ -82,6 +83,20 @@ pub fn plan_with_peers(cfg: &Config, peers: &[Peer]) -> PolicyPlan {
         1,
     )
     .expect("fixture config must produce a plan")
+}
+
+/// One client device, for the device half of a plan.
+pub fn peer(pubkey: &str, addr: &str) -> Peer {
+    Peer {
+        public_key: pubkey.to_string(),
+        name: pubkey.to_string(),
+        private_key: Some("priv".into()),
+        preshared_key: None,
+        address: addr.to_string(),
+        address6: None,
+        enabled: true,
+        created_at: 0,
+    }
 }
 
 /// A simulator over a config's desired state.

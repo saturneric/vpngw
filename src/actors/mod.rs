@@ -24,6 +24,8 @@ use std::time::Instant;
 use anyhow::Result;
 use async_trait::async_trait;
 
+use vpngw_evidence::schema::SnapshotPurpose;
+
 use crate::controller::diff::Action;
 use crate::controller::executor::ActionCtx;
 use crate::controller::state::KernelSnapshot;
@@ -38,7 +40,18 @@ use crate::net::plan::PolicyPlan;
 #[async_trait]
 pub trait Kernel: Send + Sync + 'static {
     /// Read current state. Must not mutate anything.
-    async fn observe(&self, plan: &PolicyPlan) -> Result<KernelSnapshot>;
+    ///
+    /// `purpose` says which observation within a pass this is. A real kernel ignores it — the
+    /// answer to "what does the machine look like" cannot depend on why you asked, and one that
+    /// did would be unverifiable. It is here because an in-memory kernel used for testing has to
+    /// be able to fail *a particular* observation (the one after acting, say) to reproduce a
+    /// controller bug, and counting calls stopped being a reliable way to identify which is
+    /// which once a pass could take three.
+    async fn observe(
+        &self,
+        plan: &PolicyPlan,
+        purpose: SnapshotPurpose,
+    ) -> Result<KernelSnapshot>;
 
     /// Carry out one action. Should be the smallest safe change that satisfies it.
     ///
@@ -66,7 +79,11 @@ impl RealKernel {
 
 #[async_trait]
 impl Kernel for RealKernel {
-    async fn observe(&self, plan: &PolicyPlan) -> Result<KernelSnapshot> {
+    async fn observe(
+        &self,
+        plan: &PolicyPlan,
+        _purpose: SnapshotPurpose,
+    ) -> Result<KernelSnapshot> {
         Ok(KernelSnapshot {
             taken_at: Instant::now(),
             firewall: firewall::observe(plan).await,

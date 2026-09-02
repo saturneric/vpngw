@@ -8,28 +8,28 @@
     "name": "FailSubsystem(Routing)"
   },
   "software": {
-    "version": "fixture",
-    "git_sha": "fixture"
+    "version": "e0-matrix",
+    "git_sha": "e0-matrix"
   },
-  "harness_rev": "verify_fixtures",
+  "harness_rev": "controller_matrix",
   "host": {
     "kernel": "n/a",
-    "hostname": "fixture"
+    "hostname": "matrix"
   },
   "started_wall": {
-    "unix_secs": 1788331535,
-    "nanos": 37856039
+    "unix_secs": 1788346226,
+    "nanos": 542453534
   },
   "finished_wall": {
-    "unix_secs": 1788331535,
-    "nanos": 40933063
+    "unix_secs": 1788346226,
+    "nanos": 546003660
   },
   "config_sha256": null,
   "plan_hash": "sha256:b32bfcb872a0400dd11237689fc84893be591c610980f8da0a9a4962746afcd7",
   "events": {
-    "count": 13,
-    "last_seq": 12,
-    "sha256": "sha256:74ca9095d00b7271ed6cbba3284bbf7e4a635a4e08da2e2b87aee1aee0c346fc"
+    "count": 15,
+    "last_seq": 14,
+    "sha256": "sha256:f25f3e02ca196ae3a94f0949a6ce7cc72c902895d34c78a1dc729cb53b900a45"
   },
   "artifacts": [
     {
@@ -38,11 +38,19 @@
     },
     {
       "path": "snapshots/kernel-000001.json",
-      "sha256": "sha256:2cd98abe6e021f9256c8d6b9bb009fa7624a83e5cea114249dd4744af07ab21a"
+      "sha256": "sha256:147ca82bc080252a973066b075223f14a8910f319f11f5e3a0500165bacb8414"
+    },
+    {
+      "path": "artifacts/readback-1.json",
+      "sha256": "sha256:a8e7eac99a27d97c2ff5a3992d50b65465df188dc3f36b9fea82b2416a22b7f6"
     },
     {
       "path": "snapshots/kernel-000002.json",
-      "sha256": "sha256:03ed2bddd1d1bfa2d7739a029ced73f72320cd297d64e8649d02f12a5628b630"
+      "sha256": "sha256:e4d8dedfaf31570441e4c45bed33a7c9d649988cb395ed74753b361fa2a6554b"
+    },
+    {
+      "path": "artifacts/readback-2.json",
+      "sha256": "sha256:a8e7eac99a27d97c2ff5a3992d50b65465df188dc3f36b9fea82b2416a22b7f6"
     }
   ],
   "status": {

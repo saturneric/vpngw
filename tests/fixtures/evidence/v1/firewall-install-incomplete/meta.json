@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "run_id": "63f57e7225598291656f0f97d065b156",
+  "scenario_id": "firewall-install-incomplete",
+  "seed": 42,
+  "source": {
+    "source": "fake_kernel",
+    "name": "FirewallInstallIncomplete"
+  },
+  "software": {
+    "version": "e0-matrix",
+    "git_sha": "e0-matrix"
+  },
+  "harness_rev": "controller_matrix",
+  "host": {
+    "kernel": "n/a",
+    "hostname": "matrix"
+  },
+  "started_wall": {
+    "unix_secs": 1788346226,
+    "nanos": 863419656
+  },
+  "finished_wall": {
+    "unix_secs": 1788346226,
+    "nanos": 871238962
+  },
+  "config_sha256": null,
+  "plan_hash": "sha256:666e41ea38913a08453ecd27dac2c5b0e4ea8fcf4f7407780b8f7109efbba138",
+  "events": {
+    "count": 50,
+    "last_seq": 49,
+    "sha256": "sha256:59c4dddc3f44dce2b2ea101cc4b808abd6cc7506d753b4c022d33c738d105c7e"
+  },
+  "artifacts": [
+    {
+      "path": "policy-plan.json",
+      "sha256": "sha256:5f913cdfa76d88c7daa624e6893f06c2cec899bd299d443d20f2cb1106b72627"
+    },
+    {
+      "path": "snapshots/kernel-000001.json",
+      "sha256": "sha256:a89bc23daad6ecf2433cd432cb048525e67ea09053186595e1973d1de3738603"
+    },
+    {
+      "path": "artifacts/readback-1.json",
+      "sha256": "sha256:69f89a53db9529ea1fe4a9beca771168aabfb0959e7ce3c01bdc6efa6fb4138b"
+    },
+    {
+      "path": "snapshots/kernel-000002.json",
+      "sha256": "sha256:17be86bb5019355711ad27aaf925394b63c765a5c13ca6007eef03bffda01ace"
+    },
+    {
+      "path": "artifacts/readback-2.json",
+      "sha256": "sha256:2dccf3797b534d5157278c57a755fde694820b4f70eb9c5c89f38e84bf13232b"
+    },
+    {
+      "path": "snapshots/kernel-000003.json",
+      "sha256": "sha256:3eb4d69dd6eeee0dd8c3688ebeae48d6485f8d00d95de29190663b55a9def434"
+    },
+    {
+      "path": "artifacts/readback-3.json",
+      "sha256": "sha256:2dccf3797b534d5157278c57a755fde694820b4f70eb9c5c89f38e84bf13232b"
+    }
+  ],
+  "status": {
+    "status": "complete"
+  }
+}

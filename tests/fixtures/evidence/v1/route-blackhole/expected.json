@@ -1,0 +1,9 @@
+{
+  "outcome": "pass",
+  "violated": [],
+  "inconclusive": [],
+  "phase": "converged",
+  "converged": true,
+  "coverage": "control_plane_only",
+  "why": "A default route that discards. The observer must not fill the output interface in from the plan: a blackhole is not the route the plan asked for, and reporting it as one is how it would never be repaired."
+}

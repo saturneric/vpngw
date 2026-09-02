@@ -1,0 +1,9 @@
+{
+  "outcome": "invalid_evidence",
+  "violated": [],
+  "inconclusive": [],
+  "phase": null,
+  "converged": false,
+  "coverage": "control_plane_only",
+  "why": "The kernel changed and the record of it could not be completed. A partially recorded run looks cleaner than a complete one, because the events that would have failed an invariant are the ones that went missing."
+}

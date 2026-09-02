@@ -86,6 +86,9 @@ pub enum Event {
     PeersChanged,
     /// The periodic safety-net tick.
     Periodic,
+    /// Asked for explicitly. Used by scenarios that need one pass to happen at a known point,
+    /// rather than waiting out a timer that would make a test depend on wall time.
+    Manual,
 }
 
 /// Handle used by the rest of the daemon to nudge the controller and read its status.
@@ -113,6 +116,23 @@ impl Handle {
 
     pub fn status(&self) -> ControllerStatus {
         self.status.borrow().clone()
+    }
+
+    /// Run exactly one pass and return the status it published.
+    ///
+    /// For step-driven scenarios: a pass happens because the step said so, at a known point,
+    /// with no sleeping and no dependence on the resync timer. Every pass ends in exactly one
+    /// `publish`, so one status change is one pass — which is what makes this a step rather than
+    /// a poll.
+    pub async fn tick(&self, timeout: Duration) -> Result<ControllerStatus> {
+        let mut rx = self.status.clone();
+        rx.borrow_and_update();
+        self.notify(Event::Manual);
+        match tokio::time::timeout(timeout, rx.changed()).await {
+            Ok(Ok(())) => Ok(rx.borrow().clone()),
+            Ok(Err(_)) => anyhow::bail!("the controller has stopped"),
+            Err(_) => anyhow::bail!("no pass completed within {timeout:?}"),
+        }
     }
 
     /// Remove everything the daemon installed, in the order that never opens a leak: the
@@ -268,6 +288,7 @@ async fn run<K: Kernel>(
             Event::PlanChanged(_) => Trigger::PlanChanged,
             Event::PeersChanged => Trigger::PeersChanged,
             Event::Periodic => Trigger::Periodic,
+            Event::Manual => Trigger::Manual,
         };
         match ev {
             Event::PlanChanged(p) => ctrl.set_plan(*p),
@@ -278,7 +299,7 @@ async fn run<K: Kernel>(
                     Err(e) => warn!(error = %e, "could not rebuild the plan after a peer change"),
                 }
             }
-            Event::Periodic => {}
+            Event::Periodic | Event::Manual => {}
         }
 
         // Coalesce anything that arrived while we were deciding: one pass, not one per event.
@@ -438,7 +459,8 @@ impl<K: Kernel> Ctrl<K> {
             no_action_because,
             &self.plan,
         )?;
-        let outcome = self.executor.run(self.kernel.as_ref(), &round, generation, &self.plan).await?;
+        let outcome =
+            self.executor.run(self.kernel.as_ref(), &round, pass, generation, &self.plan).await?;
 
         // Re-observe so the published status reflects what the actions achieved, not what we
         // hoped they would. This is what makes `observed_generation` a verified claim.
@@ -521,7 +543,7 @@ impl<K: Kernel> Ctrl<K> {
         caused_by: Option<vpngw_evidence::ids::DecisionId>,
     ) -> Result<Option<(KernelSnapshot, SnapshotId)>> {
         let generation = self.plan.generation;
-        match self.kernel.observe(&self.plan).await {
+        match self.kernel.observe(&self.plan, purpose).await {
             Ok(state) => {
                 // One clock for the whole bundle: the sink's.
                 let now_ns = self.trace.elapsed_ns();

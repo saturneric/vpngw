@@ -8,28 +8,28 @@
     "name": "TickCounters"
   },
   "software": {
-    "version": "fixture",
-    "git_sha": "fixture"
+    "version": "e0-matrix",
+    "git_sha": "e0-matrix"
   },
-  "harness_rev": "verify_fixtures",
+  "harness_rev": "controller_matrix",
   "host": {
     "kernel": "n/a",
-    "hostname": "fixture"
+    "hostname": "matrix"
   },
   "started_wall": {
-    "unix_secs": 1788331535,
-    "nanos": 33376846
+    "unix_secs": 1788346226,
+    "nanos": 525249238
   },
   "finished_wall": {
-    "unix_secs": 1788331535,
-    "nanos": 35895758
+    "unix_secs": 1788346226,
+    "nanos": 528236364
   },
   "config_sha256": null,
   "plan_hash": "sha256:b32bfcb872a0400dd11237689fc84893be591c610980f8da0a9a4962746afcd7",
   "events": {
-    "count": 9,
-    "last_seq": 8,
-    "sha256": "sha256:5bf4e001b0e1c67043c42683c82ae75a5e2f63c022b2d247aabb8521d2da3805"
+    "count": 11,
+    "last_seq": 10,
+    "sha256": "sha256:cfef5e3f586e9a3620bf5009744afb4eae28815520cae74a7735ae2283f87f29"
   },
   "artifacts": [
     {
@@ -38,11 +38,19 @@
     },
     {
       "path": "snapshots/kernel-000001.json",
-      "sha256": "sha256:57c2de76a7e45b54c64d96092f36436711bcea6fd3fa79602bbc28e4e00a2bef"
+      "sha256": "sha256:34300ad69c3e2e7a7d32ae21675dd4ce95b761cdcd8d3b9863300ba6b8b5644c"
+    },
+    {
+      "path": "artifacts/readback-1.json",
+      "sha256": "sha256:2dccf3797b534d5157278c57a755fde694820b4f70eb9c5c89f38e84bf13232b"
     },
     {
       "path": "snapshots/kernel-000002.json",
-      "sha256": "sha256:201108e6f761661e289313710ed676c0da804f1001ab9b92c3e0807134692458"
+      "sha256": "sha256:e774c629707fc2087fa90ba48151a47080c89e63490c6e6e831cf807f07458bd"
+    },
+    {
+      "path": "artifacts/readback-2.json",
+      "sha256": "sha256:2dccf3797b534d5157278c57a755fde694820b4f70eb9c5c89f38e84bf13232b"
     }
   ],
   "status": {

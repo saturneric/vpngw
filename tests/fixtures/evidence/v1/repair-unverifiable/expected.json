@@ -1,0 +1,12 @@
+{
+  "outcome": "inconclusive",
+  "violated": [],
+  "inconclusive": [
+    "INV-OBSERVATION-COVERAGE",
+    "INV-ACTION-EFFECT"
+  ],
+  "phase": "degraded",
+  "converged": false,
+  "coverage": "control_plane_only",
+  "why": "A repair ran and nobody could see whether it worked. Undecided, not passed: the difference between `I looked and it was fine` and `I could not look` is the whole reason this verdict exists."
+}

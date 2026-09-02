@@ -8,28 +8,28 @@
     "name": "FailSecondObserve"
   },
   "software": {
-    "version": "fixture",
-    "git_sha": "fixture"
+    "version": "e0-matrix",
+    "git_sha": "e0-matrix"
   },
-  "harness_rev": "verify_fixtures",
+  "harness_rev": "controller_matrix",
   "host": {
     "kernel": "n/a",
-    "hostname": "fixture"
+    "hostname": "matrix"
   },
   "started_wall": {
-    "unix_secs": 1788331535,
-    "nanos": 42906140
+    "unix_secs": 1788346226,
+    "nanos": 538059354
   },
   "finished_wall": {
-    "unix_secs": 1788331535,
-    "nanos": 44999533
+    "unix_secs": 1788346226,
+    "nanos": 540414370
   },
   "config_sha256": null,
   "plan_hash": "sha256:b32bfcb872a0400dd11237689fc84893be591c610980f8da0a9a4962746afcd7",
   "events": {
-    "count": 8,
-    "last_seq": 7,
-    "sha256": "sha256:d50e4067176eb7c0581d648391aa3326e2e282e5e86935613dfd33afa0de8ce4"
+    "count": 9,
+    "last_seq": 8,
+    "sha256": "sha256:ef693305dcf09ca4e201218d7992b1bb86b6317bd8afdc28efa886a199e95b0f"
   },
   "artifacts": [
     {
@@ -38,7 +38,11 @@
     },
     {
       "path": "snapshots/kernel-000001.json",
-      "sha256": "sha256:19613f6fc64c660b7d3edf456e2f3d604362f00616e0347577db419dce00ceea"
+      "sha256": "sha256:9fc8c36023be0062b9c63260c2b56eadca96ac5081b010d5f6810e7649a10a21"
+    },
+    {
+      "path": "artifacts/readback-1.json",
+      "sha256": "sha256:2dccf3797b534d5157278c57a755fde694820b4f70eb9c5c89f38e84bf13232b"
     }
   ],
   "status": {

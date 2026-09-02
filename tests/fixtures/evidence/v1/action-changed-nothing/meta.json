@@ -8,28 +8,28 @@
     "name": "NoopPerform"
   },
   "software": {
-    "version": "fixture",
-    "git_sha": "fixture"
+    "version": "e0-matrix",
+    "git_sha": "e0-matrix"
   },
-  "harness_rev": "verify_fixtures",
+  "harness_rev": "controller_matrix",
   "host": {
     "kernel": "n/a",
-    "hostname": "fixture"
+    "hostname": "matrix"
   },
   "started_wall": {
-    "unix_secs": 1788331535,
-    "nanos": 23655217
+    "unix_secs": 1788346226,
+    "nanos": 514310712
   },
   "finished_wall": {
-    "unix_secs": 1788331535,
-    "nanos": 26711797
+    "unix_secs": 1788346226,
+    "nanos": 517923709
   },
   "config_sha256": null,
   "plan_hash": "sha256:b32bfcb872a0400dd11237689fc84893be591c610980f8da0a9a4962746afcd7",
   "events": {
-    "count": 13,
-    "last_seq": 12,
-    "sha256": "sha256:a861468a4c109832a8249829c7f863042b6622e31e4e773d03b7e29fe670ce4f"
+    "count": 15,
+    "last_seq": 14,
+    "sha256": "sha256:fdd01ff6d2d6a8cb88e109c3af04e09fd4a540dc784722cc78cddb7f78f7643f"
   },
   "artifacts": [
     {
@@ -38,11 +38,19 @@
     },
     {
       "path": "snapshots/kernel-000001.json",
-      "sha256": "sha256:3b2082e0f84b0973cbcdfca6c9cd14f4270ae6121422c5b48c2957bf778b5ad8"
+      "sha256": "sha256:071619c668eaec04d4595fa638cb66121a8f5e8f2b857b197dee1fdf7e742cb5"
+    },
+    {
+      "path": "artifacts/readback-1.json",
+      "sha256": "sha256:a8e7eac99a27d97c2ff5a3992d50b65465df188dc3f36b9fea82b2416a22b7f6"
     },
     {
       "path": "snapshots/kernel-000002.json",
-      "sha256": "sha256:a2dd4d09ceaf3c317fcf8c09509f1fbd8b404be6f5c640c9891834f7a615a814"
+      "sha256": "sha256:c5a81bfd3350cb9cff8906937c788b32e5c9ca5e3104fd83f6e6626f87f46ceb"
+    },
+    {
+      "path": "artifacts/readback-2.json",
+      "sha256": "sha256:a8e7eac99a27d97c2ff5a3992d50b65465df188dc3f36b9fea82b2416a22b7f6"
     }
   ],
   "status": {

@@ -8,28 +8,28 @@
     "name": "Honest"
   },
   "software": {
-    "version": "fixture",
-    "git_sha": "fixture"
+    "version": "e0-matrix",
+    "git_sha": "e0-matrix"
   },
-  "harness_rev": "verify_fixtures",
+  "harness_rev": "controller_matrix",
   "host": {
     "kernel": "n/a",
-    "hostname": "fixture"
+    "hostname": "matrix"
   },
   "started_wall": {
-    "unix_secs": 1788331535,
-    "nanos": 18454560
+    "unix_secs": 1788346226,
+    "nanos": 502788021
   },
   "finished_wall": {
-    "unix_secs": 1788331535,
-    "nanos": 21586584
+    "unix_secs": 1788346226,
+    "nanos": 506353054
   },
   "config_sha256": null,
   "plan_hash": "sha256:b32bfcb872a0400dd11237689fc84893be591c610980f8da0a9a4962746afcd7",
   "events": {
-    "count": 13,
-    "last_seq": 12,
-    "sha256": "sha256:ef4eb6da18a83f9c41bb2875d9fb103f52bf7f19abf0bf08c37f621d79030dac"
+    "count": 15,
+    "last_seq": 14,
+    "sha256": "sha256:719d9cc06638591e99eb54cd8667145c2ce3b840531050efe0ac54eb4a11f04b"
   },
   "artifacts": [
     {
@@ -38,11 +38,19 @@
     },
     {
       "path": "snapshots/kernel-000001.json",
-      "sha256": "sha256:80710350eaaf6540c7284809e114122f072aff8d495128d1cd013f994e4a32df"
+      "sha256": "sha256:f1e6cb8ba9881c4beb50c0f95328b509598a208a806cb5618ac160316e7dafab"
+    },
+    {
+      "path": "artifacts/readback-1.json",
+      "sha256": "sha256:a8e7eac99a27d97c2ff5a3992d50b65465df188dc3f36b9fea82b2416a22b7f6"
     },
     {
       "path": "snapshots/kernel-000002.json",
-      "sha256": "sha256:5d0c0e11ceb32c4e02f4583d464bd00011290a99f8e1a2ba04b85cb29ecb4931"
+      "sha256": "sha256:a0e39e2e8932ff42189f4e1bbf3a413e0d7c2abd77cdbec0a41c816c7cf373f8"
+    },
+    {
+      "path": "artifacts/readback-2.json",
+      "sha256": "sha256:d96b153219ca02e119d6782d2c93cebf8540debcc99a0ebd0c2367a6d81fd56e"
     }
   ],
   "status": {

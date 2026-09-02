@@ -1,0 +1,9 @@
+{
+  "outcome": "pass",
+  "violated": [],
+  "inconclusive": [],
+  "phase": "degraded",
+  "converged": false,
+  "coverage": "control_plane_only",
+  "why": "The firewall could not be installed on a cold boot, so nothing else was attempted and `wg0` was never created. A reconciliation that cannot install the firewall must not proceed; this is what that looks like from the outside."
+}

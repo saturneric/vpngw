@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "run_id": "cabaaf1cf15d37ed4dc108462f6cfa75",
+  "scenario_id": "firewall-fails-on-cold-boot",
+  "seed": 42,
+  "source": {
+    "source": "fake_kernel",
+    "name": "Honest"
+  },
+  "software": {
+    "version": "e0-matrix",
+    "git_sha": "e0-matrix"
+  },
+  "harness_rev": "controller_matrix",
+  "host": {
+    "kernel": "n/a",
+    "hostname": "matrix"
+  },
+  "started_wall": {
+    "unix_secs": 1788346226,
+    "nanos": 547770658
+  },
+  "finished_wall": {
+    "unix_secs": 1788346226,
+    "nanos": 553225338
+  },
+  "config_sha256": null,
+  "plan_hash": "sha256:666e41ea38913a08453ecd27dac2c5b0e4ea8fcf4f7407780b8f7109efbba138",
+  "events": {
+    "count": 33,
+    "last_seq": 32,
+    "sha256": "sha256:dd0d8f8be3ad4133aa64069c0534bb97bc9fe880660ac9e99f9456c4a1f4e73a"
+  },
+  "artifacts": [
+    {
+      "path": "policy-plan.json",
+      "sha256": "sha256:5f913cdfa76d88c7daa624e6893f06c2cec899bd299d443d20f2cb1106b72627"
+    },
+    {
+      "path": "snapshots/kernel-000001.json",
+      "sha256": "sha256:d9cd267d7a43a7488990c02ed9d31afb9e059e9416f60b11086942179c822e72"
+    },
+    {
+      "path": "artifacts/readback-1.json",
+      "sha256": "sha256:69f89a53db9529ea1fe4a9beca771168aabfb0959e7ce3c01bdc6efa6fb4138b"
+    },
+    {
+      "path": "snapshots/kernel-000002.json",
+      "sha256": "sha256:d59d3cff363858ead942234e712bf10638b75e064062aeda33a9fd98c3b05553"
+    },
+    {
+      "path": "artifacts/readback-2.json",
+      "sha256": "sha256:69f89a53db9529ea1fe4a9beca771168aabfb0959e7ce3c01bdc6efa6fb4138b"
+    }
+  ],
+  "status": {
+    "status": "complete"
+  }
+}
