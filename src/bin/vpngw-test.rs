@@ -1,0 +1,274 @@
+//! `vpngw-test` — the verification harness and the offline evidence verifier.
+//!
+//! Separate from the daemon binary so a production build carries no scenario or topology code,
+//! and so verification can run somewhere the gateway never does: `verify` needs a saved bundle
+//! and nothing else — no kernel, no network, no running `vpngw`. That is the point of the whole
+//! design. A verdict that required the system under test to still be up would be a verdict
+//! about a moment nobody can revisit.
+
+use std::net::UdpSocket;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use vpngw_evidence::bundle::BundleLayout;
+use vpngw_evidence::invariants::verify_bundle;
+use vpngw_evidence::reader::LoadedRun;
+use vpngw::verify::harness::faults::Fault;
+use vpngw::verify::harness::runner;
+use vpngw_evidence::report::Outcome;
+
+#[derive(Parser)]
+#[command(name = "vpngw-test", about = "Verification harness and evidence verifier for vpngw")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Verify a saved evidence bundle offline and write its verdict.
+    ///
+    /// Exit codes: 0 pass, 1 fail, 2 unusable evidence, 3 undecided.
+    Verify {
+        /// The bundle directory.
+        bundle: PathBuf,
+        /// Treat an undecided run as a failure. For CI, where "we could not tell" should not
+        /// be quietly filed alongside "we checked and it was fine".
+        #[arg(long)]
+        strict: bool,
+        /// Require the evidence to come from a real kernel.
+        ///
+        /// A pass from a fake kernel proves the controller reasoned correctly; it proves
+        /// nothing about any packet, and a gate that conflated the two would be measuring the
+        /// wrong thing.
+        #[arg(long)]
+        require_real: bool,
+        /// Print the machine-readable verdict instead of the human summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a bundle's summary without re-verifying it.
+    Summarize {
+        bundle: PathBuf,
+    },
+    /// Run the data-plane scenario against real namespaces and record an evidence bundle.
+    ///
+    /// Needs root, `ip` and `nft`. Builds the topology, injects traffic, watches where it goes,
+    /// and tears everything down again.
+    Dataplane {
+        /// Where to write the bundle. Must not already contain a run.
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = "config.example.yaml")]
+        config: PathBuf,
+        #[arg(long, default_value = "e1-dataplane")]
+        scenario: String,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Break the gateway on purpose, to prove an invariant fires.
+        #[arg(long)]
+        fault: Option<String>,
+        /// Apply the fault without recording it, to prove an unexplained change is still caught.
+        #[arg(long)]
+        undeclared: bool,
+    },
+    /// Receive tagged probes and report each on stdout as one JSON line.
+    ///
+    /// Run inside a namespace by the harness; not meant to be invoked by hand.
+    Listen {
+        #[arg(long)]
+        port: u16,
+    },
+    /// Send one tagged probe.
+    Send {
+        /// `ip:port`.
+        #[arg(long)]
+        to: String,
+        /// The flow id this probe belongs to.
+        #[arg(long)]
+        payload: String,
+        /// Source port, so a continuation can reuse a flow's five-tuple.
+        #[arg(long)]
+        sport: Option<u16>,
+    },
+}
+
+/// How a probe carries its identity.
+///
+/// The tag is what ties an observation to a flow. The destination travels with it because a
+/// socket bound to `0.0.0.0` under an AnyIP route is told who sent a datagram but not what it
+/// was addressed to — so this field is the *sender's* statement, kept for diagnosis. The
+/// load-bearing part of an observation is which listener received it, and that is decided by
+/// which namespace the packet reached, not by anything in the payload.
+fn probe_payload(tag: &str, dst: &str, dport: u16) -> String {
+    format!("vpngw-probe {tag} {dst} {dport}")
+}
+
+fn parse_probe(line: &str) -> Option<(String, String, u16)> {
+    let mut parts = line.trim().split(' ');
+    if parts.next()? != "vpngw-probe" {
+        return None;
+    }
+    let tag = parts.next()?.to_string();
+    let dst = parts.next()?.to_string();
+    let dport = parts.next()?.parse().ok()?;
+    Some((tag, dst, dport))
+}
+
+fn main() -> ExitCode {
+    match Cli::parse().command {
+        Command::Verify { bundle, strict, require_real, json } => {
+            let report = verify_bundle(&bundle);
+
+            // The verdict lands next to the evidence it was drawn from, so a CI artifact
+            // carries its own conclusion.
+            if report.invalid_reason.is_none() {
+                let path = BundleLayout::new(&bundle).verdict();
+                match serde_json::to_vec_pretty(&report) {
+                    Ok(bytes) => {
+                        if let Err(e) = std::fs::write(&path, bytes) {
+                            eprintln!("warning: could not write {}: {e}", path.display());
+                        }
+                    }
+                    Err(e) => eprintln!("warning: could not render the verdict: {e}"),
+                }
+            }
+
+            if json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => eprintln!("could not render the verdict: {e}"),
+                }
+            } else {
+                print!("{}", report.human());
+            }
+
+            let mut outcome = report.outcome;
+            if require_real && outcome == Outcome::Pass && !report.source.is_real() {
+                eprintln!(
+                    "\n--require-real: this run's evidence is {}, which cannot speak for \
+                     packet behaviour",
+                    report.source
+                );
+                outcome = Outcome::Fail;
+            }
+            if strict && outcome == Outcome::Inconclusive {
+                eprintln!("\n--strict: an undecided run is not a pass");
+                outcome = Outcome::Fail;
+            }
+            ExitCode::from(outcome.exit_code())
+        }
+
+        Command::Dataplane { out, config, scenario, seed, fault, undeclared } => {
+            let fault = match fault.as_deref().map(Fault::parse) {
+                Some(Some(f)) => Some(f),
+                Some(None) => {
+                    eprintln!("unknown fault");
+                    return ExitCode::from(2);
+                }
+                None => None,
+            };
+            let exe = match std::env::current_exe() {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("cannot find this binary: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            match runner::dataplane(runner::Options {
+                out,
+                config,
+                scenario,
+                seed,
+                fault,
+                undeclared,
+                exe,
+            }) {
+                Ok(dir) => {
+                    println!("{}", dir.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+
+        Command::Listen { port } => {
+            let socket = match UdpSocket::bind(("0.0.0.0", port)) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("bind: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
+                let Ok(text) = std::str::from_utf8(&buf[..n]) else { continue };
+                let Some((tag, dst, dport)) = parse_probe(text) else { continue };
+                let line = serde_json::json!({
+                    "tag": tag,
+                    "src": from.ip().to_string(),
+                    "dst": dst,
+                    "dport": dport,
+                });
+                println!("{line}");
+                // Unbuffered: the harness is waiting on this line, not on the process.
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            }
+        }
+
+        Command::Send { to, payload, sport } => {
+            let Some((host, port)) = to.rsplit_once(':') else {
+                eprintln!("--to must be ip:port");
+                return ExitCode::from(2);
+            };
+            let Ok(port) = port.parse::<u16>() else {
+                eprintln!("--to must be ip:port");
+                return ExitCode::from(2);
+            };
+            let bind = format!("0.0.0.0:{}", sport.unwrap_or(0));
+            let socket = match UdpSocket::bind(&bind) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("bind {bind}: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let body = probe_payload(&payload, host, port);
+            match socket.send_to(body.as_bytes(), (host, port)) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(e) => {
+                    // A destination with no route is a legitimate outcome for a probe that is
+                    // supposed to go nowhere; the observers decide what it means.
+                    eprintln!("send to {to}: {e}");
+                    ExitCode::SUCCESS
+                }
+            }
+        }
+
+        Command::Summarize { bundle } => match LoadedRun::load(&bundle) {
+            Ok(run) => {
+                println!("run:      {}", run.meta.run_id);
+                println!("scenario: {}", run.meta.scenario_id);
+                println!("seed:     {}", run.meta.seed);
+                println!("source:   {}", run.meta.source);
+                println!("software: {} ({})", run.meta.software.version, run.meta.software.git_sha);
+                println!("harness:  {}", run.meta.harness_rev);
+                println!("host:     {} on {}", run.meta.host.kernel, run.meta.host.hostname);
+                println!("events:   {}", run.meta.events.count);
+                println!("plans:    {}", run.plans.len());
+                println!("snapshots:{}", run.snapshots.len());
+                println!("drift:    {} distinct", run.drift.len());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(2)
+            }
+        },
+    }
+}
