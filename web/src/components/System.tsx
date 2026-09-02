@@ -1,4 +1,15 @@
-import { Alert, Badge, Card, Group, SimpleGrid, Stack, Text, Title } from "@mantine/core";
+import {
+  Alert,
+  Badge,
+  Card,
+  Code,
+  Group,
+  SimpleGrid,
+  Stack,
+  Table,
+  Text,
+  Title,
+} from "@mantine/core";
 import {
   useConnections,
   useController,
@@ -7,6 +18,7 @@ import {
   usePeers,
   useStatus,
   useTraffic,
+  usePlan,
   useVersion,
   useWgStats,
 } from "../lib/hooks";
@@ -17,6 +29,22 @@ import { ActorsCard } from "./system/ActorsCard";
 import { EventsCard } from "./system/EventsCard";
 import { EvidenceCard } from "./system/EvidenceCard";
 import { isDisabled } from "../lib/api";
+
+/** Marks are written as hex everywhere else the daemon prints them, so match that. */
+function hex(n?: number): string {
+  return n === undefined ? "—" : `0x${n.toString(16)}`;
+}
+
+function Compiled({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div>
+      <Text size="xs" c="dimmed" tt="uppercase" fw={600}>
+        {label}
+      </Text>
+      {children}
+    </div>
+  );
+}
 
 /** The control-plane view: what the daemon is trying to enforce, what it observes, what its
  *  actors are doing, what happened recently, and whether any of it is being recorded. */
@@ -30,6 +58,7 @@ export function System() {
   const stats = useWgStats();
   const traffic = useTraffic();
   const connections = useConnections();
+  const plan = usePlan();
 
   const running =
     controller.data && !isDisabled(controller.data) ? controller.data : null;
@@ -109,6 +138,97 @@ export function System() {
             loading={version.isLoading}
           />
         </SimpleGrid>
+
+        {/* The compiled half. None of these appear in config.yaml: fwmarks and routing table
+            ids are allocated at runtime and persisted, and the steering order is derived. They
+            are what an operator needs to correlate against `ip rule` and `nft list ruleset`. */}
+        {plan.data?.plan ? (
+          <>
+            <Text size="xs" c="dimmed" tt="uppercase" fw={600} mt="lg" mb={4}>
+              Compiled
+            </Text>
+            <Group gap="lg" wrap="wrap" mb="xs">
+              <Compiled label="Kill switch">
+                <Badge
+                  size="sm"
+                  variant="light"
+                  color={plan.data.plan.firewall?.killswitch ? "teal" : "gray"}
+                >
+                  {plan.data.plan.firewall?.killswitch ? "armed" : "off"}
+                </Badge>
+              </Compiled>
+              <Compiled label="Uplink">
+                <Text size="sm" ff="monospace">
+                  {plan.data.plan.firewall?.uplink ?? "—"}
+                </Text>
+              </Compiled>
+              <Compiled label="Direct mark">
+                <Text size="sm" ff="monospace">
+                  {hex(plan.data.plan.firewall?.direct_mark)}
+                </Text>
+              </Compiled>
+              <Compiled label="Identity">
+                <Text size="sm" ff="monospace">
+                  {plan.data.identity?.replace("sha256:", "").slice(0, 12) ?? "—"}
+                </Text>
+              </Compiled>
+            </Group>
+
+            {(plan.data.plan.upstreams?.length ?? 0) > 0 && (
+              <Table withTableBorder mb="xs">
+                <Table.Thead>
+                  <Table.Tr>
+                    <Table.Th>Upstream</Table.Th>
+                    <Table.Th>Interface</Table.Th>
+                    <Table.Th>fwmark</Table.Th>
+                    <Table.Th>Table</Table.Th>
+                  </Table.Tr>
+                </Table.Thead>
+                <Table.Tbody>
+                  {plan.data.plan.upstreams!.map((u) => (
+                    <Table.Tr key={u.name}>
+                      <Table.Td>{u.name}</Table.Td>
+                      <Table.Td>
+                        <Code>{u.iface}</Code>
+                      </Table.Td>
+                      <Table.Td>
+                        <Code>{hex(u.mark)}</Code>
+                      </Table.Td>
+                      <Table.Td>
+                        <Code>{u.table}</Code>
+                      </Table.Td>
+                    </Table.Tr>
+                  ))}
+                </Table.Tbody>
+              </Table>
+            )}
+
+            {(plan.data.plan.firewall?.steer_order?.length ?? 0) > 0 && (
+              <>
+                <Text size="xs" c="dimmed" tt="uppercase" fw={600} mt="sm" mb={4}>
+                  Steering order
+                </Text>
+                <Group gap={4}>
+                  {plan.data.plan.firewall!.steer_order!.map((set, i) => (
+                    <Badge key={set} size="sm" variant="outline">
+                      {i + 1}. {set}
+                    </Badge>
+                  ))}
+                </Group>
+                {/* Order is the policy here, and it is the reverse of the domain table's. */}
+                <Text size="xs" c="dimmed" mt={4}>
+                  Every containing set fires; the last write decides, which is how a direct
+                  carve-out beats an upstream one.
+                </Text>
+              </>
+            )}
+          </>
+        ) : (
+          <Text size="xs" c="dimmed" mt="md">
+            {plan.data?.detail ??
+              "No compiled plan — fwmarks and routing table ids exist only once the kernel planes run."}
+          </Text>
+        )}
       </Card>
 
       {controller.isError && (

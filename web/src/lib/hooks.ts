@@ -8,6 +8,7 @@ import {
 } from "@tanstack/react-query";
 import { notifications } from "@mantine/notifications";
 import { api, UnauthorizedError } from "./api";
+import type { RulesFilter } from "./api";
 
 /**
  * Retry policy shared by every query: never retry a 401. The token is wrong or missing, so
@@ -27,6 +28,8 @@ export const keys = {
   controllerEvents: ["controllerEvents"] as const,
   evidence: ["evidence"] as const,
   version: ["version"] as const,
+  lookup: ["lookup"] as const,
+  plan: ["plan"] as const,
   peerDns: (pk: string) => ["peerDns", pk] as const,
 };
 
@@ -41,11 +44,35 @@ export const useStatus = () =>
 export const usePeers = () =>
   useQuery({ queryKey: keys.peers, queryFn: api.peers, refetchInterval: 5000 });
 
-// Routing rules are a startup snapshot on the server (the live rule-set refresh swaps the
-// kernel/DNS steering, not this view), so a slow poll is plenty — just enough to pick up a
-// daemon restart with a changed config.
-export const useRules = () =>
-  useQuery({ queryKey: keys.rules, queryFn: api.rules, refetchInterval: 30000 });
+// The compiled rules of one generation, filtered and paged server-side.
+//
+// The merged table can reach hundreds of thousands of matchers once a large rule-set is
+// configured, so the filtering happens on the daemon; shipping the whole thing to a browser on
+// every poll and filtering here is what the old view did, and it is why it had to cap what it
+// rendered and lie about the totals.
+//
+// `keepPreviousData` keeps the table on screen while a keystroke re-queries, instead of
+// flashing a skeleton on every character.
+export const useRules = (filter: RulesFilter) =>
+  useQuery({
+    queryKey: [...keys.rules, filter] as const,
+    queryFn: () => api.rules(filter),
+    placeholderData: (prev) => prev,
+    refetchInterval: 30000,
+    retry,
+  });
+
+/** A destination's route, answered by the daemon's own matchers. Only runs once asked. */
+export const useLookup = (target: { domain?: string; ip?: string }, enabled: boolean) =>
+  useQuery({
+    queryKey: [...keys.lookup, target] as const,
+    queryFn: () => api.lookup(target),
+    enabled,
+    retry,
+  });
+
+export const usePlan = () =>
+  useQuery({ queryKey: keys.plan, queryFn: api.plan, refetchInterval: 30000, retry });
 
 export const useWgStats = () =>
   useQuery({ queryKey: keys.wgStats, queryFn: api.wgStats, refetchInterval: 3000 });

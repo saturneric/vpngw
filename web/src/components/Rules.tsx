@@ -1,205 +1,442 @@
 import { useMemo, useState } from "react";
 import {
-  Accordion,
+  Alert,
   Badge,
+  Button,
   Card,
   Code,
   Group,
-  ScrollArea,
-  SegmentedControl,
-  Skeleton,
+  Pagination,
+  Select,
   Stack,
+  Table,
   Text,
   TextInput,
   Title,
   Tooltip,
 } from "@mantine/core";
-import { IconSearch } from "@tabler/icons-react";
-import { useRules } from "../lib/hooks";
-import type { RoutingRule } from "../lib/api";
+import { useDebouncedValue } from "@mantine/hooks";
+import { IconSearch, IconRoute } from "@tabler/icons-react";
+import { useLookup, useRules } from "../lib/hooks";
+import { originLabel, type Precedence, type RuleEntry } from "../lib/api";
 
-// Matcher lists can run to tens of thousands of entries once `.srs` rule-sets are merged in,
-// so filter over the full array but only ever mount this many rows.
-const RENDER_CAP = 500;
+const PAGE = 50;
 
-/** Egress pill, matching the Activity view: direct (no VPN) reads distinct from a tunnel. */
+/** Egress pill: direct (no VPN) reads distinct from a tunnel. */
 function EgressBadge({ to }: { to: string }) {
-  const direct = to === "direct";
   return (
-    <Badge variant="light" color={direct ? "orange" : "teal"} size="sm">
+    <Badge variant="light" color={to === "direct" ? "orange" : "teal"} size="sm">
       {to}
     </Badge>
   );
 }
 
-type Category = { key: string; label: string; items: string[] };
+const PRECEDENCE_HELP: Record<Precedence, string> = {
+  "last-write-wins":
+    "Packet layer: every set containing the address fires, and the last one to write the mark decides. This is how a direct carve-out beats an upstream one.",
+  "first-match-wins":
+    "Domain layer: the first route that accepts the name decides. Ordered direct first, then each upstream; within each, suffix then keyword then regex.",
+};
 
-function ruleCategories(rule: RoutingRule): Category[] {
-  return [
-    { key: "domains", label: "Domains", items: rule.domains },
-    { key: "cidrs", label: "CIDRs", items: rule.cidrs },
-    { key: "domain_keywords", label: "Keywords", items: rule.domain_keywords },
-    { key: "domain_regexes", label: "Regexes", items: rule.domain_regexes },
-  ].filter((c) => c.items.length > 0);
-}
-
-/** `…/geosite-openai.srs` -> `geosite-openai`. */
-function ruleSetName(url: string): string {
-  return (url.split("/").pop() ?? url).replace(/\.srs$/i, "");
-}
-
-/** The expandable body of one rule: its rule-sets plus a filterable browser over each
- *  matcher category (domains / CIDRs / keywords / regexes). */
-function MatcherBrowser({ rule }: { rule: RoutingRule }) {
-  const categories = ruleCategories(rule);
-  const [active, setActive] = useState(categories[0]?.key ?? "");
-  const [query, setQuery] = useState("");
-
-  const current = categories.find((c) => c.key === active) ?? categories[0];
-
-  const filtered = useMemo(() => {
-    if (!current) return [];
-    const q = query.trim().toLowerCase();
-    return q ? current.items.filter((s) => s.toLowerCase().includes(q)) : current.items;
-  }, [current, query]);
-
-  if (categories.length === 0 && rule.rule_sets.length === 0) {
-    return (
-      <Text c="dimmed" size="sm">
-        This rule has no matchers.
-      </Text>
-    );
-  }
-
+/** The order column, labelled honestly.
+ *
+ *  Not "priority" — the daemon has no global rule priority, and the two layers resolve
+ *  competition in opposite directions. Showing one number without saying which rule applies to
+ *  it would be worse than showing nothing. */
+function OrderCell({ entry }: { entry: RuleEntry }) {
   return (
-    <Stack gap="sm">
-      {rule.rule_sets.length > 0 && (
-        <div>
-          <Text size="xs" c="dimmed" tt="uppercase" fw={600} mb={4}>
-            Rule-sets
-          </Text>
-          <Group gap={6}>
-            {rule.rule_sets.map((rs) => (
-              <Tooltip key={rs.url} label={rs.url} multiline maw={440}>
-                <Badge
-                  variant="outline"
-                  color="grape"
-                  size="sm"
-                  style={{ textTransform: "none" }}
-                >
-                  {ruleSetName(rs.url)} · {rs.refresh_hours}h
-                </Badge>
-              </Tooltip>
-            ))}
-          </Group>
-        </div>
-      )}
-
-      {current && (
-        <>
-          <SegmentedControl
-            size="xs"
-            value={current.key}
-            onChange={(v) => {
-              setActive(v);
-              setQuery("");
-            }}
-            data={categories.map((c) => ({
-              value: c.key,
-              label: `${c.label} (${c.items.length.toLocaleString()})`,
-            }))}
-          />
-          <TextInput
-            size="xs"
-            placeholder={`Filter ${current.label.toLowerCase()}…`}
-            leftSection={<IconSearch size={14} />}
-            value={query}
-            onChange={(e) => setQuery(e.currentTarget.value)}
-          />
-          <ScrollArea.Autosize mah={260} type="auto">
-            {filtered.length === 0 ? (
-              <Text size="sm" c="dimmed">
-                No {current.label.toLowerCase()} match your filter.
-              </Text>
-            ) : (
-              <Group gap={6}>
-                {filtered.slice(0, RENDER_CAP).map((item, i) => (
-                  <Code key={`${item}-${i}`}>{item}</Code>
-                ))}
-              </Group>
-            )}
-          </ScrollArea.Autosize>
-          <Text size="xs" c="dimmed">
-            {filtered.length > RENDER_CAP
-              ? `Showing first ${RENDER_CAP.toLocaleString()} of ${filtered.length.toLocaleString()} — filter to narrow`
-              : `${filtered.length.toLocaleString()} of ${current.items.length.toLocaleString()}`}
-          </Text>
-        </>
-      )}
-    </Stack>
+    <Tooltip label={PRECEDENCE_HELP[entry.precedence]} multiline w={320} withArrow>
+      <Group gap={4} wrap="nowrap">
+        <Text size="xs" ff="monospace">
+          {entry.evaluation_order}
+        </Text>
+        <Text size="xs" c="dimmed">
+          {entry.precedence === "last-write-wins" ? "last wins" : "first wins"}
+        </Text>
+      </Group>
+    </Tooltip>
   );
 }
 
-/** The effective routing table: the default egress and every destination carve-out, with
- *  each rule's matchers (hand-listed plus everything merged from its `.srs` rule-sets). */
-export function Rules() {
-  const { data, isLoading } = useRules();
-  const rules = data?.rules ?? [];
+/** "Why would this destination take this route?" — answered by the production matchers. */
+function LookupPanel() {
+  const [domain, setDomain] = useState("");
+  const [ip, setIp] = useState("");
+  const [asked, setAsked] = useState<{ domain?: string; ip?: string } | null>(null);
+  const { data, isFetching, error } = useLookup(asked ?? {}, asked !== null);
+
+  const ask = () =>
+    setAsked({ domain: domain.trim() || undefined, ip: ip.trim() || undefined });
 
   return (
-    <Card withBorder padding="lg" radius="md">
-      <Group justify="space-between" mb="md">
-        <Title order={2} size="h4">
-          Routing rules
-        </Title>
-        {data && (
-          <Group gap="xs">
-            <Badge variant="light" color="gray" style={{ textTransform: "none" }}>
-              default → {data.default_egress}
-            </Badge>
-            <Badge variant="light" color="gray" style={{ textTransform: "none" }}>
-              uplink {data.uplink}
-            </Badge>
-          </Group>
-        )}
+    <Card withBorder radius="md" padding="md">
+      <Title order={3} size="h5">
+        Where would this go?
+      </Title>
+      <Text size="xs" c="dimmed" mb="sm">
+        Answered with the daemon's own matchers, not a re-implementation. A name and an address
+        are matched by different layers, so supplying both also shows whether they agree — which
+        is the interesting case for DNS-driven steering.
+      </Text>
+      <Group align="flex-end" gap="sm" mb="md">
+        <TextInput
+          label="Domain"
+          placeholder="example.com"
+          value={domain}
+          onChange={(e) => setDomain(e.currentTarget.value)}
+          style={{ flex: 1 }}
+        />
+        <TextInput
+          label="IP address"
+          placeholder="8.8.8.8"
+          value={ip}
+          onChange={(e) => setIp(e.currentTarget.value)}
+          style={{ flex: 1 }}
+        />
+        <Button
+          leftSection={<IconRoute size={16} />}
+          onClick={ask}
+          disabled={!domain.trim() && !ip.trim()}
+          loading={isFetching}
+        >
+          Look up
+        </Button>
       </Group>
 
-      {isLoading ? (
-        <Skeleton height={160} />
-      ) : rules.length === 0 ? (
-        <Text c="dimmed" ta="center" py="xl">
-          No carve-outs configured — all traffic takes the default egress.
-        </Text>
-      ) : (
-        <Accordion multiple variant="separated">
-          {rules.map((rule, i) => {
-            const matchers =
-              rule.cidrs.length +
-              rule.domains.length +
-              rule.domain_keywords.length +
-              rule.domain_regexes.length;
-            return (
-              <Accordion.Item key={i} value={`rule-${i}`}>
-                <Accordion.Control>
-                  <Group gap="sm" wrap="nowrap">
-                    <EgressBadge to={rule.to} />
-                    <Text size="sm" c="dimmed">
-                      {matchers.toLocaleString()} matcher{matchers === 1 ? "" : "s"}
-                      {rule.rule_sets.length > 0 &&
-                        ` · ${rule.rule_sets.length} rule-set${
-                          rule.rule_sets.length === 1 ? "" : "s"
-                        }`}
-                    </Text>
-                  </Group>
-                </Accordion.Control>
-                <Accordion.Panel>
-                  <MatcherBrowser rule={rule} />
-                </Accordion.Panel>
-              </Accordion.Item>
-            );
-          })}
-        </Accordion>
+      {error ? (
+        <Alert color="red" variant="light">
+          {(error as Error).message}
+        </Alert>
+      ) : null}
+
+      {data && (
+        <Stack gap="sm">
+          {data.agree === false && (
+            <Alert color="yellow" variant="light" title="The two layers disagree">
+              The name steers to <b>{data.domain?.egress}</b>, but that address is already
+              matched to <b>{data.ip?.egress}</b> at the packet layer. Whichever wrote the mark
+              last is what a real packet follows.
+            </Alert>
+          )}
+          {data.domain && (
+            <div>
+              <Group gap="xs" mb={4}>
+                <Text size="sm" fw={600}>
+                  {data.domain.domain}
+                </Text>
+                <Text size="sm" c="dimmed">
+                  →
+                </Text>
+                <EgressBadge to={data.domain.egress} />
+                <Text size="xs" c="dimmed">
+                  first match wins
+                </Text>
+              </Group>
+              {data.domain.matches.length === 0 ? (
+                <Text size="xs" c="dimmed">
+                  No route matches; takes the default egress.
+                </Text>
+              ) : (
+                <Table withTableBorder>
+                  <Table.Thead>
+                    <Table.Tr>
+                      <Table.Th>Order</Table.Th>
+                      <Table.Th>Kind</Table.Th>
+                      <Table.Th>Matcher</Table.Th>
+                      <Table.Th>Egress</Table.Th>
+                    </Table.Tr>
+                  </Table.Thead>
+                  <Table.Tbody>
+                    {data.domain.matches.map((m) => (
+                      <Table.Tr key={`${m.evaluation_order}-${m.match}`}>
+                        <Table.Td>
+                          <Text size="xs" ff="monospace">
+                            {m.evaluation_order}
+                          </Text>
+                        </Table.Td>
+                        <Table.Td>
+                          <Text size="xs">{m.kind}</Text>
+                        </Table.Td>
+                        <Table.Td>
+                          <Code>{m.match}</Code>
+                        </Table.Td>
+                        <Table.Td>
+                          <Group gap={6}>
+                            <EgressBadge to={m.egress} />
+                            {m.winner && (
+                              <Badge size="xs" variant="filled">
+                                winner
+                              </Badge>
+                            )}
+                          </Group>
+                        </Table.Td>
+                      </Table.Tr>
+                    ))}
+                  </Table.Tbody>
+                </Table>
+              )}
+            </div>
+          )}
+
+          {data.ip && (
+            <div>
+              <Group gap="xs" mb={4}>
+                <Text size="sm" fw={600}>
+                  {data.ip.ip}
+                </Text>
+                <Text size="sm" c="dimmed">
+                  →
+                </Text>
+                <EgressBadge to={data.ip.egress} />
+                <Text size="xs" c="dimmed">
+                  last write wins · mark {data.ip.mark.toString(16)} · table {data.ip.table}
+                  {data.ip.oif ? ` · out ${data.ip.oif}` : ""}
+                </Text>
+              </Group>
+              {data.ip.matches.length === 0 ? (
+                <Text size="xs" c="dimmed">
+                  In no steering set; takes the default egress.
+                </Text>
+              ) : (
+                <Table withTableBorder>
+                  <Table.Thead>
+                    <Table.Tr>
+                      <Table.Th>Order</Table.Th>
+                      <Table.Th>Set</Table.Th>
+                      <Table.Th>Prefix</Table.Th>
+                      <Table.Th>Egress</Table.Th>
+                    </Table.Tr>
+                  </Table.Thead>
+                  <Table.Tbody>
+                    {data.ip.matches.map((m, i) => (
+                      <Table.Tr key={m.set + m.prefix}>
+                        <Table.Td>
+                          <Text size="xs" ff="monospace">
+                            {m.order}
+                          </Text>
+                        </Table.Td>
+                        <Table.Td>
+                          <Group gap={4}>
+                            <Code>{m.set}</Code>
+                            {m.dynamic && (
+                              <Badge size="xs" variant="outline">
+                                resolver
+                              </Badge>
+                            )}
+                          </Group>
+                        </Table.Td>
+                        <Table.Td>
+                          <Code>{m.prefix}</Code>
+                        </Table.Td>
+                        <Table.Td>
+                          <Group gap={6}>
+                            <EgressBadge to={m.target} />
+                            {/* The last hit wins here, not the first. */}
+                            {i === data.ip!.matches.length - 1 && (
+                              <Badge size="xs" variant="filled">
+                                winner
+                              </Badge>
+                            )}
+                          </Group>
+                        </Table.Td>
+                      </Table.Tr>
+                    ))}
+                  </Table.Tbody>
+                </Table>
+              )}
+            </div>
+          )}
+
+          {!data.domain && !data.ip && (
+            <Text size="sm" c="dimmed">
+              No answer: with <Code>--no-kernel</Code> there is no compiled plan, so the packet
+              layer has nothing to say.
+            </Text>
+          )}
+        </Stack>
       )}
     </Card>
+  );
+}
+
+/** The compiled routing table: what the daemon matches on, where each matcher came from, and
+ *  the order its layer evaluates it in. */
+export function Rules() {
+  const [search, setSearch] = useState("");
+  const [debounced] = useDebouncedValue(search, 250);
+  const [action, setAction] = useState<string | null>(null);
+  const [origin, setOrigin] = useState<string | null>(null);
+  const [kind, setKind] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
+
+  const filter = useMemo(
+    () => ({
+      q: debounced || undefined,
+      action: action ?? undefined,
+      origin: origin ?? undefined,
+      kind: kind ?? undefined,
+      offset: (page - 1) * PAGE,
+      limit: PAGE,
+    }),
+    [debounced, action, origin, kind, page],
+  );
+
+  const { data, isLoading, error } = useRules(filter);
+  const pages = data ? Math.max(1, Math.ceil(data.matched / data.limit)) : 1;
+
+  return (
+    <Stack gap="lg">
+      <LookupPanel />
+
+      <Card withBorder radius="md" padding="md">
+        <Group justify="space-between" mb="xs">
+          <Title order={3} size="h5">
+            Compiled rules
+          </Title>
+          {data && (
+            <Group gap="xs">
+              <Badge variant="light" size="sm">
+                generation {data.generation}
+              </Badge>
+              {/* The dynamic half moves on every DNS answer, so it carries its own counter — a
+                  reader can see which of the two changed between requests. */}
+              <Tooltip label="Resolver-learned steering changes independently of the plan generation.">
+                <Badge variant="outline" size="sm">
+                  steer rev {data.dynamic_revision}
+                </Badge>
+              </Tooltip>
+            </Group>
+          )}
+        </Group>
+        <Text size="xs" c="dimmed" mb="md">
+          Everything below comes from one snapshot of a single generation, so a rule-set refresh
+          landing mid-request cannot mix one generation's matchers with another's plan. Default
+          egress <b>{data?.default_egress ?? "—"}</b>
+          {data?.uplink ? ` · uplink ${data.uplink}` : ""}.
+        </Text>
+
+        <Group gap="sm" mb="md" align="flex-end">
+          <TextInput
+            placeholder="Filter matchers…"
+            leftSection={<IconSearch size={16} />}
+            value={search}
+            onChange={(e) => {
+              setSearch(e.currentTarget.value);
+              setPage(1);
+            }}
+            style={{ flex: 1 }}
+          />
+          <Select
+            placeholder="Any egress"
+            clearable
+            data={data?.actions ?? []}
+            value={action}
+            onChange={(v) => {
+              setAction(v);
+              setPage(1);
+            }}
+            w={150}
+          />
+          <Select
+            placeholder="Any origin"
+            clearable
+            data={data?.origins ?? []}
+            value={origin}
+            onChange={(v) => {
+              setOrigin(v);
+              setPage(1);
+            }}
+            w={170}
+          />
+          <Select
+            placeholder="Any kind"
+            clearable
+            data={["domain", "keyword", "regex", "cidr"]}
+            value={kind}
+            onChange={(v) => {
+              setKind(v);
+              setPage(1);
+            }}
+            w={140}
+          />
+        </Group>
+
+        {error ? (
+          <Alert color="red" variant="light">
+            {(error as Error).message}
+          </Alert>
+        ) : null}
+
+        {data && (
+          <Text size="xs" c="dimmed" mb="xs">
+            {/* The real totals. The previous view rendered a fixed cap and could not say how
+                many a filter actually matched. */}
+            {data.matched.toLocaleString()} matching of {data.total.toLocaleString()} total
+          </Text>
+        )}
+
+        <Table striped highlightOnHover>
+          <Table.Thead>
+            <Table.Tr>
+              <Table.Th>Matcher</Table.Th>
+              <Table.Th>Kind</Table.Th>
+              <Table.Th>Egress</Table.Th>
+              <Table.Th>Origin</Table.Th>
+              <Table.Th>Order</Table.Th>
+            </Table.Tr>
+          </Table.Thead>
+          <Table.Tbody>
+            {(data?.rules ?? []).map((e) => (
+              <Table.Tr key={e.id}>
+                <Table.Td>
+                  <Code>{e.match}</Code>
+                </Table.Td>
+                <Table.Td>
+                  <Text size="xs">{e.kind}</Text>
+                </Table.Td>
+                <Table.Td>
+                  <EgressBadge to={e.action} />
+                </Table.Td>
+                <Table.Td>
+                  <Group gap={4}>
+                    {e.origin.length === 0 ? (
+                      <Text size="xs" c="dimmed">
+                        —
+                      </Text>
+                    ) : (
+                      e.origin.map((o, i) => (
+                        <Badge
+                          key={i}
+                          size="xs"
+                          variant="light"
+                          color={o.source === "config" ? "blue" : "grape"}
+                        >
+                          {originLabel(o)}
+                        </Badge>
+                      ))
+                    )}
+                  </Group>
+                </Table.Td>
+                <Table.Td>
+                  <OrderCell entry={e} />
+                </Table.Td>
+              </Table.Tr>
+            ))}
+          </Table.Tbody>
+        </Table>
+
+        {!isLoading && (data?.rules.length ?? 0) === 0 && (
+          <Text size="sm" c="dimmed" mt="md">
+            Nothing matches those filters.
+          </Text>
+        )}
+
+        {pages > 1 && (
+          <Group justify="center" mt="md">
+            <Pagination value={page} onChange={setPage} total={pages} size="sm" />
+          </Group>
+        )}
+      </Card>
+    </Stack>
   );
 }

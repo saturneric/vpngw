@@ -87,6 +87,105 @@ export interface Traffic {
   devices: DeviceRate[];
 }
 
+// --- compiled rules ----------------------------------------------------------
+
+export type MatcherKind = "domain" | "keyword" | "regex" | "cidr";
+
+/** How the matcher's layer resolves competition.
+ *
+ *  There is no single rule priority in the daemon: destinations are matched by every containing
+ *  nftables set with the *last* write winning, while domains are matched by the *first* accepting
+ *  route. Reporting one invented number would misdescribe both. */
+export type Precedence = "last-write-wins" | "first-match-wins";
+
+export type RuleOrigin =
+  | { source: "config" }
+  | { source: "rule_set"; url: string };
+
+export interface RuleEntry {
+  id: string;
+  rule: number;
+  kind: MatcherKind;
+  match: string;
+  action: string;
+  upstream?: string;
+  origin: RuleOrigin[];
+  /** Position in its layer's evaluation order. Not a priority. */
+  evaluation_order: number;
+  precedence: Precedence;
+  dynamic: boolean;
+}
+
+export interface RulesPage {
+  /** The plan generation these were compiled for. */
+  generation: number;
+  /** The resolver overlay's revision, which moves independently of the generation. */
+  dynamic_revision: number;
+  default_egress: string;
+  uplink?: string;
+  total: number;
+  matched: number;
+  offset: number;
+  limit: number;
+  rules: RuleEntry[];
+  origins: string[];
+  actions: string[];
+}
+
+export interface DomainMatch {
+  evaluation_order: number;
+  kind: string;
+  match: string;
+  egress: string;
+  winner: boolean;
+}
+
+export interface SetHit {
+  order: number;
+  set: string;
+  dynamic: boolean;
+  prefix: string;
+  target: string;
+  mark: number;
+}
+
+export interface Lookup {
+  generation: number;
+  domain?: {
+    domain: string;
+    egress: string;
+    precedence: Precedence;
+    matches: DomainMatch[];
+  };
+  ip?: {
+    ip: string;
+    egress: string;
+    precedence: Precedence;
+    mark: number;
+    table: number;
+    oif?: string;
+    matches: SetHit[];
+  };
+  /** Only set when both a domain and an IP were supplied — with one there is nothing to compare. */
+  agree?: boolean;
+  note: string;
+}
+
+export interface RulesFilter {
+  q?: string;
+  action?: string;
+  origin?: string;
+  kind?: string;
+  offset?: number;
+  limit?: number;
+}
+
+/** A label for where a matcher came from: the rule-set's file name, or `config`. */
+export function originLabel(o: RuleOrigin): string {
+  if (o.source === "config") return "config";
+  return (o.url.split("/").pop() ?? o.url).replace(/\.srs$/i, "");
+}
+
 /** An external sing-box `.srs` rule-set pulled into a routing rule. */
 export interface RuleSetRef {
   url: string;
@@ -234,6 +333,31 @@ export interface Version {
   git_sha: string;
 }
 
+/** The compiled desired state. Serialized from a record that has nowhere to put a private key —
+ *  the fields worth reading are the ones that do not appear in config.yaml at all. */
+export interface PlanView {
+  generation: number;
+  detail?: string;
+  identity?: string;
+  plan?: {
+    firewall?: {
+      wg?: string;
+      uplink?: string;
+      direct_mark?: number;
+      killswitch?: boolean;
+      known_marks?: number[];
+      steer_order?: string[];
+      sets?: { name: string; family: string; target: string; mark: number }[];
+    };
+    routing?: {
+      rules?: { table: number; priority: number }[];
+      routes?: { table: number; oif: string; family: string }[];
+    };
+    upstreams?: { name: string; iface: string; mark: number; table: number }[];
+    device?: { iface: string; listen_port: number };
+  };
+}
+
 /**
  * The API bearer token, kept in localStorage.
  *
@@ -302,7 +426,20 @@ export const api = {
     req<{ events: ControllerEvent[] }>("/api/controller/events"),
   evidence: () => req<EvidenceStatus>("/api/evidence"),
   version: () => req<Version>("/api/version"),
-  rules: () => req<Rules>("/api/rules"),
+  rules: (f: RulesFilter = {}) => {
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries(f)) {
+      if (v !== undefined && v !== "") p.set(k, String(v));
+    }
+    const qs = p.toString();
+    return req<RulesPage>(`/api/rules${qs ? `?${qs}` : ""}`);
+  },
+  lookup: (target: { dst?: string; domain?: string; ip?: string }) => {
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries(target)) if (v) p.set(k, v);
+    return req<Lookup>(`/api/rules/lookup?${p.toString()}`);
+  },
+  plan: () => req<PlanView>("/api/plan"),
   peers: () => req<Peer[]>("/api/peers"),
   wgStats: () => req<PeerStat[]>("/api/wg/stats"),
   connections: () => req<Connection[]>("/api/connections"),
