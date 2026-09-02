@@ -18,6 +18,7 @@ yarn-error.log*
 # --- Local config & secrets ---
 # Only config.example.yaml is tracked; real configs hold WireGuard private keys
 # and upstream (AirVPN) credentials.
+/config/
 /config.yaml
 /config.*.yaml
 !/config.example.yaml
