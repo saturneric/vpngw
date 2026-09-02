@@ -222,6 +222,86 @@ Coverage:           control plane only (no packet observed)
 Evidence source:    real kernel 6.18.40 (netns vpngw-e2e-gw)
 ```
 
+### Changing the configuration without a restart
+
+The Config tab shows `config.yaml` as the daemon parsed it and lets you edit and apply it. Two
+things about that are worth knowing before you use it.
+
+**Secrets are shown as `<redacted>`, and that placeholder is load-bearing.** Leave it alone and
+the existing key is kept; replace it and the replacement is used. The daemon merges the real key
+material back in at the document level, because a parsed configuration *cannot* serialize its own
+secrets — they redact themselves by construction. A placeholder with nothing behind it, such as a
+newly added upstream, is refused rather than written through as a literal key that would never
+complete a handshake.
+
+**A change is checked before it is written, and the file is the last thing to move.** The
+submission is parsed, validated, its rule-sets merged, and compiled into a plan the controller
+could actually converge on — only then is anything saved. So a configuration that would stop the
+daemon booting is rejected while the running gateway carries on untouched. *Check* runs exactly
+the same path and skips the write.
+
+What happens next depends on what changed. Routing, upstreams and the firewall are desired state:
+the controller is handed a new generation and reconciles onto it, usually in well under a second.
+Domains and keywords steer at the resolver and take effect on the next query without any kernel
+work at all. And `ui.listen`, `dns.port`, `state_dir` and the interface name cannot be adopted by
+a process that is already running — those are saved and reported as needing a restart, rather
+than reported as done.
+
+Editing is off by default: the shipped compose file mounts the config read-only, so the tab
+explains that and refuses to write until you remove `:ro`. Applying rewrites the file in
+normalized form — comments are not preserved — and keeps the previous contents as
+`config.yaml.bak`.
+
+### Reading the rules the daemon actually compiled
+
+The Rules tab shows the *compiled* matcher set, not the YAML: everything a `.srs` rule-set merged
+in, with a badge saying which rule-set (or that it was hand-written), filtered and paged by the
+daemon rather than shipped to the browser — one geosite category is enough to make that
+difference matter.
+
+It also answers the question the table alone cannot: **where would this destination go?** That is
+answered with the daemon's own matchers, because an operator will treat the answer as
+authoritative. Two things about it are worth knowing, and the interface says both out loud:
+
+- A **domain** and an **IP address** are matched by different machinery, in opposite directions.
+  Domains are matched by the first accepting route; addresses by *every* containing nftables set,
+  where the last write wins — which is exactly how a `direct` carve-out beats an upstream one. So
+  there is no single rule "priority", and none is reported; the column is *Order*, and it says
+  which rule applies.
+- Because they are different machinery, they can disagree — a name steered `direct` whose address
+  sits in an upstream's range. Supplying both a domain and an IP asks precisely that, and the
+  answer says whether they agree.
+
+### Recording in production
+
+A container is where evidence is most worth having and least likely to be asked for by hand, so
+`docker compose` sets `VPNGW_EVIDENCE_ROOT` and records by default. That needs two things the
+one-shot `--evidence-dir` flag does not provide, and they shape the whole design:
+
+**It has to survive a restart.** `--evidence-dir` names one exact bundle and refuses to start if
+that directory already holds a run, so with `restart: unless-stopped` the *second* start would
+crash-loop. `--evidence-root` names a parent instead, mints a segment per boot, rotates on size
+or age while the process runs, compresses sealed segments to `.tar.zst` with an identifying
+sidecar, and prunes oldest-first. Every segment is a complete bundle: `vpngw-test verify` takes
+one directly.
+
+**It must not be able to stop the gateway.** The strict writer poisons on its first failed write,
+and the first thing a reconcile pass does is record an observation — so on a full disk it would
+abort every pass *before the firewall phase*, leaving drift unrepaired while the daemon reported
+itself degraded. That is correct when the run exists to produce evidence and wrong when it exists
+to forward packets. The operational recorder logs once, stops recording, and gets out of the way;
+`/api/evidence` says so, and `/api/health` deliberately does not, because restarting a healthy
+gateway over a disk problem would be the same confusion in the other direction.
+
+Sealing a rotated segment needs an outcome that is honest about what happened. `Completed` would
+claim the daemon finished and `Aborted` marks a run inconclusive forever, so v2 of the schema adds
+`Rotated`: the *file* ended, the process did not. And because a segment that lacks its plan
+verifies as **`Fail`** rather than merely inconclusive — accusing the daemon of unsafe behaviour
+it never committed — each successor re-records the plan and the last real observation as an
+explicit baseline, marked as a baseline rather than dressed up as a pass that never happened.
+
+To turn it off, set the variable empty: `VPNGW_EVIDENCE_ROOT=`.
+
 A bundle is self-contained — the configuration, the desired policy, every observation of the
 kernel, the decisions and actions, and any traffic that was injected — so a CI failure can be
 diagnosed from the artifact without reproducing it:
