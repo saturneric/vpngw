@@ -29,7 +29,9 @@ run_host() {
   VPNGW_SKIP_WEB_BUILD=1 cargo build --bin vpngw-test
   # `--test-threads=1`: the namespaces and their nftables tables are shared global state, so
   # the cases must not interleave.
-  VPNGW_SKIP_WEB_BUILD=1 cargo test \
+  # `--no-fail-fast`: cargo runs the test binaries alphabetically and stops at the first
+  # failure, which would hide the remaining tiers behind one broken assertion.
+  VPNGW_SKIP_WEB_BUILD=1 cargo test --no-fail-fast \
     --test kernel_routing --test kernel_packets --test e2e_dataplane --test e2e_evidence \
     -- --include-ignored --test-threads=1
 }

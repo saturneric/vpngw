@@ -53,10 +53,12 @@ jobs:
         run: cargo build --tests --bin vpngw-test
 
       # `--test-threads=1`: the namespaces and their nftables tables are global state.
+      # `--no-fail-fast`: cargo stops at the first failing binary, which would hide the other
+      # tiers behind one broken assertion.
       - name: Kernel conformance
         run: |
           sudo -E env "PATH=$PATH" "VPNGW_SKIP_WEB_BUILD=1" \
-            cargo test --test kernel_routing --test kernel_packets \
+            cargo test --no-fail-fast --test kernel_routing --test kernel_packets \
             --test e2e_dataplane --test e2e_evidence \
             -- --include-ignored --test-threads=1
 
