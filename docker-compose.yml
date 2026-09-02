@@ -29,6 +29,22 @@ services:
       # "nftables ruleset applied", "policy routing installed", "upstream tunnel up" and the
       # API token line — so a healthy boot produced no output at all.
       VPNGW_LOG: ${VPNGW_LOG:-info}
+      # Verification recording, on by default.
+      #
+      # A *root*, not a bundle directory: each boot mints its own segment underneath, and the
+      # recorder rotates while the process runs. `--evidence-dir` would be wrong here — it names
+      # one exact bundle and refuses to start if it already holds a run, so with
+      # `restart: unless-stopped` the second start would crash-loop forever.
+      #
+      # `${VAR-default}` rather than `${VAR:-default}`: the colon form substitutes the default
+      # for an empty value as well as an unset one, which would make "off" unexpressible from
+      # the host. Set VPNGW_EVIDENCE_ROOT= (empty) to disable recording.
+      #
+      # Lands under the existing vpngw-state volume; no new mount. Bounded by the segment and
+      # retention limits below — a retention target, not a filesystem quota.
+      VPNGW_EVIDENCE_ROOT: ${VPNGW_EVIDENCE_ROOT-/var/lib/vpngw/evidence}
+      VPNGW_EVIDENCE_MAX_TOTAL_BYTES: ${VPNGW_EVIDENCE_MAX_TOTAL_BYTES:-2147483648}
+      VPNGW_EVIDENCE_SEGMENT_BYTES: ${VPNGW_EVIDENCE_SEGMENT_BYTES:-134217728}
     # Docker mounts /proc/sys read-only even with NET_ADMIN, so the daemon can't set its own
     # forwarding/rp_filter knobs — without these the gateway forwards nothing. Docker sets
     # them at container init: all are namespaced net.* sysctls, so
