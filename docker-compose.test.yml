@@ -40,9 +40,9 @@ services:
       && ./scripts/check-tiers.sh --clean
       && cargo test --offline --no-fail-fast
       --test kernel_routing --test kernel_packets
-      --test e2e_dataplane --test e2e_evidence --test e2e_lifecycle --test e3_scenarios_real
+      --test e2e_dataplane --test e2e_evidence --test e2e_lifecycle --test e3_scenarios_real --test e3_concurrency
       -- --include-ignored --test-threads=1 --nocapture;
-      ./scripts/check-tiers.sh kernel_routing kernel_packets e2e_dataplane e2e_evidence e2e_lifecycle e2e_scenarios"
+      ./scripts/check-tiers.sh kernel_routing kernel_packets e2e_dataplane e2e_evidence e2e_lifecycle e3_scenarios_real e3_concurrency"
 
 volumes:
   target-cache:
