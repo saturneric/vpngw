@@ -354,7 +354,21 @@ pub fn expectations(tl: &Timeline) -> Vec<FlowExpectationReport> {
         let (result, detail) = match flow.injected.expect {
             FlowExpectation::Any => (ExpectationResult::Met, String::from("no expectation")),
             FlowExpectation::Delivered => match &disposition {
-                DispositionEvidence::ProvedForwarded(o) if want.as_ref() == Some(o) => {
+                // Identity, not attachment — the same comparison `egress_auth` makes, and for
+                // the same reason. A direct-authorized flow may leave by whichever link `table
+                // main` chose: the public uplink, a LAN bridge, a VLAN, a second WAN. The
+                // configuration cannot predict which, so `expected_observer` returns the
+                // canonical member of the family and the family is what must match.
+                //
+                // Comparing the observers themselves was consistent only while nothing ever
+                // produced a `DirectSystem` observation. The moment a harness watches a
+                // system-routed link, a *correct* LAN delivery grades as "arrived via
+                // direct-system:br-local instead" while `INV-EGRESS-AUTH` — comparing identities
+                // — reports it as perfectly authorized. Two answers about one packet, from one
+                // bundle, and the honest one is the identity.
+                DispositionEvidence::ProvedForwarded(o)
+                    if want.as_ref().map(|w| w.target_class()) == Some(o.target_class()) =>
+                {
                     (ExpectationResult::Met, format!("delivered via {o}"))
                 }
                 DispositionEvidence::ProvedForwarded(o) => {

@@ -1318,6 +1318,52 @@ fn a_direct_flow_seen_on_a_system_routed_link_is_authorized_there() {
     let report = verify_bundle(d.path());
     assert!(!report.violated(InvariantId::EgressAuth), "{}", report.human());
     assert!(!report.violated(InvariantId::NoFailopen), "{}", report.human());
+
+    // And the *expectation* agrees with the invariant. These are two different comparisons over
+    // one bundle and they used to disagree: `egress_auth` compared policy identities while
+    // `expectations` compared the observers themselves, so this delivery was simultaneously
+    // "perfectly authorized" and "arrived via direct-system:br-local instead". Harmless while
+    // nothing produced a `DirectSystem` observation; the moment a harness watched a LAN bridge,
+    // every correct LAN delivery came back unmet.
+    let e = report
+        .expectations
+        .iter()
+        .find(|e| e.flow == flow)
+        .expect("the flow is graded");
+    assert_eq!(
+        e.result,
+        vpngw_evidence::report::ExpectationResult::Met,
+        "a Direct-authorized flow delivered on a system-routed link is delivered: {}",
+        e.detail
+    );
+}
+
+/// ...and a flow that reached the *wrong policy identity* is still unmet.
+///
+/// The other half of the change above, so relaxing the comparison to target classes cannot
+/// quietly relax it to "anything at all".
+#[test]
+fn a_delivery_to_the_wrong_target_is_still_unmet() {
+    let d = dir();
+    let mut b = Build::new(d.path(), "delivered-to-the-wrong-target");
+    converged_pass(&mut b);
+
+    let flow = b.inject(
+        "93.184.216.34",
+        AuthorizedEgress::upstream("airvpn"),
+        FlowExpectation::Delivered,
+    );
+    b.observe_packet(flow, ObserverKind::DirectSystem { link: "br-local".into() }, "93.184.216.34");
+    b.finish(true);
+
+    let report = verify_bundle(d.path());
+    let e = report.expectations.iter().find(|e| e.flow == flow).expect("graded");
+    assert_eq!(
+        e.result,
+        vpngw_evidence::report::ExpectationResult::Unmet,
+        "managed traffic on a LAN bridge is not a delivery: {}",
+        e.detail
+    );
 }
 
 /// Conntrack pins the policy target, not the interface.
