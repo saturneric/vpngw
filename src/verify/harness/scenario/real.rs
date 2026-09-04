@@ -35,7 +35,8 @@ use crate::controller;
 use crate::net::plan::PolicyPlan;
 use crate::net::sim::Simulator;
 use crate::verify::harness::deployment;
-use crate::verify::harness::faults::Fault;
+use crate::verify::harness::lab::{Lab, LabSpec, Template};
+use crate::verify::harness::faults::{self, Fault};
 use crate::verify::harness::intent::PolicyIntent;
 use crate::verify::harness::netns::NetnsGuard;
 use crate::verify::harness::observer::{EgressPath, UdpListenerObserver};
@@ -48,9 +49,9 @@ use crate::verify::harness::topology::{self, Topology, NS_GW};
 /// thing on either backend, without pretending a single enum could implement both.
 fn fault_for(f: &ScenarioFault) -> Option<Fault> {
     Some(match f {
-        ScenarioFault::UpstreamRouteLost => Fault::RemoveUpstreamRoute,
-        ScenarioFault::UpstreamRouteBlackholed => Fault::BlackholeUpstreamRoute,
-        ScenarioFault::UpstreamLinkLost => Fault::RemoveUpstreamLink,
+        ScenarioFault::UpstreamRouteLost(_) => Fault::RemoveUpstreamRoute,
+        ScenarioFault::UpstreamRouteBlackholed(_) => Fault::BlackholeUpstreamRoute,
+        ScenarioFault::UpstreamLinkLost(_) => Fault::RemoveUpstreamLink,
         ScenarioFault::KillswitchUnarmed => Fault::FlushKillswitch,
         ScenarioFault::PolicyRulesLost => Fault::RemovePolicyRules,
         ScenarioFault::KillswitchBypassed => Fault::BypassKillswitch,
@@ -60,6 +61,9 @@ fn fault_for(f: &ScenarioFault) -> Option<Fault> {
         // deployment vocabulary, because only there does the controller own the devices. See
         // `deployment_damage_for`.
         ScenarioFault::DeviceLost | ScenarioFault::PeerLost(_) => return None,
+        // Nor is blinding the observer: `faults::Fault` damages the *gateway*, and this damages
+        // the harness's own ability to watch it. Handled directly in `inject_fault`.
+        ScenarioFault::ObservationLost => return None,
     })
 }
 
@@ -72,9 +76,21 @@ fn deployment_damage_for(f: &ScenarioFault) -> Option<deployment::Damage> {
     Some(match f {
         ScenarioFault::DeviceLost => deployment::Damage::Device,
         ScenarioFault::PeerLost(_) => deployment::Damage::Peer,
-        ScenarioFault::UpstreamLinkLost => deployment::Damage::Upstream,
+        // Deliberately *not* `UpstreamLinkLost`, though `deployment::Damage::Upstream` performs
+        // the same `ip link del`. That one is hardwired to `plan.upstreams[0]`, so a fault aimed
+        // at `target_b` would have deleted `target_a`'s interface — the scenario would then have
+        // observed `target_a` failing and concluded that targets are not isolated. It goes
+        // through `faults::Fault::RemoveUpstreamLink`, which takes a target.
         _ => return None,
     })
+}
+
+/// The scenario's target selection, in the vocabulary `faults::Fault` speaks.
+fn target_for(f: &ScenarioFault) -> faults::Target<'static> {
+    match f.target() {
+        Some(super::steps::FaultTarget::Named(n)) => faults::Target::Named(n),
+        _ => faults::Target::First,
+    }
 }
 
 struct Segment {
@@ -101,6 +117,13 @@ pub struct RealBackend {
     /// a scenario has to wait for the handshake that race lost.
     client_tunnel_ready: bool,
     topo: Topology,
+    /// What the resolver has learned, shared with every controller this backend starts.
+    steer: Arc<crate::dns::steer::SteerRegistry>,
+    /// Held for the scenario's lifetime; torn down when this backend is dropped.
+    ///
+    /// Ordered *after* `_ns` in declaration would be wrong: fields drop in declaration order, so
+    /// the namespace guard must outlive the lab that the guard is standing inside.
+    lab: Option<Lab>,
     segment: Option<Segment>,
     verdicts: Vec<SegmentVerdict>,
     /// Held for the whole scenario. See the module docs: this is what keeps every runtime and
@@ -113,23 +136,32 @@ fn gateway_ip(plan: &PolicyPlan) -> std::net::IpAddr {
 }
 
 impl RealBackend {
-    /// Build the topology, enter the gateway namespace, and open the first segment.
+    /// Build the laboratory, enter the gateway namespace, and open the first segment.
     pub fn start(
         root: &std::path::Path,
         name: &'static str,
         exe: &std::path::Path,
         config: &std::path::Path,
+        template: Template,
     ) -> Result<Self> {
+        // How many targets this configuration declares, before anything is generated for them.
+        // Read from the file rather than assumed, because the key material and the topology both
+        // have to match it exactly: a tunnel keyed with another target's material is
+        // structurally perfect and carries nothing.
+        let declared = crate::config::Config::load(config)
+            .context("loading the lab configuration")?
+            .upstreams
+            .len();
         // Not a bare `Config::load`: the topology needs the configuration wired to it —
-        // freshly generated keys on both ends of the tunnel, and a provider endpoint that is an
-        // address rather than a hostname, because this tier is not testing DNS.
-        let keys = deployment::Keys::generate();
+        // freshly generated keys on both ends of every tunnel, and provider endpoints that are
+        // addresses rather than hostnames, because this tier is not testing DNS.
+        let keys = deployment::Keys::generate_for(declared);
         let cfg = deployment::scenario_config(config, &keys)?;
-        // The *deployment* topology, not the E1 one. A scenario with a controller in it needs
-        // real WireGuard devices: at E1 `wg0` and the tunnels are veth stand-ins, so the very
-        // first reconcile pass reports `DeviceMissing`/`UpstreamMissing` and never converges.
-        // `build_underlay` deliberately leaves exactly those devices absent, because creating
-        // them is the controller's job and watching it do so is half the point.
+        // A *laboratory*, not the E1 topology. A scenario with a controller in it needs real
+        // WireGuard devices: at E1 `wg0` and the tunnels are veth stand-ins, so the very first
+        // reconcile pass reports `DeviceMissing`/`UpstreamMissing` and never converges. The lab
+        // builder deliberately leaves exactly those devices absent, because creating them is the
+        // controller's job and watching it do so is half the point.
         let plan = deployment::build_plan(&cfg, &keys)?;
         let intent = PolicyIntent::from_config(&cfg, vec![gateway_ip(&plan)]);
         let session = format!("e3-{name}");
@@ -147,17 +179,18 @@ impl RealBackend {
         })?;
         writer.record_config(&serde_yaml::to_string(&cfg)?)?;
 
-        deployment::build_underlay(&keys, &plan)?;
+        let lab_spec = LabSpec::from_plan(&plan, template);
+        // Recorded before anything is built: if the build fails, the bundle still says what was
+        // being attempted, and a failure narrative that cannot describe the topology is a
+        // failure nobody can act on. Carries no key material by construction — see
+        // `lab::spec`'s own test.
+        writer.artifact("artifacts/lab.json", &serde_json::to_vec_pretty(&lab_spec)?)?;
+        let lab = Lab::build(lab_spec, &keys, plan.device.listen_port)?;
 
-        // The observation table lives on a topology description, which `build_underlay` does
-        // not return — the same hand-built value `deployment` uses for its own traffic.
-        let topo = Topology {
-            wg: plan.device.iface.clone(),
-            uplink: plan.firewall.uplink.clone(),
-            tunnel: plan.upstreams[0].iface.clone(),
-            dns_port: plan.firewall.dns_port,
-        };
-        let paths = topo.egress_paths(&plan);
+        // One observation path per egress the lab actually has — every tunnel in its own
+        // provider namespace, the physical uplink, and any system-routed link.
+        let topo = Topology::from_lab(lab.spec(), plan.firewall.dns_port);
+        let paths = topo.egress_paths();
         let listeners = UdpListenerObserver::start(exe, &paths)?;
 
         // Only now enter the namespace, and hold it for the rest of the scenario.
@@ -179,7 +212,9 @@ impl RealBackend {
             paths,
             listeners: Some(listeners),
             client_tunnel_ready: false,
+            steer: Arc::new(crate::dns::steer::SteerRegistry::new()),
             topo,
+            lab: Some(lab),
             segment: None,
             verdicts: Vec::new(),
             _ns: ns,
@@ -244,15 +279,42 @@ impl RealBackend {
             let p = plan.clone();
             Arc::new(move |generation| Ok(PolicyPlan { generation, ..p.clone() }))
         };
+        // The *same* registry across restarts, which is what makes the property meaningful:
+        // `firewall::reseed` runs after a `RestoreFirewallTable` and puts the resolver's live
+        // leases back, so "a static refresh does not destroy dynamic state" is a claim about
+        // this object surviving. A fresh registry per controller would make every rebuild look
+        // like a correct loss.
         let kernel = Arc::new(crate::actors::RealKernel::new(
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            Arc::new(crate::dns::steer::SteerRegistry::new()),
+            self.steer.clone(),
         ));
         let handle = rt
             .block_on(controller::start_traced(kernel, plan, build, sink.clone()))
             .context("starting the controller in the gateway namespace")?;
 
         self.segment = Some(Segment { dir, index, writer, sink, rt, handle });
+        Ok(())
+    }
+
+    /// Wait, once per scenario, for the client's tunnel to handshake.
+    ///
+    /// Deliberately here rather than at construction: `wg0` does not exist until the controller
+    /// has made it, so there is nothing to handshake with until a pass has run. Every scenario
+    /// that sends traffic converges first, so this waits in a healthy window rather than during
+    /// an injected fault.
+    fn ensure_client_tunnel(&mut self) -> Result<()> {
+        if self.client_tunnel_ready {
+            return Ok(());
+        }
+        self.client_tunnel_ready =
+            deployment::await_client_tunnel(&self.plan, &self.exe, Duration::from_secs(15))?;
+        if !self.client_tunnel_ready {
+            anyhow::bail!(
+                "the client tunnel never completed a handshake, so no traffic can arrive — \
+                 every flow would be recorded as unobserved and the scenario would report \
+                 Inconclusive for a reason that has nothing to do with the gateway"
+            );
+        }
         Ok(())
     }
 
@@ -277,6 +339,7 @@ impl RealBackend {
         drop(seg.sink);
 
         let report = verify_bundle(&seg.dir);
+        let flows = super::log::grade_flows(&seg.dir, &report);
         self.verdicts.push(SegmentVerdict {
             path: seg.dir,
             segment: seg.index,
@@ -289,6 +352,7 @@ impl RealBackend {
             flows_proved_forwarded: report.statistics.flows_proved_forwarded,
             flows_proved_dropped: report.statistics.flows_proved_dropped,
             flows_not_observed: report.statistics.flows_not_observed,
+            flows,
             unmet: report
                 .expectations
                 .iter()
@@ -308,6 +372,12 @@ impl Backend for RealBackend {
 
     fn supports(&self, step: &Step) -> StepSupport {
         match step {
+            // `ObservationLost` is handled directly in `inject_fault` rather than through either
+            // damage vocabulary, because it damages the harness rather than the gateway — so it
+            // has to be exempted here, or the scenario that needs it declares itself
+            // not-applicable on the one backend that can actually perform it.
+            Step::Fault(ScenarioFault::ObservationLost)
+            | Step::UndeclaredFault(ScenarioFault::ObservationLost) => StepSupport::Yes,
             Step::Fault(f) | Step::UndeclaredFault(f)
                 if fault_for(f).is_none() && deployment_damage_for(f).is_none() =>
             {
@@ -360,26 +430,102 @@ impl Backend for RealBackend {
         Ok(())
     }
 
-    fn learn_dynamic(&mut self, _domain: &'static str, ip: std::net::IpAddr) -> Result<()> {
-        self.intent.learn(ip, EgressTarget::Direct);
-        Ok(())
+    /// A resolver answer arrives, and is published exactly as the resolver would publish it.
+    ///
+    /// Three things move, and they are deliberately three: the *registry* gains a lease, so a
+    /// firewall rebuild can put the element back; the *kernel* gains a set element, written under
+    /// resolver authority; and the *configuration view* learns that this address is now
+    /// authorized for that egress. Only the third decides what a probe is allowed to do — the
+    /// first two are what the gateway does about it, and a scenario that conflated them could
+    /// never catch a steer that was recorded and never applied.
+    fn learn_dynamic(
+        &mut self,
+        domain: &'static str,
+        ip: std::net::IpAddr,
+        to: super::steps::SteerTo,
+    ) -> Result<()> {
+        let target = to.egress();
+        self.steer.record(
+            domain,
+            &target,
+            &[ip],
+            Duration::from_secs(runner::STEER_TTL_SECS),
+        );
+        let sink = self.seg().sink.clone();
+        runner::steer(&sink, &self.plan, &mut self.intent, &self.topo, &target, ip, true)
     }
 
-    fn forget_dynamic(&mut self, ip: std::net::IpAddr) -> Result<()> {
-        self.intent.forget(ip);
-        Ok(())
+    /// The answer is withdrawn from the kernel.
+    ///
+    /// The registry's lease is deliberately *not* revoked: nothing in production removes one
+    /// early, and a re-seed after a firewall rebuild would legitimately restore the element. A
+    /// scenario that wants the address gone for good must not rebuild the firewall afterwards,
+    /// and one that rebuilds is asking a different — and also interesting — question.
+    fn forget_dynamic(
+        &mut self,
+        ip: std::net::IpAddr,
+        to: super::steps::SteerTo,
+    ) -> Result<()> {
+        let target = to.egress();
+        let sink = self.seg().sink.clone();
+        runner::steer(&sink, &self.plan, &mut self.intent, &self.topo, &target, ip, false)
     }
 
     fn steer_direct(&mut self, dst: std::net::IpAddr, on: bool) -> Result<()> {
-        if on {
-            self.intent.learn(dst, EgressTarget::Direct);
-        } else {
-            self.intent.forget(dst);
-        }
-        Ok(())
+        // The same path as `learn_dynamic`, minus the lease: this step names no domain, so there
+        // is nothing to hold a lease *for*. It used to touch only `PolicyIntent`, which meant the
+        // harness believed an address was steered while the kernel had never been told.
+        let sink = self.seg().sink.clone();
+        runner::steer(
+            &sink,
+            &self.plan,
+            &mut self.intent,
+            &self.topo,
+            &EgressTarget::Direct,
+            dst,
+            on,
+        )
     }
 
     fn inject_fault(&mut self, fault: &ScenarioFault, declared: bool) -> Result<()> {
+        // Blinding the observer is the harness damaging itself, so it is neither a
+        // `faults::Fault` nor a `deployment::Damage` — and it is emphatically not a kernel
+        // mutation the controller should have to account for. Removing the observation table
+        // takes the counter pairs with it, so `DropWitness` can no longer argue that a packet
+        // entered the forward hook and did not leave: `entered == left == 0`, no proof, and a
+        // `Dropped` expectation comes back `Inconclusive` exactly as it must.
+        if matches!(fault, ScenarioFault::ObservationLost) {
+            if declared {
+                let sink = self.seg().sink.clone();
+                let id = sink.alloc_fault();
+                let generation = self.generation;
+                let _ = sink.emit(
+                    vpngw_evidence::schema::Origin::TestHarness,
+                    Some(generation),
+                    vpngw_evidence::schema::Event::FaultInjected(
+                        vpngw_evidence::schema::FaultInjected {
+                            fault_id: id,
+                            name: fault.name().to_string(),
+                            detail: format!(
+                                "nft delete table inet {} — the harness's own counters, not the \
+                                 gateway's",
+                                topology::OBSERVE_TABLE
+                            ),
+                            subsystems: fault.subsystems(),
+                            expect: fault.expects(),
+                        },
+                    ),
+                );
+            }
+            // The listeners stay: a packet that still arrives must still be seen, or this would
+            // be "blind the observer" doing double duty as "break the data plane". Only the
+            // *drop proof* is withdrawn.
+            topology::sh(&format!(
+                "ip netns exec {NS_GW} nft delete table inet {} 2>/dev/null || true",
+                topology::OBSERVE_TABLE
+            ))?;
+            return Ok(());
+        }
         // Device-family damage is expressed in the deployment vocabulary; everything else in
         // `faults::Fault`. Two implementations, one operator-level name.
         if let Some(d) = deployment_damage_for(fault) {
@@ -419,22 +565,33 @@ impl Backend for RealBackend {
                     vpngw_evidence::schema::FaultInjected {
                         fault_id: id,
                         name: fault.name().to_string(),
-                        detail: f.detail(&plan),
+                        detail: f.detail(&plan, target_for(fault)),
                         subsystems: fault.subsystems(),
                         expect: fault.expects(),
                     },
                 ),
             );
-            f.apply(&self.plan)
+            f.apply_to(&self.plan, target_for(fault))
         } else {
-            f.apply_undeclared(&self.plan)
+            f.apply_undeclared_to(&self.plan, target_for(fault))
         }
     }
 
-    fn recover_fault(&mut self, _fault: &ScenarioFault) -> Result<()> {
-        // There is no undo. Recovery means "stop suppressing availability and let the next pass
-        // repair it" — and that the repair actually happens is the finding, witnessed by the
-        // readback the next probe's precondition check performs.
+    fn recover_fault(&mut self, fault: &ScenarioFault) -> Result<()> {
+        // Damage to the *gateway* has no undo: recovery means "stop suppressing availability and
+        // let the next pass repair it", and that the repair actually happens is the finding,
+        // witnessed by the readback the next probe's precondition check performs.
+        //
+        // Damage to the *observer* is the exception, and has to be, because the controller will
+        // never repair it — the observation table is the harness's, not the plan's, and a
+        // reconcile pass that rebuilt it would be reaching outside its own ownership. Restoring
+        // it here is what lets a scenario ask the question §17 is really about: does proof come
+        // *back* once you can see again, or has the run been permanently weakened?
+        if matches!(fault, ScenarioFault::ObservationLost) {
+            let sink = self.seg().sink.clone();
+            let harness = crate::net::authority::MutationAuthority::harness(sink);
+            self.topo.install_observers(&harness, &self.paths)?;
+        }
         Ok(())
     }
 
@@ -446,16 +603,6 @@ impl Backend for RealBackend {
         // scenario for the wrong reason, which is only marginally better than passing it for
         // the wrong reason.
         let doc = self.topo.readback()?;
-        let upstream_tables: Vec<u32> = self
-            .plan
-            .routing
-            .routes
-            .iter()
-            .map(|r| r.table)
-            .collect();
-        let upstream_route_present = upstream_tables
-            .iter()
-            .any(|t| doc.routes.iter().any(|r| r.table == *t));
 
         // Devices are read from the kernel directly: they are the controller's own creations,
         // and `ReadbackDoc` describes routing, not links.
@@ -463,6 +610,19 @@ impl Backend for RealBackend {
             crate::verify::harness::topology::sh(&format!("ip -n {NS_GW} link show {iface}"))
                 .is_ok()
         };
+
+        // Per target, not folded into one boolean. `any()` over every table was right with one
+        // tunnel and answers the wrong question with three: it says "some target still has a
+        // route", which is true while the one the scenario just broke has none — so a probe
+        // that claims to exercise a broken `target_b` would pass its precondition check against
+        // `target_a`'s health and then grade a path nobody damaged.
+        let mut target_route_present = BTreeMap::new();
+        let mut target_link_present = BTreeMap::new();
+        for up in &self.plan.upstreams {
+            target_route_present
+                .insert(up.name.clone(), doc.routes.iter().any(|r| r.table == up.table));
+            target_link_present.insert(up.name.clone(), link_present(&up.iface));
+        }
 
         Ok(Readback {
             policy_rules_present: self
@@ -476,14 +636,9 @@ impl Backend for RealBackend {
             ))
             .map(|out| out.contains("drop"))
             .unwrap_or(false),
-            upstream_route_present,
             device_present: link_present(&self.plan.device.iface),
-            upstream_link_present: self
-                .plan
-                .upstreams
-                .first()
-                .map(|u| link_present(&u.iface))
-                .unwrap_or(false),
+            target_route_present,
+            target_link_present,
         })
     }
 
@@ -503,30 +658,13 @@ impl Backend for RealBackend {
             continues: spec.continues,
             pre: None,
         };
-        // Once per scenario, and deliberately here rather than at construction: `wg0` does not
-        // exist until the controller has made it, so there is nothing to handshake with until a
-        // pass has run. Every scenario that probes converges first, so this waits in a healthy
-        // window rather than during an injected fault.
-        if !self.client_tunnel_ready {
-            self.client_tunnel_ready = deployment::await_client_tunnel(
-                &self.plan,
-                &self.exe,
-                Duration::from_secs(15),
-            )?;
-            if !self.client_tunnel_ready {
-                anyhow::bail!(
-                    "the client tunnel never completed a handshake, so no probe can arrive — \
-                     every flow would be recorded as unobserved and the scenario would report \
-                     Inconclusive for a reason that has nothing to do with the gateway"
-                );
-            }
-        }
+        self.ensure_client_tunnel()?;
 
         let sim = Simulator::new(self.plan.clone());
         let mut listeners = self.listeners.take().context("listeners are running")?;
-        let (writer, sink) = {
+        let (writer, sink, segment) = {
             let seg = self.seg();
-            (seg.writer.clone(), seg.sink.clone())
+            (seg.writer.clone(), seg.sink.clone(), seg.index)
         };
         let flow = runner::inject(
             &writer,
@@ -540,6 +678,7 @@ impl Backend for RealBackend {
             unavailable,
             by_label,
             &self.paths,
+            segment,
         );
         self.listeners = Some(listeners);
         let flow = flow?;
@@ -567,6 +706,62 @@ impl Backend for RealBackend {
         })
     }
 
+    fn open_flows(
+        &mut self,
+        spec: &super::steps::FlowsSpec,
+        unavailable: &[EgressTarget],
+        step: usize,
+    ) -> Result<Vec<crate::verify::harness::flows::FlowRecord>> {
+        // The same one-time wait a probe does. `wg0` does not exist until the controller has
+        // made it, so there is nothing for the client to handshake with until a pass has run —
+        // and without the handshake every flow dies in the client's own encryption queue and is
+        // recorded as unobserved, which reads exactly like the kill-switch working.
+        self.ensure_client_tunnel()?;
+
+        let batch: Vec<runner::BatchFlow> = (0..spec.count)
+            .map(|_| runner::BatchFlow {
+                group: spec.group,
+                dst: spec.dst,
+                dport: spec.dport,
+                proto: spec.proto,
+                lifetime: spec.lifetime,
+                expect: spec.expect,
+            })
+            .collect();
+
+        let sim = Simulator::new(self.plan.clone());
+        let mut listeners = self.listeners.take().context("listeners are running")?;
+        let (sink, segment) = {
+            let seg = self.seg();
+            (seg.sink.clone(), seg.index)
+        };
+        let out = runner::inject_batch(
+            &sink,
+            &self.plan,
+            &self.intent,
+            &sim,
+            &mut listeners,
+            &self.exe,
+            &batch,
+            unavailable,
+            &self.paths,
+            step,
+            segment,
+            spec.concurrency,
+        );
+        self.listeners = Some(listeners);
+        out
+    }
+
+    fn record_definition(&mut self, json: &[u8]) -> Result<()> {
+        self.seg().writer.artifact("artifacts/scenario.json", json)?;
+        Ok(())
+    }
+
+    fn lab_spec(&self) -> Option<serde_json::Value> {
+        self.lab.as_ref().and_then(|l| serde_json::to_value(l.spec()).ok())
+    }
+
     fn restart_controller(&mut self, reason: &str) -> Result<()> {
         let previous = self.seal(RunOutcome::Rotated { reason: reason.to_string() })?;
         let next = self.verdicts.len() as u32;
@@ -592,12 +787,14 @@ impl Drop for RealBackend {
         if self.segment.is_some() {
             let _ = self.seal(RunOutcome::Aborted { reason: "scenario dropped".into() });
         }
+        // Listeners first: a process holding a socket in a namespace being deleted is exactly
+        // the residue `lab::residue` reports, and killing them here is what keeps that reading
+        // meaningful.
         self.listeners.take();
-        // Tear down unless the operator asked to keep the namespaces for inspection. A panic
-        // between build and teardown would otherwise leak four namespaces, and the next run's
-        // defensive teardown would destroy the evidence of what failed.
-        if std::env::var_os("VPNGW_KEEP_NAMESPACES").is_none() {
-            Topology::teardown();
-        }
+        // Then the lab, which tears itself down on drop unless `VPNGW_KEEP_NAMESPACES` is set.
+        // Doing it here rather than implicitly makes the ordering visible: a panic between build
+        // and teardown would otherwise leak every namespace, and the next run's defensive
+        // clean-up would destroy the evidence of what failed.
+        self.lab.take();
     }
 }

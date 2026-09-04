@@ -24,7 +24,7 @@ use vpngw_evidence::dataplane::{
     PredictedObservation, Proto,
 };
 use vpngw_evidence::ids::{FlowId, RunId, ScenarioId, Seed};
-use vpngw_evidence::records::{EgressRef, ReadbackDoc, WgReadbackDoc};
+use vpngw_evidence::records::{ReadbackDoc, WgReadbackDoc};
 use vpngw_evidence::schema::{
     BuildInfo, CapabilitySnapshot, DropObserved, DynamicSteerApplied, Event, EvidenceSource,
     FaultInjected, FlowDecision, FlowInjected, FlowTimedOut, HostInfo as Host, Origin,
@@ -33,7 +33,7 @@ use vpngw_evidence::schema::{
 use vpngw_evidence::sink::{SnapshotRequest, TraceSink};
 use vpngw_evidence::writer::{EvidenceWriter, StartOpts};
 
-use super::faults::Fault;
+use super::faults::{self, Fault};
 use super::intent::PolicyIntent;
 use super::observer::{DropWitness, EgressPath, PacketObserver, UdpListenerObserver};
 use super::topology::{
@@ -41,7 +41,7 @@ use super::topology::{
 };
 use crate::config::{Config, EgressTarget};
 use crate::net::authority::MutationAuthority;
-use crate::net::plan::PolicyPlan;
+use crate::net::plan::{Family, PolicyPlan};
 use crate::net::sim::{Flow as SimFlow, Simulator};
 use crate::verify::convert;
 
@@ -193,7 +193,7 @@ fn run_scenario(
                 Event::FaultInjected(FaultInjected {
                     fault_id: id,
                     name: fault.name().to_string(),
-                    detail: fault.detail(plan),
+                    detail: fault.detail(plan, faults::Target::First),
                     subsystems: fault.subsystems(),
                     expect: fault.expects(),
                 }),
@@ -211,7 +211,7 @@ fn run_scenario(
         observe(writer, sink, plan, &topo, "after-fault", None)?;
     }
 
-    let paths = topo.egress_paths(plan);
+    let paths = topo.egress_paths();
     let sim = simulator(plan, opts.fault);
     inject_all(
         &opts.exe,
@@ -254,14 +254,18 @@ fn inject_all(
                 topo.forge_ct_mark(&MutationAuthority::harness(sink.clone()), sport, mark)?;
             }
             match probe.pre {
-                Some(PreStep::SteerDirect) => steer(sink, plan, intent, topo, &probe.dst, true)?,
-                Some(PreStep::UnsteerDirect) => steer(sink, plan, intent, topo, &probe.dst, false)?,
+                Some(step @ (PreStep::SteerDirect | PreStep::UnsteerDirect)) => {
+                    let addr: IpAddr = probe.dst.parse().context("steered destination")?;
+                    let on = step == PreStep::SteerDirect;
+                    steer(sink, plan, intent, topo, &EgressTarget::Direct, addr, on)?;
+                }
                 None => {}
             }
         }
         let id = inject(
             writer, sink, plan, intent, sim, &mut listeners, exe, &probe, unavailable, &by_label,
-            paths,
+            // E1 has no controller and so never rotates: one segment, always zero.
+            paths, 0,
         )?;
         by_label.insert(probe.label, id);
     }
@@ -282,21 +286,37 @@ fn inject_all(
 /// Withdrawing it undoes the first and the third. The `DynamicSteerApplied` event stays on the
 /// record because it happened, and because an established flow's justification for being on the
 /// uplink is the classification it was given at the time.
-fn steer(
+/// How long a steered element lives. Matches `Topology::steer_dynamic`'s own timeout.
+pub(crate) const STEER_TTL_SECS: u64 = 60;
+
+/// Publish, or withdraw, one resolver-learned address for one egress.
+///
+/// Written under **resolver** authority rather than harness authority, and that is the point: a
+/// steered answer is a legitimate kernel write with its own narrow scope — it may add elements to
+/// that egress's own dynamic sets and to nothing else — and `INV-ACTION-SCOPE` grades it as such.
+/// Recording it as a harness write would exempt it from the check that makes it meaningful.
+///
+/// The set is chosen by *target and family together*. Picking the v4 set for a v6 address writes
+/// an element the packet it should match can never hit, and the flow then reads as steered while
+/// behaving as though it never was.
+pub(crate) fn steer(
     sink: &Arc<dyn TraceSink>,
     plan: &PolicyPlan,
     intent: &mut PolicyIntent,
     topo: &Topology,
-    dst: &str,
+    target: &EgressTarget,
+    addr: IpAddr,
     on: bool,
 ) -> Result<()> {
-    let addr: IpAddr = dst.parse().context("steered destination")?;
+    let want = if addr.is_ipv4() { Family::V4 } else { Family::V6 };
     let set = plan
         .firewall
         .sets
         .iter()
-        .find(|s| s.target == EgressTarget::Direct && s.is_dynamic())
-        .context("the plan declares no dynamic direct set to steer into")?;
+        .find(|s| &s.target == target && s.is_dynamic() && s.family == want)
+        .with_context(|| {
+            format!("the plan declares no dynamic {want:?} set for {target:?} to steer into")
+        })?;
     let resolver = MutationAuthority::resolver(set.name.clone(), sink.clone());
     if !on {
         topo.unsteer_dynamic(&resolver, &set.name, addr)?;
@@ -304,15 +324,15 @@ fn steer(
         return Ok(());
     }
     topo.steer_dynamic(&resolver, &set.name, addr)?;
-    intent.learn(addr, EgressTarget::Direct);
+    intent.learn(addr, target.clone());
     sink.emit(
         Origin::Resolver,
         Some(plan.generation),
         Event::DynamicSteerApplied(DynamicSteerApplied {
             set: set.name.clone(),
-            target: EgressRef::Direct,
+            target: convert::egress(target),
             ips: vec![addr],
-            ttl_secs: 60,
+            ttl_secs: STEER_TTL_SECS,
         }),
     )?;
     Ok(())
@@ -341,7 +361,7 @@ pub fn inject_probes(
     // probe here would be an undecided flow in every run rather than a question about routing.
     // Both families are answered at E1, where the topology carries them.
     probes.retain(|p| !p.dst.contains(':'));
-    let paths = topo.egress_paths(plan);
+    let paths = topo.egress_paths();
     inject_all(&exe, plan, intent, sink, writer, &sim, probes, &[], Some(topo), &paths)
 }
 
@@ -443,9 +463,10 @@ pub(crate) fn inject(
     unavailable: &[EgressTarget],
     by_label: &BTreeMap<&'static str, FlowId>,
     paths: &[EgressPath],
+    segment: u32,
 ) -> Result<FlowId> {
     let flow_id: FlowId = sink.alloc_flow();
-    let tag = format!("{flow_id}");
+    let tag = flow_tag(segment, flow_id);
     let dst: IpAddr = probe.dst.parse().context("probe destination")?;
     let proto = Proto::Udp;
     let sport = probe.sport.unwrap_or(40000 + (flow_id.get() as u16));
@@ -556,16 +577,401 @@ pub(crate) fn inject(
                 }),
                 // Nothing arrived and nothing proved a drop. Recorded as exactly that, because
                 // silence is not evidence of a drop.
-                None => Event::FlowTimedOut(FlowTimedOut {
-                    flow_id,
-                    waited_ms: OBSERVE_TIMEOUT.as_millis() as u64,
-                }),
+                None => {
+                    // ...and say what the kernel thinks it would have done with it. An
+                    // unobserved flow is the hardest thing in this suite to diagnose: it is
+                    // equally consistent with the kill-switch working, a missing route, a
+                    // listener in the wrong namespace and a broken tunnel, and the bundle
+                    // records the same `FlowTimedOut` for all four. This costs one `ip route
+                    // get` on a path that has already failed, and turns a re-run into a read.
+                    eprintln!(
+                        "{}",
+                        unobserved_diagnostic(&probe.dst, paths, &before, &after, listeners)
+                    );
+                    Event::FlowTimedOut(FlowTimedOut {
+                        flow_id,
+                        waited_ms: OBSERVE_TIMEOUT.as_millis() as u64,
+                    })
+                }
             };
             sink.emit(Origin::PacketObserver, Some(plan.generation), event)?;
         }
     };
     let _ = writer;
     Ok(flow_id)
+}
+
+/// One flow a batch wants to create.
+///
+/// Distinct from [`Probe`], which describes a single packet a scenario reasons about by name.
+/// A batch member has no label and no continuation: it is one of five hundred, and what makes it
+/// accountable is its flow id, carried in its own payload.
+#[derive(Debug, Clone)]
+pub struct BatchFlow {
+    pub group: crate::verify::harness::flows::FlowGroup,
+    pub dst: IpAddr,
+    pub dport: u16,
+    pub proto: Proto,
+    pub lifetime: crate::verify::harness::flows::Lifetime,
+    pub expect: FlowExpectation,
+}
+
+/// How long to wait after the last send for stragglers to arrive.
+const SETTLE: Duration = Duration::from_millis(1500);
+
+/// How an observation is tied to one flow, uniquely for the whole run.
+///
+/// The segment is in the tag because `FlowId` is allocated by the evidence *writer*, so a
+/// controller restart rotates the segment and the successor's allocator begins again at 1 — while
+/// the listeners, deliberately, keep running across the boundary. Tagged by id alone, a packet
+/// from the successor's `flow-000001` matched the sighting of its predecessor's, and the harness
+/// reported one flow seen on two egress paths: a leak that never happened, in the scenario whose
+/// whole subject is what survives a restart.
+pub(crate) fn flow_tag(segment: u32, flow: FlowId) -> String {
+    format!("s{segment}-{flow}")
+}
+
+/// Inject many flows at once, keeping every one individually accountable.
+///
+/// # Why a batch cannot prove a drop
+///
+/// `DropWitness` proves a drop by reading the kill-switch counters *around one packet*: it
+/// entered the forward hook and did not leave it. That argument does not survive concurrency. A
+/// counter delta of forty across five hundred in-flight flows says forty packets were dropped
+/// and nothing whatever about *which* — and attributing it to the flows that happen to be
+/// unobserved would be inventing per-flow proof from an aggregate, which is the one thing this
+/// harness is not allowed to do.
+///
+/// So a batch records what it can individually attribute and no more: a flow seen by a listener
+/// is a `PacketObserved` naming the path it arrived on, and a flow seen by nobody is a
+/// `FlowTimedOut`. The consequence is deliberate and is enforced at scenario construction — a
+/// batch flow may not expect `Dropped`, because that expectation could only ever come back
+/// `Inconclusive`. Proving a drop needs a single probe, where the counters mean something.
+///
+/// What a batch *can* prove is the safety property, and it is the important one: an unauthorized
+/// egress is a *positive* observation — a flow seen on a path policy did not authorize — and
+/// positive observations are individually attributed by the tag in the payload. Five hundred
+/// flows can therefore establish that not one of them leaked, which is precisely the claim.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inject_batch(
+    sink: &Arc<dyn TraceSink>,
+    plan: &PolicyPlan,
+    intent: &PolicyIntent,
+    sim: &Simulator,
+    listeners: &mut UdpListenerObserver,
+    exe: &Path,
+    batch: &[BatchFlow],
+    unavailable: &[EgressTarget],
+    paths: &[EgressPath],
+    step: usize,
+    segment: u32,
+    concurrency: usize,
+) -> Result<Vec<crate::verify::harness::flows::FlowRecord>> {
+    use crate::verify::harness::flows::{self as fl, FlowRecord, FlowSpec, LoadSpec};
+
+    let mut specs = Vec::with_capacity(batch.len());
+    let mut records = Vec::with_capacity(batch.len());
+
+    for b in batch {
+        let flow_id: FlowId = sink.alloc_flow();
+        let sport = 40000u16.wrapping_add(flow_id.get() as u16);
+        // Authorization is computed here, before a single byte is sent, from the configuration
+        // and the current availability — never from where the packet later turns up. A fault
+        // must not be able to legalize its own leak.
+        let authorized = intent.authorize(b.dst, Some(b.dport), b.proto, unavailable);
+
+        sink.emit(
+            Origin::TestHarness,
+            Some(plan.generation),
+            Event::FlowInjected(FlowInjected {
+                flow_id,
+                src: client_src(b.dst),
+                sport: Some(sport),
+                dst: b.dst,
+                dport: Some(b.dport),
+                proto: b.proto,
+                iif: plan.firewall.wg.clone(),
+                // A batch forges no conntrack marks: forging is a `forge` chain rule matching
+                // one source port, and five hundred of those would be a policy of its own.
+                ct_mark: None,
+                // The flow id, which is also what the payload carries. This is the only thing
+                // that ties an observation back to one flow out of hundreds.
+                payload_tag: flow_tag(segment, flow_id),
+                authorized: authorized.clone(),
+                expect: b.expect,
+                generation: plan.generation,
+            }),
+        )?;
+
+        // The daemon's own prediction, recorded beside the authorization and never mixed into
+        // it: explanatory evidence, and no more.
+        let decision = sim.decide(&SimFlow {
+            iif: plan.firewall.wg.clone(),
+            daddr: b.dst,
+            ct_mark: 0,
+            l4: Some((sim_proto(b.proto), b.dport)),
+        });
+        let predicted = match decision.egress.as_ref() {
+            Some(e) => PredictedObservation::Observed { observer: observer_for(e) },
+            None => PredictedObservation::NotObserved,
+        };
+        sink.emit(
+            Origin::Controller,
+            Some(plan.generation),
+            Event::FlowDecision(FlowDecision {
+                flow_id,
+                decision: convert::flow_decision(&decision),
+                expected: predicted,
+                generation: plan.generation,
+            }),
+        )?;
+
+        specs.push(FlowSpec {
+            id: flow_id,
+            tag: flow_tag(segment, flow_id),
+            group: b.group.0.to_string(),
+            dst: b.dst.to_string(),
+            dport: b.dport,
+            sport,
+            proto: b.proto,
+            family: if b.dst.is_ipv6() { fl::Family::V6 } else { fl::Family::V4 },
+            lifetime: b.lifetime,
+        });
+        records.push(FlowRecord {
+            id: flow_id,
+            // Stamped by the driver, which is the only place that knows how many rotations have
+            // happened. Zero here is a placeholder, never a claim.
+            segment,
+            group: b.group,
+            dst: b.dst.to_string(),
+            dport: b.dport,
+            sport,
+            proto: b.proto,
+            family: if b.dst.is_ipv6() { fl::Family::V6 } else { fl::Family::V4 },
+            created_at_step: step,
+            generation: plan.generation,
+            authorized_class: authorized.expected_observer().map(|o| o.target_class()),
+            authorized,
+            disposition: None,
+        });
+    }
+
+    run_load(exe, &LoadSpec { flows: specs, concurrency })?;
+
+    // One wait for everybody, ending as soon as every flow is accounted for. Polling per flow
+    // would spend `SETTLE` once per flow, and by the end the window the scenario was testing
+    // would be long past.
+    let tags: Vec<String> = records.iter().map(|r| flow_tag(segment, r.id)).collect();
+    listeners.settle_for(&tags, SETTLE);
+
+    // If anything went missing, say what the kernel would have done with it — once for the
+    // batch, not once per flow. A single probe already does this; without it here, a batch of
+    // four hundred unobserved flows produces four hundred identical lines of "not observed" and
+    // no reason.
+    let mut unobserved = 0usize;
+    for r in &mut records {
+        let tag = flow_tag(segment, r.id);
+        // Every path it was seen on, not the first: a flow arriving at two observers took a
+        // route nobody expected *as well as* the one it should have, and reporting only one of
+        // them hides half the finding.
+        let seen = listeners.seen_on(&tag);
+        if seen.len() > 1 {
+            anyhow::bail!(
+                "flow {} was seen on {} different egress paths ({}) — one packet cannot \
+                 legitimately answer to two policy identities, so either the harness is \
+                 misattributing observations or the gateway duplicated the flow",
+                r.id,
+                seen.len(),
+                seen.iter().map(|o| o.to_string()).collect::<Vec<_>>().join(", ")
+            );
+        }
+        match listeners.seen(&tag) {
+            Some((observer, observation)) => {
+                sink.emit(
+                    Origin::PacketObserver,
+                    Some(plan.generation),
+                    Event::PacketObserved(PacketObserved {
+                        flow_id: Some(r.id),
+                        observation,
+                    }),
+                )?;
+                r.disposition =
+                    Some(vpngw_evidence::dataplane::DispositionEvidence::ProvedForwarded(observer));
+            }
+            None => {
+                // Not a drop. See this function's own documentation: under concurrency the
+                // counters cannot say which flow they counted, so the honest record is that
+                // nothing was seen.
+                sink.emit(
+                    Origin::PacketObserver,
+                    Some(plan.generation),
+                    Event::FlowTimedOut(FlowTimedOut {
+                        flow_id: r.id,
+                        waited_ms: SETTLE.as_millis() as u64,
+                    }),
+                )?;
+                r.disposition = Some(vpngw_evidence::dataplane::DispositionEvidence::NotObserved);
+                unobserved += 1;
+            }
+        }
+    }
+    if unobserved > 0 {
+        let dst = batch.first().map(|b| b.dst.to_string()).unwrap_or_default();
+        let now = DropWitness::read(paths);
+        eprintln!(
+            "{} of {} flows in group {} were not observed.\n{}",
+            unobserved,
+            records.len(),
+            batch.first().map(|b| b.group.to_string()).unwrap_or_default(),
+            // One reading, used for both sides: the counters are a snapshot here rather than a
+            // before/after pair, because a batch cannot attribute a delta to a flow anyway.
+            unobserved_diagnostic(&dst, paths, &now, &now, listeners)
+        );
+    }
+    Ok(records)
+}
+
+/// Run one `vpngw-test load` in the client namespace and wait for it to finish.
+///
+/// Waits on the driver's own `done` line rather than on a duration: the point of a burst is that
+/// it overlaps something else, and a sleep long enough to be safe is also long enough for the
+/// overlap to have ended. The timeout is a failure bound and nothing else.
+fn run_load(exe: &Path, spec: &crate::verify::harness::flows::LoadSpec) -> Result<()> {
+    use std::io::{BufRead, BufReader};
+
+    let path = std::env::temp_dir().join(format!("vpngw-lab-load-{}.json", std::process::id()));
+    std::fs::write(&path, serde_json::to_vec(spec)?).context("writing the load spec")?;
+
+    let mut child = std::process::Command::new("ip")
+        .args(["netns", "exec", NS_CLIENT])
+        .arg(exe)
+        .arg("load")
+        .arg("--spec")
+        .arg(&path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("spawning the load driver in the client namespace")?;
+
+    let stdout = child.stdout.take().context("load driver stdout")?;
+    let mut sent = 0u64;
+    let mut errors: Vec<String> = Vec::new();
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+        match v.get("event").and_then(|e| e.as_str()) {
+            Some("sent") => sent += 1,
+            Some("error") => errors.push(line.clone()),
+            Some("done") => break,
+            _ => {}
+        }
+    }
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&path);
+
+    // A flow that could not even be opened is reported, not swallowed. It will read as
+    // unobserved either way, and unobserved is indistinguishable from the kill-switch working —
+    // so the reason has to reach the log or the diagnosis is impossible.
+    if !errors.is_empty() {
+        tracing::warn!(
+            count = errors.len(),
+            first = %errors[0],
+            "some flows in this batch could not be sent"
+        );
+    }
+    tracing::debug!(sent, flows = spec.flows.len(), "load batch finished");
+    Ok(())
+}
+
+/// The simulator's own protocol vocabulary.
+fn sim_proto(p: Proto) -> crate::net::sim::Proto {
+    match p {
+        Proto::Tcp => crate::net::sim::Proto::Tcp,
+        Proto::Udp => crate::net::sim::Proto::Udp,
+        Proto::Icmp => crate::net::sim::Proto::Icmp,
+        Proto::Other { number } => crate::net::sim::Proto::Other(number),
+    }
+}
+
+/// What the gateway would do with a destination nothing was seen for.
+///
+/// Printed rather than recorded: it is a *question about the harness*, not evidence about the
+/// gateway, and the schema has nowhere honest to put it. `FlowTimedOut` deliberately carries
+/// only the fact and the wait — inventing a field for "and here is why we think it vanished"
+/// would put the harness's own theory into the record the verifier reads.
+fn unobserved_diagnostic(
+    dst: &str,
+    paths: &[EgressPath],
+    before: &super::observer::Counters,
+    after: &super::observer::Counters,
+    listeners: &UdpListenerObserver,
+) -> String {
+    let route = topology::sh(&format!("ip -n {NS_GW} route get {dst}"))
+        .unwrap_or_else(|e| format!("<route get failed: {e}>"));
+    let mut s = format!(
+        "probe to {dst} was not observed anywhere.\n  route (unmarked, so this is the \
+         *fallthrough* answer and not where a steered packet goes): {}\n",
+        route.trim().replace('\n', " | ")
+    );
+    for p in paths {
+        let b = before.paths.get(&p.slug).copied().unwrap_or((0, 0));
+        let a = after.paths.get(&p.slug).copied().unwrap_or((0, 0));
+        s.push_str(&format!(
+            "  path {:<10} oif {:<10} ns {:<24} pre {}->{} post {}->{}\n",
+            p.slug, p.oif, p.netns, b.0, a.0, b.1, a.1
+        ));
+    }
+    s.push_str(&format!(
+        "  to_resolver {}->{}\n  A pair whose `pre` did not move means the packet never \
+         reached the forward hook — a routing or neighbour failure, not the kill-switch. A pair \
+         that moved on both halves means it was forwarded and lost afterwards: neighbour \
+         resolution, or the receiving namespace.\n",
+        before.to_resolver, after.to_resolver
+    ));
+    // The two things that can swallow a packet after the forward hook, read from the kernel.
+    let neigh = topology::sh(&format!("ip -n {NS_GW} neigh show"))
+        .unwrap_or_else(|e| format!("<{e}>"));
+    s.push_str(&format!("  gateway neighbours: {}\n", neigh.trim().replace('\n', " | ")));
+    s.push_str(&format!("  listeners: {}\n", listeners.describe()));
+    // Interface counters separate "the gateway sent it" from "the peer received it". The nft
+    // counters above only straddle the *forward hook*: a packet that passed them may still have
+    // died in neighbour resolution or on the wire, and those are different bugs. `ip -s link` is
+    // the only reading that distinguishes them.
+    for p in paths {
+        let tx = link_counters(NS_GW, &p.oif);
+        s.push_str(&format!("  gw {:<10} {}\n", p.oif, tx));
+    }
+    // The two sysctls that make a receiving namespace eat a forwarded packet in silence.
+    // `rp_filter` is the familiar one. `accept_local` is the one that actually bit here: under
+    // AnyIP every address is local, including the sender's, and a packet whose *source* resolves
+    // to a local route is rejected as martian regardless of `rp_filter` unless this is set.
+    for p in paths {
+        let rp = topology::sh(&format!(
+            "ip netns exec {} sysctl -n net.ipv4.conf.all.rp_filter \
+             net.ipv4.conf.all.accept_local 2>/dev/null | tr '\\n' ' '",
+            p.netns
+        ))
+        .unwrap_or_else(|e| format!("<{e}>"));
+        let rx = topology::sh(&format!("ip -n {} -s -o link show", p.netns))
+            .unwrap_or_else(|e| format!("<{e}>"));
+        s.push_str(&format!(
+            "  {} rp_filter/accept_local: {}\n  {} links: {}\n",
+            p.netns,
+            rp.trim(),
+            p.netns,
+            rx.trim().replace('\\', "").split_whitespace().collect::<Vec<_>>().join(" ")
+        ));
+    }
+    s
+}
+
+/// One interface's packet counters, as `ip -s link` reports them.
+fn link_counters(netns: &str, iface: &str) -> String {
+    let out = topology::sh(&format!("ip -n {netns} -s -o link show {iface}"))
+        .unwrap_or_else(|e| format!("<{e}>"));
+    // `-o` folds the record onto one line with the RX block then the TX block, each of which is
+    // `bytes packets errors dropped ...`. Reported verbatim rather than parsed: a parser that
+    // guessed the column layout wrong would be a diagnostic that lies.
+    out.trim().replace('\\', "").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn observer_for(e: &EgressTarget) -> ObserverKind {

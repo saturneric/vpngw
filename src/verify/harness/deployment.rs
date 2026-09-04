@@ -46,22 +46,124 @@ pub const CLIENT_UNDERLAY: &str = "10.99.0.2";
 /// The gateway's address on that same veth.
 pub const GW_UNDERLAY: &str = "10.99.0.1";
 
+/// The prefix length of each provider underlay. See [`gw_underlay_to_provider`].
+pub const PROVIDER_UNDERLAY_PREFIX: u8 = 30;
+
+/// The gateway's underlay address towards target `n`'s provider.
+///
+/// `n == 0` is [`GW_UPLINK_TO_PROVIDER`] exactly, so the single-target tiers keep the addresses
+/// they have always used and nothing about E2 or the lifecycle tier moves.
+///
+/// A `/30` per pair, not one shared `/24`. Every provider underlay hangs off its own veth in the
+/// gateway namespace, and giving them overlapping connected routes would leave the kernel
+/// choosing between two interfaces for one prefix — so "target b's tunnel is broken" could be
+/// silently repaired by target a's link, which is precisely the isolation this lab must be able
+/// to prove.
+pub fn gw_underlay_to_provider(n: usize) -> String {
+    format!("192.168.2.{}", 4 * n + 1)
+}
+
+/// Target `n`'s provider address, which that target's tunnel dials.
+pub fn provider_addr(n: usize) -> String {
+    format!("192.168.2.{}", 4 * n + 2)
+}
+
+/// Target `n`'s provider namespace.
+///
+/// `n == 0` is [`topology::NS_UPSTREAM`], so a single-target run builds exactly the namespaces
+/// E2 has always built and its listeners land where they always did.
+pub fn provider_ns(n: usize) -> String {
+    if n == 0 {
+        NS_UPSTREAM.to_string()
+    } else {
+        format!("{NS_UPSTREAM}{n}")
+    }
+}
+
+/// Target `n`'s gateway-side underlay interface.
+pub fn provider_underlay_iface(n: usize) -> String {
+    if n == 0 {
+        "up0".to_string()
+    } else {
+        format!("up{n}")
+    }
+}
+
+/// Target `n`'s provider-side WireGuard interface.
+pub fn provider_wg_iface(n: usize) -> String {
+    if n == 0 {
+        "wgprov".to_string()
+    } else {
+        format!("wgprov{n}")
+    }
+}
+
+/// Target `n`'s provider listen port.
+///
+/// One port per provider rather than one shared: two providers on one port would be one endpoint
+/// wearing two names, and a scenario that broke "the other" target would break both.
+pub fn provider_port(n: usize) -> u16 {
+    PROVIDER_PORT + n as u16
+}
+
+/// Both ends of one target's tunnel.
+///
+/// A pair, because a tunnel keyed differently at its two ends is structurally perfect and
+/// carries nothing — the failure `INV-DEVICE-FIDELITY` exists to catch — so the gateway side and
+/// the provider side have to be generated together and stay together.
+pub struct TargetKeys {
+    /// The gateway's key for this tunnel.
+    pub upstream: KeyPair,
+    /// The provider end's key.
+    pub provider: KeyPair,
+}
+
 /// Every key a run needs, generated fresh so no fixture ever carries real material.
 pub struct Keys {
     pub server: KeyPair,
     pub client: KeyPair,
-    pub upstream: KeyPair,
-    pub provider: KeyPair,
+    /// One pair per configured target, in config order.
+    pub targets: Vec<TargetKeys>,
 }
 
 impl Keys {
+    /// Keys for a single-target deployment. What E2 and the lifecycle tier want.
     pub fn generate() -> Keys {
+        Keys::generate_for(1)
+    }
+
+    /// Keys for `targets` tunnels.
+    pub fn generate_for(targets: usize) -> Keys {
         Keys {
             server: KeyPair::generate(),
             client: KeyPair::generate(),
-            upstream: KeyPair::generate(),
-            provider: KeyPair::generate(),
+            targets: (0..targets)
+                .map(|_| TargetKeys {
+                    upstream: KeyPair::generate(),
+                    provider: KeyPair::generate(),
+                })
+                .collect(),
         }
+    }
+
+    /// The `n`th target's keys.
+    ///
+    /// Panics rather than returning an `Option`: every caller derives `n` from the configuration
+    /// the keys were generated for, so a mismatch is a harness bug that must not be papered over
+    /// into a tunnel configured with somebody else's key.
+    pub fn target(&self, n: usize) -> &TargetKeys {
+        self.targets.get(n).unwrap_or_else(|| {
+            panic!(
+                "no keys for target {n}: this run generated {} target key pairs, so the \
+                 configuration and the key material disagree about how many tunnels exist",
+                self.targets.len()
+            )
+        })
+    }
+
+    /// The first target's keys. The single-target spelling.
+    pub fn first_target(&self) -> &TargetKeys {
+        self.target(0)
     }
 }
 
@@ -128,9 +230,9 @@ pub fn build_underlay(keys: &Keys, plan: &PolicyPlan) -> Result<()> {
     s.push_str("ip link add up0 type veth peer name up0u\n");
     s.push_str(&format!("ip link set up0 netns {NS_GW}\n"));
     s.push_str(&format!("ip link set up0u netns {NS_UPSTREAM}\n"));
-    s.push_str(&format!("ip -n {NS_GW} addr add {GW_UPLINK_TO_PROVIDER}/24 dev up0\n"));
+    s.push_str(&format!("ip -n {NS_GW} addr add {GW_UPLINK_TO_PROVIDER}/{PROVIDER_UNDERLAY_PREFIX} dev up0\n"));
     s.push_str(&format!("ip -n {NS_GW} link set up0 up\n"));
-    s.push_str(&format!("ip -n {NS_UPSTREAM} addr add {PROVIDER_ADDR}/24 dev up0u\n"));
+    s.push_str(&format!("ip -n {NS_UPSTREAM} addr add {PROVIDER_ADDR}/{PROVIDER_UNDERLAY_PREFIX} dev up0u\n"));
     s.push_str(&format!("ip -n {NS_UPSTREAM} link set up0u up\n"));
 
     for ns in [NS_UPLINK, NS_UPSTREAM] {
@@ -169,7 +271,7 @@ pub fn build_underlay(keys: &Keys, plan: &PolicyPlan) -> Result<()> {
         &format!(
             "[Interface]\nPrivateKey = {}\nListenPort = {PROVIDER_PORT}\n\n\
              [Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0\n",
-            keys.provider.private, keys.upstream.public
+            keys.first_target().provider.private, keys.first_target().upstream.public
         ),
     )?;
     sh(&format!(
@@ -193,12 +295,28 @@ pub fn scenario_config(base: &std::path::Path, keys: &Keys) -> Result<Config> {
     if cfg.routing.uplink.is_none() {
         cfg.routing.uplink = Some("eth0".to_string());
     }
-    let up = cfg.upstreams.get_mut(0).context("the scenario needs one upstream")?;
-    up.private_key = crate::config::Key::Literal(keys.upstream.private.clone());
-    up.peer_public_key = keys.provider.public.clone();
-    up.preshared_key = None;
-    // An address, not a hostname: this tier is not testing DNS.
-    up.endpoint = format!("{PROVIDER_ADDR}:{PROVIDER_PORT}");
+    if cfg.upstreams.is_empty() {
+        anyhow::bail!("the scenario needs at least one upstream");
+    }
+    if cfg.upstreams.len() > keys.targets.len() {
+        anyhow::bail!(
+            "this configuration declares {} targets but only {} key pairs were generated — \
+             a tunnel keyed with another target's material is structurally perfect and carries \
+             nothing, which is the one failure mode this harness must never manufacture",
+            cfg.upstreams.len(),
+            keys.targets.len()
+        );
+    }
+    for (n, up) in cfg.upstreams.iter_mut().enumerate() {
+        let k = keys.target(n);
+        up.private_key = crate::config::Key::Literal(k.upstream.private.clone());
+        up.peer_public_key = k.provider.public.clone();
+        up.preshared_key = None;
+        // An address, not a hostname: this tier is not testing DNS. One provider namespace per
+        // target, each on its own underlay address and its own listen port, so two targets are
+        // two genuinely separate tunnels rather than one wearing two names.
+        up.endpoint = format!("{}:{}", provider_addr(n), provider_port(n));
+    }
     Ok(cfg)
 }
 
@@ -269,7 +387,13 @@ pub fn client_peer(keys: &Keys) -> crate::wg::Peer {
         private_key: None,
         preshared_key: None,
         address: "10.8.0.2".to_string(),
-        address6: None,
+        // The client's v6 address, and it is load-bearing rather than tidy. WireGuard's
+        // cryptokey routing drops an inbound packet whose source is outside the peer's
+        // `AllowedIPs`, at the interface, before anything can forward it — so with this left
+        // `None` every IPv6 flow from the client died at `wg0` ingress: no forward-hook counter
+        // moved, no kill-switch was involved, and the flows simply read as unobserved. The
+        // v4-only tiers are unaffected; they just never send a v6 packet.
+        address6: Some("fd00:8::2".to_string()),
         enabled: true,
         created_at: 0,
     }
@@ -662,11 +786,27 @@ fn tear_down(plan: &PolicyPlan, sink: &Arc<dyn TraceSink>) -> Result<()> {
 }
 
 /// The harness's view of the gateway's interfaces, for the observation helpers.
-fn topo_for(plan: &PolicyPlan) -> topology::Topology {
+/// The observation view of the deployment topology.
+///
+/// One tunnel per configured target, each pointing at the provider namespace `build_underlay`
+/// gave it. No system links: the deployment underlay has a physical uplink and nothing else that
+/// `main` can route out of.
+pub fn topo_for(plan: &PolicyPlan) -> topology::Topology {
     topology::Topology {
         wg: plan.device.iface.clone(),
         uplink: plan.firewall.uplink.clone(),
-        tunnel: plan.upstreams[0].iface.clone(),
+        uplink_netns: NS_UPLINK.to_string(),
+        tunnels: plan
+            .upstreams
+            .iter()
+            .enumerate()
+            .map(|(i, u)| topology::Tunnel {
+                target: u.name.clone(),
+                iface: u.iface.clone(),
+                netns: provider_ns(i),
+            })
+            .collect(),
+        system_links: Vec::new(),
         dns_port: plan.firewall.dns_port,
     }
 }
@@ -754,14 +894,9 @@ fn run_traffic(
     sink: &Arc<dyn TraceSink>,
 ) -> Result<()> {
     let harness = crate::net::authority::MutationAuthority::harness(sink.clone());
-    let topo = topology::Topology {
-        wg: plan.device.iface.clone(),
-        uplink: plan.firewall.uplink.clone(),
-        tunnel: plan.upstreams[0].iface.clone(),
-        dns_port: plan.firewall.dns_port,
-    };
+    let topo = topo_for(plan);
     // The counters straddling the forward hook, so a drop can be proved rather than inferred.
-    let paths = topo.egress_paths(plan);
+    let paths = topo.egress_paths();
     enter_gateway(|| topo.install_observers(&harness, &paths))?;
 
     // An observation of the converged gateway, corroborated two ways: `ip` for the routing

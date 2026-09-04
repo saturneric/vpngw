@@ -94,15 +94,80 @@ pub fn capabilities() -> (bool, bool, bool) {
     (root, netns, nft)
 }
 
+/// One managed target's attachment, and where its traffic can be watched.
+///
+/// The target name is the *policy identity*; the interface is the attachment. Keeping both here
+/// is what lets an observation say "seen answering to `target_b`, on `wgt_b`" rather than
+/// reporting an interface name as though it were a policy decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tunnel {
+    /// The upstream `name`, as `EgressTarget::Upstream` spells it.
+    pub target: String,
+    /// The gateway-side interface.
+    pub iface: String,
+    /// The namespace a packet leaving through it arrives in.
+    pub netns: String,
+}
+
+/// A link `main` may route out of that is not the physical uplink and not a tunnel.
+///
+/// A LAN bridge, a VLAN, a second WAN, a management interface. `Direct` egress is `table main`,
+/// which the daemon does not own, so these are the paths a direct-authorized packet may
+/// legitimately take — and, if the kill-switch were scoped by naming the uplink, the paths an
+/// unauthorized one could escape by. Watching them is the only way to tell those apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemLink {
+    pub iface: String,
+    pub netns: String,
+}
+
 /// A built environment.
+///
+/// `tunnels` replaced a single `tunnel: String`. With one target the two are the same thing;
+/// with three, a single name means the observer can watch exactly one of them and every packet
+/// leaving by the other two is unobserved — which grades as `Inconclusive`, not as the leak it
+/// might be.
 pub struct Topology {
     pub wg: String,
     pub uplink: String,
-    pub tunnel: String,
+    /// The namespace the uplink veth's far end lives in.
+    pub uplink_netns: String,
+    pub tunnels: Vec<Tunnel>,
+    pub system_links: Vec<SystemLink>,
     pub dns_port: u16,
 }
 
 impl Topology {
+    /// The observation view of a laboratory.
+    ///
+    /// The lab is the authority on where a packet leaving by each attachment ends up, so this is
+    /// the only place the two are joined. Deriving it from the plan instead would have to guess
+    /// the provider namespace, and guessing wrong means a packet arriving at a listener nobody
+    /// is polling — reported as unobserved, graded `Inconclusive`, and indistinguishable from
+    /// the kill-switch working.
+    pub fn from_lab(spec: &crate::verify::harness::lab::LabSpec, dns_port: u16) -> Topology {
+        Topology {
+            wg: spec.wg.clone(),
+            uplink: spec.uplink.clone(),
+            uplink_netns: spec.uplink_ns.clone(),
+            tunnels: spec
+                .targets
+                .iter()
+                .map(|t| Tunnel {
+                    target: t.name.clone(),
+                    iface: t.iface.clone(),
+                    netns: t.netns.clone(),
+                })
+                .collect(),
+            system_links: spec
+                .lan
+                .iter()
+                .map(|l| SystemLink { iface: l.bridge.clone(), netns: l.netns.clone() })
+                .collect(),
+            dns_port,
+        }
+    }
+
     /// Remove anything left over from a previous run.
     pub fn teardown() {
         let _ = sh(&format!(
@@ -204,10 +269,28 @@ impl Topology {
         ));
         sh(&s)?;
 
-        let topo = Topology { wg, uplink, tunnel, dns_port };
+        // E1's "tunnel" is a veth stand-in rather than WireGuard, and there is one of it; the
+        // target name comes from the plan so the observer still answers to a policy identity.
+        let topo = Topology {
+            wg,
+            uplink,
+            uplink_netns: NS_UPLINK.to_string(),
+            tunnels: plan
+                .upstreams
+                .first()
+                .map(|u| Tunnel {
+                    target: u.name.clone(),
+                    iface: tunnel.clone(),
+                    netns: NS_UPSTREAM.to_string(),
+                })
+                .into_iter()
+                .collect(),
+            system_links: Vec::new(),
+            dns_port,
+        };
         topo.install_routing(auth, plan)?;
         topo.install_firewall(auth, plan)?;
-        topo.install_observers(auth, &topo.egress_paths(plan))?;
+        topo.install_observers(auth, &topo.egress_paths())?;
         Ok(topo)
     }
 
@@ -331,23 +414,40 @@ table inet {OBSERVE_TABLE} {{
         Ok(())
     }
 
-    /// The paths this topology can watch, derived from the plan rather than hardcoded.
+    /// The paths this topology can watch.
     ///
-    /// `Direct` answers to the uplink here because that is the only non-tunnel link an E1
-    /// topology has; a topology with a LAN bridge adds its own `DirectSystem` path.
-    pub fn egress_paths(&self, plan: &crate::net::plan::PolicyPlan) -> Vec<EgressPath> {
+    /// One per egress the environment actually has, which is not quite the same as one per
+    /// egress the *plan* has: the plan is the authority on policy identity, the topology on
+    /// where a packet taking that identity ends up. Deriving the namespace from the plan was
+    /// possible only while every tunnel shared one provider namespace.
+    ///
+    /// `DirectUplink` is the canonical Direct path; each system link adds a `DirectSystem` path
+    /// answering to the same policy identity by a different attachment. That distinction is what
+    /// separates a correct LAN delivery from an escape onto the open internet — both are
+    /// `TargetClass::Direct`, and only one of them is `is_physical_uplink`.
+    pub fn egress_paths(&self) -> Vec<EgressPath> {
         let mut paths = vec![EgressPath {
             oif: self.uplink.clone(),
             observer: ObserverKind::DirectUplink,
             slug: "uplink".into(),
-            netns: NS_UPLINK.to_string(),
+            netns: self.uplink_netns.clone(),
         }];
-        for (i, up) in plan.upstreams.iter().enumerate() {
+        for (i, t) in self.tunnels.iter().enumerate() {
             paths.push(EgressPath {
-                oif: up.iface.clone(),
-                observer: ObserverKind::Upstream { name: up.name.clone() },
+                oif: t.iface.clone(),
+                observer: ObserverKind::Upstream { name: t.target.clone() },
                 slug: format!("tunnel{i}"),
-                netns: NS_UPSTREAM.to_string(),
+                netns: t.netns.clone(),
+            });
+        }
+        for (i, l) in self.system_links.iter().enumerate() {
+            paths.push(EgressPath {
+                oif: l.iface.clone(),
+                observer: ObserverKind::DirectSystem { link: l.iface.clone() },
+                // Not the interface name: a counter name is an nft identifier, and `br-local`
+                // is not one. The index is stable because the topology's link list is.
+                slug: format!("system{i}"),
+                netns: l.netns.clone(),
             });
         }
         paths

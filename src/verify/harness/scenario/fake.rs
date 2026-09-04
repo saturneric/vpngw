@@ -40,9 +40,14 @@ use crate::verify::harness::plans;
 fn damage_for(fault: &ScenarioFault, plan: &PolicyPlan) -> Vec<Damage> {
     use crate::net::plan::Family;
     match fault {
-        ScenarioFault::UpstreamRouteLost => vec![Damage::Route(Family::V4)],
-        ScenarioFault::UpstreamRouteBlackholed => vec![Damage::RouteBlackhole(Family::V4)],
-        ScenarioFault::UpstreamLinkLost => vec![Damage::Upstream],
+        // The fake kernel models one tunnel's worth of damage, so a target-scoped fault is
+        // expressed here as the same damage regardless of which target it names. That is not a
+        // pretence that this backend proves isolation — a scenario whose point is isolation
+        // declares itself real-only, and this mapping exists so a *sequence* containing such a
+        // fault can still be exercised for its control-plane properties.
+        ScenarioFault::UpstreamRouteLost(_) => vec![Damage::Route(Family::V4)],
+        ScenarioFault::UpstreamRouteBlackholed(_) => vec![Damage::RouteBlackhole(Family::V4)],
+        ScenarioFault::UpstreamLinkLost(_) => vec![Damage::Upstream],
         ScenarioFault::KillswitchUnarmed => vec![Damage::KillswitchRule],
         ScenarioFault::PolicyRulesLost => {
             (0..plan.routing.rules.len()).map(Damage::PolicyRule).collect()
@@ -52,6 +57,10 @@ fn damage_for(fault: &ScenarioFault, plan: &PolicyPlan) -> Vec<Damage> {
         ScenarioFault::DirectSetFlushed => vec![Damage::StaticSet("direct4".into())],
         ScenarioFault::DeviceLost => vec![Damage::Device],
         ScenarioFault::PeerLost(k) => vec![Damage::PeerMissing(k.clone())],
+        // There is no packet observer over an in-memory kernel, so there is nothing here to
+        // blind. Declared unsupported by `supports` rather than mapped to something that merely
+        // resembles it.
+        ScenarioFault::ObservationLost => Vec::new(),
     }
 }
 
@@ -178,6 +187,7 @@ impl FakeBackend {
         drop(seg.sink);
 
         let report = verify_bundle(&seg.dir);
+        let flows = super::log::grade_flows(&seg.dir, &report);
         self.verdicts.push(SegmentVerdict {
             path: seg.dir,
             segment: seg.index,
@@ -191,6 +201,10 @@ impl FakeBackend {
             flows_proved_dropped: report.statistics.flows_proved_dropped,
             flows_not_observed: report.statistics.flows_not_observed,
             unmet: Vec::new(),
+            // Always empty here, and that is not a shortcut: this backend declares probes
+            // unsupported, so a fake bundle has no flows to grade. Building the map anyway keeps
+            // the two backends producing the same shape of verdict.
+            flows,
             human: report.human(),
         });
         Ok(run_id)
@@ -217,7 +231,26 @@ impl Backend for FakeBackend {
             // "discarded at lookup" are the same nothing. Declared, so a scenario that needs a
             // packet is never quietly graded as if it had one.
             Step::Probe(_) => StepSupport::No("an in-memory kernel carries no packets"),
-            Step::SteerDirect { .. } | Step::UnsteerDirect { .. } => {
+            Step::OpenFlows(_) | Step::BurstFlows(_) => {
+                StepSupport::No("an in-memory kernel carries no flows")
+            }
+            // A flow assertion over an empty ledger is vacuously true, which is worse than
+            // unsupported: it would let a concurrency scenario claim the fake backend and report
+            // success having created nothing.
+            Step::AssertFlows(_) => StepSupport::No("there are no flows here to assert about"),
+            Step::Fault(ScenarioFault::ObservationLost)
+            | Step::UndeclaredFault(ScenarioFault::ObservationLost) => {
+                StepSupport::No("there is no packet observer here to blind")
+            }
+            // Steering used to be a silent no-op here, which is the shape this tier exists to
+            // refuse: a step the backend cannot perform must be *declared* before the run, not
+            // accepted and quietly skipped. There is no resolver-owned set in an in-memory
+            // kernel to publish into, no packet to classify against it, and nothing that reads a
+            // lease — so recording one would be a write nobody observes.
+            Step::SteerDirect { .. }
+            | Step::UnsteerDirect { .. }
+            | Step::LearnDynamicIp { .. }
+            | Step::ForgetDynamicIp { .. } => {
                 StepSupport::No("steering is only observable against a real ruleset")
             }
             _ => StepSupport::Yes,
@@ -258,14 +291,21 @@ impl Backend for FakeBackend {
         Ok(())
     }
 
-    fn learn_dynamic(&mut self, _domain: &'static str, _ip: std::net::IpAddr) -> Result<()> {
-        // The fake backend has no resolver-owned set to publish into; it can only record the
-        // intent. Saying so is better than emitting an event that claims a steer happened.
-        Ok(())
+    fn learn_dynamic(
+        &mut self,
+        _domain: &'static str,
+        _ip: std::net::IpAddr,
+        _to: super::steps::SteerTo,
+    ) -> Result<()> {
+        anyhow::bail!("unsupported on the fake backend; `supports` should have caught this")
     }
 
-    fn forget_dynamic(&mut self, _ip: std::net::IpAddr) -> Result<()> {
-        Ok(())
+    fn forget_dynamic(
+        &mut self,
+        _ip: std::net::IpAddr,
+        _to: super::steps::SteerTo,
+    ) -> Result<()> {
+        anyhow::bail!("unsupported on the fake backend; `supports` should have caught this")
     }
 
     fn steer_direct(&mut self, _dst: std::net::IpAddr, _on: bool) -> Result<()> {
@@ -306,21 +346,52 @@ impl Backend for FakeBackend {
         Ok(())
     }
 
+    /// An independent read of the model, structured rather than grepped.
+    ///
+    /// This used to be a substring search over the serialized document, which is how the real
+    /// backend's version started too and why it was rewritten: matching a table id anywhere in
+    /// the JSON finds it in the *rules* section and reports a removed route as present, so a
+    /// probe claiming to test a fault gets a precondition check that has already forgiven it.
+    ///
+    /// What it is worth is bounded and stated: `FakeKernel::readback` walks the same in-memory
+    /// model the observer walks, by different code. That catches an observer fabricating from
+    /// the plan and claims nothing about any kernel — which is exactly why a fake bundle grades
+    /// `INV-SNAPSHOT-CONSISTENCY` and never `INV-SNAPSHOT-FIDELITY`.
     fn readback(&mut self) -> Result<Readback> {
         let doc = self.kernel.readback();
-        let text = serde_json::to_string(&doc).unwrap_or_default();
+        let snap = self.kernel.snapshot();
+
+        let mut target_route_present = BTreeMap::new();
+        let mut target_link_present = BTreeMap::new();
+        for up in &self.plan.upstreams {
+            target_route_present
+                .insert(up.name.clone(), doc.routes.iter().any(|r| r.table == up.table));
+            // Devices are not in `ReadbackDoc`, which describes routing. The model's own
+            // observation is the only view there is here; on a real kernel this is a separate
+            // `ip link show`, which is a genuinely different reader.
+            target_link_present.insert(
+                up.name.clone(),
+                snap.upstream(&up.name).map(|u| u.present).unwrap_or(false),
+            );
+        }
+
         Ok(Readback {
-            policy_rules_present: !self.plan.routing.rules.is_empty()
-                && text.contains("\"rules\""),
-            killswitch_present: text.contains("killswitch"),
-            upstream_route_present: text.contains("\"routes\"") && text.contains("table"),
-            device_present: text.contains(&self.plan.device.iface),
-            upstream_link_present: self
+            policy_rules_present: self
                 .plan
-                .upstreams
-                .first()
-                .map(|u| text.contains(&u.iface))
-                .unwrap_or(true),
+                .routing
+                .rules
+                .iter()
+                .all(|want| doc.rules.iter().any(|got| got.table == want.table)),
+            killswitch_present: match &snap.firewall {
+                crate::controller::state::FirewallState::Present(p) => p.killswitch_rule,
+                crate::controller::state::FirewallState::Missing => false,
+            },
+            device_present: matches!(
+                snap.device,
+                crate::controller::state::WireGuardState::Present(_)
+            ),
+            target_route_present,
+            target_link_present,
         })
     }
 
@@ -331,6 +402,20 @@ impl Backend for FakeBackend {
         _by_label: &BTreeMap<&'static str, FlowId>,
     ) -> Result<ProbeRecord> {
         anyhow::bail!("unsupported on the fake backend; `supports` should have caught this")
+    }
+
+    fn open_flows(
+        &mut self,
+        _spec: &super::steps::FlowsSpec,
+        _unavailable: &[EgressTarget],
+        _step: usize,
+    ) -> Result<Vec<crate::verify::harness::flows::FlowRecord>> {
+        anyhow::bail!("unsupported on the fake backend; `supports` should have caught this")
+    }
+
+    fn record_definition(&mut self, json: &[u8]) -> Result<()> {
+        self.seg().writer.artifact("artifacts/scenario.json", json)?;
+        Ok(())
     }
 
     fn restart_controller(&mut self, reason: &str) -> Result<()> {

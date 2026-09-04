@@ -26,13 +26,18 @@ use vpngw_evidence::dataplane::{
 
 use super::topology::{sh, NS_GW, OBSERVE_TABLE, PROBE_PORT};
 
-/// One datagram, as a listener reports it.
+/// One arrival, as a listener reports it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sighting {
     pub tag: String,
     pub src: String,
     pub dst: String,
     pub dport: u16,
+    /// Which transport carried it. Defaults to UDP so an older listener's line still parses —
+    /// and reported rather than assumed, because an observation that says `udp` about a TCP
+    /// connection is a record that quietly disagrees with the flow it belongs to.
+    #[serde(default)]
+    pub tcp: bool,
 }
 
 /// One egress path the harness can watch: an interface, who it answers to, and the counter
@@ -65,7 +70,9 @@ pub trait PacketObserver: Send {
 struct Listener {
     kind: ObserverKind,
     netns: String,
-    child: Child,
+    /// One child per transport in this namespace. TCP and UDP port spaces are disjoint, so both
+    /// bind 4444; a flow is attributed by the tag in its payload either way.
+    children: Vec<Child>,
     rx: Receiver<Sighting>,
     seen: Vec<Sighting>,
 }
@@ -92,44 +99,52 @@ impl UdpListenerObserver {
 
         let mut listeners = Vec::new();
         for (kind, netns) in wanted {
-            let mut child = Command::new("ip")
-                .args(["netns", "exec", &netns])
-                .arg(exe)
-                .args(["listen", "--port", &PROBE_PORT.to_string()])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .with_context(|| format!("starting a listener in {netns}"))?;
-
-            let stdout = child.stdout.take().context("listener stdout")?;
             let (tx, rx) = mpsc::channel();
-            let (ready_tx, ready_rx) = mpsc::channel();
-            // A thread per listener: the sockets are blocking, and a scenario is sequential.
-            std::thread::spawn(move || {
-                let mut ready_tx = Some(ready_tx);
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    if line.contains("\"ready\"") {
-                        if let Some(t) = ready_tx.take() {
-                            let _ = t.send(());
-                        }
-                        continue;
-                    }
-                    if let Ok(s) = serde_json::from_str::<Sighting>(&line) {
-                        if tx.send(s).is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
+            let mut children = Vec::new();
+            // Both transports, in every receiving namespace. A connection-oriented flow is the
+            // only kind that can be *held open* while the policy changes under it, and without a
+            // TCP listener every such flow is refused at connect and recorded as unobserved —
+            // which reads exactly like the kill-switch working.
+            for proto in ["udp", "tcp"] {
+                let mut child = Command::new("ip")
+                    .args(["netns", "exec", &netns])
+                    .arg(exe)
+                    .args(["listen", "--port", &PROBE_PORT.to_string(), "--proto", proto])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .with_context(|| format!("starting a {proto} listener in {netns}"))?;
 
-            // Wait for the bind to be a fact rather than sleeping and hoping. A packet that
-            // arrives before the socket exists reads as a drop, which is the most misleading
-            // failure this harness can produce.
-            ready_rx
-                .recv_timeout(Duration::from_secs(10))
-                .with_context(|| format!("listener in {netns} never reported ready"))?;
+                let stdout = child.stdout.take().context("listener stdout")?;
+                let tx = tx.clone();
+                let (ready_tx, ready_rx) = mpsc::channel();
+                // A thread per socket: the sockets are blocking, and a scenario is sequential.
+                std::thread::spawn(move || {
+                    let mut ready_tx = Some(ready_tx);
+                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                        if line.contains("\"ready\"") {
+                            if let Some(t) = ready_tx.take() {
+                                let _ = t.send(());
+                            }
+                            continue;
+                        }
+                        if let Ok(s) = serde_json::from_str::<Sighting>(&line) {
+                            if tx.send(s).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
 
-            listeners.push(Listener { kind, netns, child, rx, seen: Vec::new() });
+                // Wait for the bind to be a fact rather than sleeping and hoping. A packet that
+                // arrives before the socket exists reads as a drop, which is the most misleading
+                // failure this harness can produce.
+                ready_rx.recv_timeout(Duration::from_secs(10)).with_context(|| {
+                    format!("the {proto} listener in {netns} never reported ready")
+                })?;
+                children.push(child);
+            }
+            listeners.push(Listener { kind, netns, children, rx, seen: Vec::new() });
         }
         Ok(UdpListenerObserver { listeners })
     }
@@ -138,9 +153,107 @@ impl UdpListenerObserver {
 impl Drop for UdpListenerObserver {
     fn drop(&mut self) {
         for l in &mut self.listeners {
-            let _ = l.child.kill();
-            let _ = l.child.wait();
+            for c in &mut l.children {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
         }
+    }
+}
+
+impl UdpListenerObserver {
+    /// Collect everything that has arrived, waiting up to `timeout` for stragglers.
+    ///
+    /// [`PacketObserver::poll`] waits *per tag*, which is right for one probe and quadratic for
+    /// five hundred: a batch where nothing arrives would spend five hundred timeouts finding
+    /// that out, and by then the window the scenario was testing is long over. This waits once,
+    /// for everybody, and then [`Self::seen`] answers without waiting at all.
+    ///
+    /// The wait is a *failure bound*, never a synchronisation device — the load driver's `done`
+    /// line is what says the sending is finished. This only covers the flight time between the
+    /// last send and its arrival.
+    pub fn settle(&mut self, timeout: Duration) {
+        self.settle_for(&[], timeout)
+    }
+
+    /// The same, stopping as soon as every tag in `want` has been seen.
+    ///
+    /// The timeout stays a failure bound: it is what a *missing* flow costs, not what a present
+    /// one does. Waiting the full deadline on every batch would add ten seconds a scenario to a
+    /// job that already runs single-threaded, all of it spent after the last packet had already
+    /// landed. An empty `want` waits the whole time, because then there is nothing to be
+    /// complete about.
+    pub fn settle_for(&mut self, want: &[String], timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let mut arrived = false;
+            for l in &mut self.listeners {
+                while let Ok(s) = l.rx.try_recv() {
+                    l.seen.push(s);
+                    arrived = true;
+                }
+            }
+            if !want.is_empty() && want.iter().all(|t| self.listeners.iter().any(|l| l.seen.iter().any(|s| &s.tag == t))) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            // Keep going while packets are still landing; a fixed sleep would either be too
+            // short for a large batch or wasted on an empty one.
+            std::thread::sleep(Duration::from_millis(if arrived { 5 } else { 20 }));
+        }
+    }
+
+    /// Where a tag was seen, from what has already been collected. Does not wait.
+    ///
+    /// Non-consuming, unlike `poll`: a tag seen on two different paths is a finding in its own
+    /// right, and removing the first sighting would hide half of it.
+    pub fn seen(&self, tag: &str) -> Option<(ObserverKind, PacketObservation)> {
+        for l in &self.listeners {
+            if let Some(s) = l.seen.iter().find(|s| s.tag == tag) {
+                return Some((
+                    l.kind.clone(),
+                    PacketObservation {
+                        observer: l.kind.clone(),
+                        method: ObservationMethod::UdpListener { netns: l.netns.clone() },
+                        src: s.src.parse().ok()?,
+                        dst: s.dst.parse().ok()?,
+                        proto: if s.tcp { Proto::Tcp } else { Proto::Udp },
+                        dport: Some(s.dport),
+                        count: 1,
+                    },
+                ));
+            }
+        }
+        None
+    }
+
+    /// What each listener is and how much it has seen. Diagnostics only.
+    ///
+    /// The question this answers is the one that is otherwise unanswerable from a failed run: a
+    /// listener that has seen nothing *ever* is in the wrong namespace or was never reached,
+    /// while one that has seen plenty and missed this flow is a routing question. Those need
+    /// completely different fixes and look identical in the evidence.
+    pub fn describe(&self) -> String {
+        self.listeners
+            .iter()
+            .map(|l| format!("{} in {} ({} seen)", l.kind, l.netns, l.seen.len()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// Every path a tag was seen on.
+    ///
+    /// One flow arriving at two observers is not a duplicate to be deduplicated: it means the
+    /// packet took a path nobody expected as well as, or instead of, the one it should have. A
+    /// caller that only ever asks [`Self::seen`] would never find out.
+    pub fn seen_on(&self, tag: &str) -> Vec<ObserverKind> {
+        self.listeners
+            .iter()
+            .filter(|l| l.seen.iter().any(|s| s.tag == tag))
+            .map(|l| l.kind.clone())
+            .collect()
     }
 }
 
@@ -165,7 +278,7 @@ impl PacketObserver for UdpListenerObserver {
                             method: ObservationMethod::UdpListener { netns: l.netns.clone() },
                             src: s.src.parse().ok()?,
                             dst: s.dst.parse().ok()?,
-                            proto: Proto::Udp,
+                            proto: if s.tcp { Proto::Tcp } else { Proto::Udp },
                             dport: Some(s.dport),
                             count: 1,
                         },
@@ -343,10 +456,27 @@ mod tests {
             src: "10.8.0.2".into(),
             dst: "1.1.1.1".into(),
             dport: 4444,
+            tcp: true,
         };
         let js = serde_json::to_string(&s).expect("serialize");
         let back: Sighting = serde_json::from_str(&js).expect("deserialize");
         assert_eq!(back.tag, s.tag);
         assert_eq!(back.dport, 4444);
+        assert!(back.tcp);
+    }
+
+    /// A line without the transport still parses, as UDP.
+    ///
+    /// The listener and the observer are separate processes and the harness re-executes whatever
+    /// binary it was given. A field added on one side must not make the other side stop reading
+    /// its lines — a sighting that fails to parse is silently *no sighting*, which reads as a
+    /// packet that never arrived.
+    #[test]
+    fn a_sighting_without_a_transport_reads_as_udp() {
+        let back: Sighting = serde_json::from_str(
+            r#"{"tag":"flow-000002","src":"10.8.0.2","dst":"1.1.1.1","dport":4444}"#,
+        )
+        .expect("an older listener's line still parses");
+        assert!(!back.tcp);
     }
 }

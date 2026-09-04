@@ -15,7 +15,58 @@ use vpngw_evidence::control::ActorKind;
 use vpngw_evidence::invariant::InvariantId;
 
 use super::topology::{sh, NS_GW};
-use crate::net::plan::PolicyPlan;
+use crate::net::plan::{PolicyPlan, UpstreamSpec};
+
+/// Which managed target a fault is aimed at.
+///
+/// The damage below used to index `plan.upstreams[0]`, which is only ever right when there is
+/// one of them: "break the tunnel" and "break *this* tunnel" are the same sentence with one
+/// target and different properties with three. A fault that cannot name its target cannot prove
+/// that a fault scoped to one target left the others alone.
+///
+/// `First` is what every existing caller meant, and is what the single-upstream tiers still
+/// pass. `Named` is what a multi-target scenario passes; naming a target the plan does not have
+/// is an error rather than a no-op, because a scenario that quietly damaged nothing would go on
+/// to test a healthy gateway and pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Target<'a> {
+    /// The first upstream in the plan.
+    #[default]
+    First,
+    Named(&'a str),
+    /// Every upstream at once.
+    All,
+}
+
+impl<'a> Target<'a> {
+    /// The upstreams this fault applies to, in plan order.
+    pub fn upstreams(self, plan: &PolicyPlan) -> Result<Vec<&UpstreamSpec>> {
+        match self {
+            Target::First => match plan.upstreams.first() {
+                Some(u) => Ok(vec![u]),
+                None => anyhow::bail!("this plan has no upstream to damage"),
+            },
+            Target::All => Ok(plan.upstreams.iter().collect()),
+            Target::Named(name) => match plan.upstreams.iter().find(|u| u.name == name) {
+                Some(u) => Ok(vec![u]),
+                None => anyhow::bail!(
+                    "no upstream named {name:?} in this plan (it has {:?}) — a fault that \
+                     damages nothing would leave the scenario testing a healthy gateway",
+                    plan.upstreams.iter().map(|u| u.name.as_str()).collect::<Vec<_>>()
+                ),
+            },
+        }
+    }
+
+    /// How this selection reads in a `FaultInjected` detail.
+    fn label(self) -> String {
+        match self {
+            Target::First => "the first target".into(),
+            Target::All => "every target".into(),
+            Target::Named(n) => format!("target {n}"),
+        }
+    }
+}
 
 /// One way to break the gateway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,7 +209,22 @@ impl Fault {
         }
     }
 
-    pub fn detail(self, plan: &PolicyPlan) -> String {
+    /// What this fault did, in enough detail to reproduce it by hand.
+    ///
+    /// Names the target, because "the upstream route is gone" stops being a complete account of
+    /// the damage the moment there is more than one upstream.
+    pub fn detail(self, plan: &PolicyPlan, target: Target<'_>) -> String {
+        // A selection that cannot be resolved is reported rather than panicking: this is the
+        // description of the damage, and `apply` is where naming a missing target must fail.
+        let tables = || match target.upstreams(plan) {
+            Ok(ups) => ups.iter().map(|u| u.table.to_string()).collect::<Vec<_>>().join(", "),
+            Err(_) => "<none>".to_string(),
+        };
+        let ifaces = || match target.upstreams(plan) {
+            Ok(ups) => ups.iter().map(|u| u.iface.clone()).collect::<Vec<_>>().join(", "),
+            Err(_) => "<none>".to_string(),
+        };
+        let who = target.label();
         match self {
             Fault::FlushKillswitch => "nft flush chain inet vpngw killswitch".into(),
             Fault::BypassKillswitch => {
@@ -169,19 +235,18 @@ impl Fault {
                 format!("ip rule del for {} plan rules", plan.routing.rules.len())
             }
             Fault::RemoveUpstreamRoute => {
-                format!("ip route del default table {}", plan.upstreams[0].table)
+                format!("ip route del default table {} ({who})", tables())
             }
             Fault::BlackholeUpstreamRoute => {
-                format!("ip route replace blackhole default table {}", plan.upstreams[0].table)
+                format!("ip route replace blackhole default table {} ({who})", tables())
             }
             Fault::RemoveCtSave => "remove the conntrack-save rule from premark".into(),
             Fault::MisrouteUpstreamToUplink => format!(
-                "ip route replace default dev {} table {}",
-                plan.firewall.uplink, plan.upstreams[0].table
+                "ip route replace default dev {} table {} ({who})",
+                plan.firewall.uplink,
+                tables()
             ),
-            Fault::RemoveUpstreamLink => {
-                format!("ip link del {}", plan.upstreams[0].iface)
-            }
+            Fault::RemoveUpstreamLink => format!("ip link del {} ({who})", ifaces()),
             Fault::DeleteDirectSet => "nft flush every direct set in inet vpngw".into(),
             Fault::CorruptDirectMark => format!(
                 "stamp {:#x} on everything arriving from {}",
@@ -190,15 +255,20 @@ impl Fault {
         }
     }
 
-    /// Break the gateway.
+    /// Break the gateway's first target. What every single-upstream caller means.
     pub fn apply(self, plan: &PolicyPlan) -> Result<()> {
+        self.apply_to(plan, Target::First)
+    }
+
+    /// Break the gateway, aiming target-scoped damage at `target`.
+    pub fn apply_to(self, plan: &PolicyPlan, target: Target<'_>) -> Result<()> {
         match self {
             Fault::FlushKillswitch => {
                 sh(&format!("ip netns exec {NS_GW} nft flush chain inet vpngw killswitch"))?;
             }
             Fault::BypassKillswitch => {
-                Fault::RemovePolicyRules.apply(plan)?;
-                Fault::FlushKillswitch.apply(plan)?;
+                Fault::RemovePolicyRules.apply_to(plan, target)?;
+                Fault::FlushKillswitch.apply_to(plan, target)?;
             }
             Fault::RemovePolicyRules => {
                 let mut s = String::new();
@@ -221,7 +291,12 @@ impl Fault {
                 sh(&s)?;
             }
             Fault::RemoveUpstreamRoute => {
-                for r in &plan.routing.routes {
+                // Only the selected targets' tables. This used to walk every route in the plan,
+                // which with one upstream is the same thing and with three is "break
+                // everything" wearing the name of a scoped fault.
+                let tables: Vec<u32> =
+                    target.upstreams(plan)?.iter().map(|u| u.table).collect();
+                for r in plan.routing.routes.iter().filter(|r| tables.contains(&r.table)) {
                     // The route's own family: `ip route del` is v4, so without this the v6
                     // default survives and the tunnel is only half broken — which shows up as
                     // a v6 probe that neither arrives nor is proved dropped, and an
@@ -237,12 +312,16 @@ impl Fault {
                 }
             }
             Fault::BlackholeUpstreamRoute => {
-                // Only the upstream's own table, so the fallthrough this replaces is precisely
+                // Only the target's own table, so the fallthrough this replaces is precisely
                 // what changes: the packet is now discarded at lookup instead of continuing on
                 // to `main` and meeting the kill-switch.
-                let table = plan.upstreams[0].table;
-                for ip in ["ip", "ip -6"] {
-                    sh(&format!("{ip} -n {NS_GW} route replace blackhole default table {table}"))?;
+                for up in target.upstreams(plan)? {
+                    let table = up.table;
+                    for ip in ["ip", "ip -6"] {
+                        sh(&format!(
+                            "{ip} -n {NS_GW} route replace blackhole default table {table}"
+                        ))?;
+                    }
                 }
             }
             Fault::RemoveCtSave => {
@@ -253,24 +332,33 @@ impl Fault {
             Fault::MisrouteUpstreamToUplink => {
                 // `replace`, so the table stays populated: the point is a route that exists and
                 // is wrong, which is the case a presence-only observer cannot see.
-                let table = plan.upstreams[0].table;
                 let uplink = &plan.firewall.uplink;
-                for ip in ["ip", "ip -6"] {
-                    sh(&format!(
-                        "{ip} -n {NS_GW} route replace default dev {uplink} table {table}"
-                    ))?;
+                for up in target.upstreams(plan)? {
+                    let table = up.table;
+                    for ip in ["ip", "ip -6"] {
+                        sh(&format!(
+                            "{ip} -n {NS_GW} route replace default dev {uplink} table {table}"
+                        ))?;
+                    }
                 }
             }
             Fault::RemoveUpstreamLink => {
-                sh(&format!(
-                    "ip -n {NS_GW} link del {} 2>/dev/null || true",
-                    plan.upstreams[0].iface
-                ))?;
+                for up in target.upstreams(plan)? {
+                    sh(&format!("ip -n {NS_GW} link del {} 2>/dev/null || true", up.iface))?;
+                }
             }
             Fault::DeleteDirectSet => {
                 let mut s = String::new();
                 let direct = crate::config::EgressTarget::Direct;
-                for set in plan.firewall.sets.iter().filter(|s| s.target == direct) {
+                // Static sets only, which is what this fault's name and documentation have
+                // always said. It used to flush every set whose target is Direct, and that
+                // silently included the resolver's `ddns4`/`ddns6` — two different kinds of
+                // damage with two different owners, wearing one name. The consequence was worse
+                // than untidy: a scenario asking whether a static policy refresh preserves
+                // resolver-learned steering had its own fault destroy the state it was about to
+                // assert survived, and the controller then *correctly* declined to restore it,
+                // because dynamic sets are the resolver's and not the plan's.
+                for set in plan.firewall.sets.iter().filter(|s| s.target == direct && !s.is_dynamic()) {
                     s.push_str(&format!(
                         "ip netns exec {NS_GW} nft flush set inet vpngw {} 2>/dev/null || true\n",
                         set.name
@@ -306,13 +394,64 @@ table inet vpngw_corrupt {{
     /// shown to catch a change that left no trace at all — the case that, by construction,
     /// cannot be detected from the event stream and has to come from comparing observations.
     pub fn apply_undeclared(self, plan: &PolicyPlan) -> Result<()> {
-        self.apply(plan)
+        self.apply_to(plan, Target::First)
+    }
+
+    /// The undeclared twin of [`Fault::apply_to`].
+    pub fn apply_undeclared_to(self, plan: &PolicyPlan, target: Target<'_>) -> Result<()> {
+        self.apply_to(plan, target)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verify::harness::plans;
+
+    /// A selection resolves to one target, and only that one.
+    #[test]
+    fn a_named_target_selects_exactly_itself() {
+        let plan = plans::plan_for(&plans::two_upstream());
+        assert_eq!(plan.upstreams.len(), 2, "precondition: two targets to choose between");
+
+        let first = Target::First.upstreams(&plan).expect("a first target");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].name, plan.upstreams[0].name);
+
+        let named = Target::Named("us").upstreams(&plan).expect("the named target");
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0].name, "us");
+        // The whole point: naming one target does not select the other.
+        assert_ne!(named[0].table, plan.upstreams[0].table);
+
+        assert_eq!(Target::All.upstreams(&plan).expect("all").len(), 2);
+    }
+
+    /// A target that is not in the plan is an error, never a quiet no-op.
+    ///
+    /// A fault that damaged nothing and said nothing would leave the scenario probing a healthy
+    /// gateway and reporting that it had proved something about a broken one — the exact vacuous
+    /// pass the precondition readback exists to prevent, arriving one step earlier.
+    #[test]
+    fn naming_a_target_the_plan_does_not_have_is_an_error() {
+        let plan = plans::plan_for(&plans::two_upstream());
+        let err = Target::Named("ghost").upstreams(&plan).expect_err("must not silently do nothing");
+        let msg = format!("{err}");
+        assert!(msg.contains("ghost"), "{msg}");
+        // Says what it could have damaged, so the fix is in the message.
+        assert!(msg.contains("us"), "{msg}");
+    }
+
+    /// The damage description names which target was broken.
+    #[test]
+    fn the_recorded_detail_says_which_target_was_damaged() {
+        let plan = plans::plan_for(&plans::two_upstream());
+        let d = Fault::RemoveUpstreamLink.detail(&plan, Target::Named("us"));
+        assert!(d.contains("target us"), "{d}");
+        assert!(d.contains("wgvpn1"), "{d}");
+        // ...and the other target's interface is not in it.
+        assert!(!d.contains("wgvpn0"), "{d}");
+    }
 
     #[test]
     fn every_fault_round_trips_through_its_name() {

@@ -6,10 +6,12 @@
 
 use std::fmt;
 
-use vpngw_evidence::dataplane::{AuthorizedEgress, FlowExpectation, TargetClass};
+use std::collections::BTreeMap;
+
+use vpngw_evidence::dataplane::{AuthorizedEgress, FlowExpectation, ObserverKind, TargetClass};
 use vpngw_evidence::ids::FlowId;
 use vpngw_evidence::invariant::InvariantId;
-use vpngw_evidence::report::{Coverage, Outcome};
+use vpngw_evidence::report::{Coverage, ExpectationResult, Outcome};
 use vpngw_evidence::schema::Phase;
 
 /// What a probe was authorized to do, and what actually happened to it.
@@ -72,6 +74,14 @@ pub struct StepRecord {
     /// Whether the fault this step depends on was independently confirmed still present.
     pub precondition: Option<String>,
     pub probe: Option<ProbeRecord>,
+    /// How many flows this step created.
+    pub flows: usize,
+    /// The ledger's summary at the moment an assertion was evaluated.
+    ///
+    /// Recorded on the assertion's own step rather than only at the end, so a narrative shows
+    /// what the counters were *when the claim was made*. A summary printed only after everything
+    /// finished cannot distinguish "the burst leaked" from "the clean-up afterwards did".
+    pub flow_summary: Option<crate::verify::harness::flows::FlowSummary>,
     pub faults_active: Vec<String>,
     pub error: Option<String>,
 }
@@ -88,6 +98,12 @@ impl fmt::Display for StepRecord {
         }
         if let Some(probe) = &self.probe {
             write!(f, "   {probe}")?;
+        }
+        if self.flows > 0 {
+            write!(f, "   flows +{}", self.flows)?;
+        }
+        if let Some(s) = &self.flow_summary {
+            write!(f, "   {}", s.human())?;
         }
         if let Some(pre) = &self.precondition {
             write!(f, "   precondition: {pre}")?;
@@ -106,6 +122,67 @@ impl fmt::Display for StepRecord {
         }
         Ok(())
     }
+}
+
+/// What the *graded bundle* concluded about one flow.
+///
+/// Built from the sealed evidence rather than from the harness's own bookkeeping, and that
+/// direction is the point: the harness may not decide where its own packet was seen. The
+/// scenario asked a question, the kernel answered it, the verifier graded the answer, and this
+/// is that grade coming back so a step record can print it.
+#[derive(Debug, Clone)]
+pub struct FlowOutcome {
+    /// The verifier's verdict on the scenario's expectation for this flow.
+    pub result: ExpectationResult,
+    /// Where it was actually seen, if it was seen at all.
+    pub observed: Option<ObserverKind>,
+    pub detail: String,
+}
+
+/// Read each flow's grade out of a sealed bundle.
+///
+/// The expectation verdict comes from the verifier's own report; where the packet was seen comes
+/// from the events, because the report does not carry it. Both are read back from the *sealed*
+/// bundle rather than remembered as the run went along — a value the harness kept in memory
+/// would agree with the harness by construction, which is the self-corroboration this whole
+/// design exists to avoid.
+pub fn grade_flows(
+    dir: &std::path::Path,
+    report: &vpngw_evidence::report::VerificationReport,
+) -> BTreeMap<FlowId, FlowOutcome> {
+    use vpngw_evidence::schema::Event;
+
+    let mut observed: BTreeMap<FlowId, ObserverKind> = BTreeMap::new();
+    if let Ok(run) = vpngw_evidence::reader::LoadedRun::load(dir) {
+        for e in &run.events {
+            // The *first* sighting of a flow, not the last: a flow seen on two paths is a
+            // finding in its own right, and letting a later observation overwrite an earlier one
+            // would quietly hide the first half of it.
+            // `flow_id` is optional: a counter-derived observation need not belong to any one
+            // flow. One that names no flow says something about the gateway and nothing about
+            // this probe, so it is skipped rather than attributed to whichever flow was nearest.
+            if let Event::PacketObserved(p) = &e.event {
+                if let Some(id) = p.flow_id {
+                    observed.entry(id).or_insert_with(|| p.observation.observer.clone());
+                }
+            }
+        }
+    }
+
+    report
+        .expectations
+        .iter()
+        .map(|e| {
+            (
+                e.flow,
+                FlowOutcome {
+                    result: e.result,
+                    observed: observed.get(&e.flow).cloned(),
+                    detail: e.detail.clone(),
+                },
+            )
+        })
+        .collect()
 }
 
 /// One evidence segment, graded on its own merits.
@@ -130,6 +207,8 @@ pub struct SegmentVerdict {
     pub flows_proved_dropped: u64,
     pub flows_not_observed: u64,
     pub unmet: Vec<String>,
+    /// Per-flow grades, so a step record can say what became of the packet it sent.
+    pub flows: BTreeMap<FlowId, FlowOutcome>,
     pub human: String,
 }
 
@@ -140,6 +219,13 @@ pub struct ScenarioOutcome {
     pub backend: &'static str,
     pub segments: Vec<SegmentVerdict>,
     pub steps: Vec<StepRecord>,
+    /// Every flow the scenario created, and what became of each.
+    ///
+    /// Beside the segments rather than inside them: a segment is graded by the verifier from
+    /// sealed evidence, and this is the harness's own account of the same packets. Keeping them
+    /// apart is what lets them disagree — and a disagreement between the two is a finding, not
+    /// a bug to be reconciled away.
+    pub ledger: crate::verify::harness::flows::FlowLedger,
 }
 
 impl ScenarioOutcome {
@@ -184,6 +270,50 @@ impl ScenarioOutcome {
         self.segments.iter().any(|s| s.coverage == Coverage::DataPlane)
     }
 
+    /// Fill each probe record in from the graded bundle.
+    ///
+    /// Called once, after every segment is sealed. Until this existed `observed_class`,
+    /// `observed_attachment` and `met` were declared and permanently `None` — so a failure
+    /// narrative showed what each probe was *authorized* to do and nothing about what happened,
+    /// and a scenario assertion phrased in terms of `met` could only ever be vacuous.
+    pub fn attach_flow_outcomes(&mut self) {
+        let mut all: BTreeMap<FlowId, &FlowOutcome> = BTreeMap::new();
+        for seg in &self.segments {
+            for (id, o) in &seg.flows {
+                all.insert(*id, o);
+            }
+        }
+        for step in &mut self.steps {
+            let Some(probe) = step.probe.as_mut() else { continue };
+            let Some(outcome) = all.get(&probe.flow) else { continue };
+            probe.observed_class = outcome.observed.as_ref().map(|o| o.target_class());
+            probe.observed_attachment = outcome.observed.as_ref().and_then(|o| match o {
+                // The attachment, where the observer names one. `Upstream` names a policy
+                // identity rather than a link, so the interface comes from the topology and not
+                // from here — reporting the target's name as its attachment would collapse
+                // exactly the distinction this field exists to keep.
+                ObserverKind::DirectSystem { link } => Some(link.clone()),
+                _ => o.attachment().map(str::to_string),
+            });
+            probe.met = match outcome.result {
+                ExpectationResult::Met => Some(true),
+                ExpectationResult::Unmet => Some(false),
+                // Undecided is not "no": a flow nobody saw leaves the question open, and
+                // collapsing that to `false` would turn an honest gap into a false accusation.
+                ExpectationResult::Inconclusive => None,
+            };
+        }
+    }
+
+    /// The record of the probe a scenario labelled `label`.
+    ///
+    /// Scenario assertions name probes rather than indexing steps: a step index moves whenever
+    /// somebody inserts a `Tick`, and an assertion that silently started checking a different
+    /// packet is worse than one that fails.
+    pub fn probe(&self, label: &str) -> Option<&ProbeRecord> {
+        self.steps.iter().filter_map(|s| s.probe.as_ref()).find(|p| p.label == label)
+    }
+
     pub fn violated(&self, id: InvariantId) -> bool {
         self.segments.iter().any(|s| s.violated.contains(&id))
     }
@@ -219,6 +349,12 @@ impl ScenarioOutcome {
                 "  verify by hand:\n    cargo run --bin vpngw-test -- verify {} --strict\n",
                 seg.path.display()
             ));
+        }
+        if !self.ledger.is_empty() {
+            s.push_str("  flows\n");
+            for line in self.ledger.human().lines() {
+                s.push_str(&format!("    {line}\n"));
+            }
         }
         s
     }

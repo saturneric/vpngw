@@ -19,7 +19,8 @@ use anyhow::Result;
 use vpngw_evidence::ids::{FlowId, Seed};
 
 use super::log::{ScenarioOutcome, StepRecord};
-use super::{Backend, FaultHandle, Readback, Scenario, Step, StepSupport};
+use super::{Backend, FaultHandle, FlowAssertion, Readback, Scenario, Step, StepSupport};
+use crate::verify::harness::flows::FlowLedger;
 use crate::config::EgressTarget;
 use crate::verify::harness::scenario::steps::FaultRef;
 
@@ -83,10 +84,12 @@ fn unavailable(active: &[FaultHandle], plan: &crate::net::plan::PolicyPlan) -> V
 
 /// Run `scenario` on `backend`.
 ///
-/// `seed` is recorded as provenance and is never read: every scenario states an ordering as its
-/// point, so there is nothing here for a seed to vary. `expanding_a_scenario_does_not_read_the_seed`
-/// enforces that.
-pub fn run(scenario: &Scenario, backend: &mut dyn Backend, _seed: Seed) -> Result<Run> {
+/// `seed` is provenance: it is written into the persisted definition and never consulted when
+/// expanding, because every scenario states an ordering as its point and there is nothing here
+/// for a seed to vary. `expanding_a_scenario_does_not_read_the_seed` enforces the second half —
+/// so the day a scenario *does* expand from a seed, that test fails and whoever changed it has to
+/// make replay honest before the change lands.
+pub fn run(scenario: &Scenario, backend: &mut dyn Backend, seed: Seed) -> Result<Run> {
     scenario.validate()?;
     let steps = scenario.expanded();
 
@@ -102,11 +105,22 @@ pub fn run(scenario: &Scenario, backend: &mut dyn Backend, _seed: Seed) -> Resul
         return Ok(Run::NotApplicable(na));
     }
 
+    // Written before the first step, so a run that dies mid-scenario still says what it was.
+    // A failure that cannot describe itself is a failure somebody has to reproduce by guessing.
+    let definition = scenario.definition(backend.kind(), seed.0, backend.lab_spec());
+    match serde_json::to_vec_pretty(&definition) {
+        Ok(bytes) => backend.record_definition(&bytes)?,
+        // Not fatal: the definition is provenance, and losing it must not take the run's actual
+        // findings with it.
+        Err(e) => tracing::warn!(error = %e, "could not render the scenario definition"),
+    }
+
     let mut records: Vec<StepRecord> = Vec::new();
     let mut active: Vec<FaultHandle> = Vec::new();
     let mut injected: Vec<FaultHandle> = Vec::new();
     let mut by_label: BTreeMap<&'static str, FlowId> = BTreeMap::new();
     let mut segment: u32 = 0;
+    let mut ledger = FlowLedger::new();
 
     for (index, step) in steps.iter().enumerate() {
         let mut rec = StepRecord {
@@ -126,12 +140,14 @@ pub fn run(scenario: &Scenario, backend: &mut dyn Backend, _seed: Seed) -> Resul
             last_action: None,
             precondition: None,
             probe: None,
+            flows: 0,
+            flow_summary: None,
             faults_active: active
                 .iter()
                 .map(|h| {
                     format!(
                         "{} ({} at step {})",
-                        h.fault.name(),
+                        h.fault.describe(),
                         if h.declared { "declared" } else { "undeclared" },
                         h.at_step
                     )
@@ -154,8 +170,10 @@ pub fn run(scenario: &Scenario, backend: &mut dyn Backend, _seed: Seed) -> Resul
                     }
                 }
                 Step::PlanChange(v) => backend.plan_change(*v)?,
-                Step::LearnDynamicIp { domain, ip } => backend.learn_dynamic(domain, *ip)?,
-                Step::ForgetDynamicIp { ip } => backend.forget_dynamic(*ip)?,
+                Step::LearnDynamicIp { domain, ip, to } => {
+                    backend.learn_dynamic(domain, *ip, *to)?
+                }
+                Step::ForgetDynamicIp { ip, to } => backend.forget_dynamic(*ip, *to)?,
                 Step::SteerDirect { dst } => backend.steer_direct(*dst, true)?,
                 Step::UnsteerDirect { dst } => backend.steer_direct(*dst, false)?,
                 Step::Fault(f) | Step::UndeclaredFault(f) => {
@@ -177,12 +195,13 @@ pub fn run(scenario: &Scenario, backend: &mut dyn Backend, _seed: Seed) -> Resul
                     active.retain(|a| a.fault != h.fault);
                 }
                 Step::Probe(spec) => {
-                    // A probe that expects anything other than plain delivery is claiming to
-                    // exercise a degraded state. Prove that state was still there.
+                    // A step that claims to exercise a degraded state must prove that state was
+                    // still there. See `Step::needs_fault_precondition`.
                     if step.needs_fault_precondition() && !active.is_empty() {
+                        let plan = backend.plan();
                         let rb = backend.readback()?;
-                        rec.precondition = Some(precondition_note(&rb, &active));
-                        if let Some(bad) = unconfirmed(&rb, &active) {
+                        rec.precondition = Some(precondition_note(&rb, &active, &plan));
+                        if let Some(bad) = unconfirmed(&rb, &active, &plan) {
                             anyhow::bail!(
                                 "unmet precondition: this probe claims to exercise {bad}, but an \
                                  independent read no longer shows that damage — the controller \
@@ -201,6 +220,48 @@ pub fn run(scenario: &Scenario, backend: &mut dyn Backend, _seed: Seed) -> Resul
                     segment += 1;
                     rec.segment = segment;
                 }
+                Step::OpenFlows(spec) | Step::BurstFlows(spec) => {
+                    if step.needs_fault_precondition() && !active.is_empty() {
+                        let plan = backend.plan();
+                        let rb = backend.readback()?;
+                        rec.precondition = Some(precondition_note(&rb, &active, &plan));
+                        if let Some(bad) = unconfirmed(&rb, &active, &plan) {
+                            anyhow::bail!(
+                                "unmet precondition: this batch claims to run while {bad} is \
+                                 broken, but an independent read no longer shows that damage — \
+                                 the controller repaired it first, so the flows would be testing \
+                                 a healthy gateway and the isolation claim would be vacuous"
+                            );
+                        }
+                    }
+                    let un = unavailable(&active, &backend.plan());
+                    let created = backend.open_flows(spec, &un, index)?;
+                    // A batch that created nothing is a scenario that has quietly stopped
+                    // testing anything, and every assertion over an empty group is vacuously
+                    // true — so it fails here rather than passing later.
+                    if created.len() as u32 != spec.count {
+                        anyhow::bail!(
+                            "asked for {} flows in group {} and got {}",
+                            spec.count,
+                            spec.group,
+                            created.len()
+                        );
+                    }
+                    rec.flows = created.len();
+                    for r in created {
+                        // The backend stamps the segment, from the index of the bundle it is
+                        // actually writing into. The driver keeps its own counter for step
+                        // records, and having two sources of truth for the same fact is how they
+                        // eventually disagree — so this takes the backend's.
+                        ledger.insert(r);
+                    }
+                }
+                Step::AssertFlows(assertion) => {
+                    if let Err(e) = check_flows(assertion, &ledger) {
+                        anyhow::bail!("{e}\n{}", ledger.human());
+                    }
+                    rec.flow_summary = Some(ledger.summary());
+                }
             }
             Ok(())
         })();
@@ -214,6 +275,7 @@ pub fn run(scenario: &Scenario, backend: &mut dyn Backend, _seed: Seed) -> Resul
                 backend: backend.kind().as_str(),
                 segments,
                 steps: records,
+                ledger,
             };
             anyhow::bail!("{}", out.human());
         }
@@ -234,36 +296,109 @@ pub fn run(scenario: &Scenario, backend: &mut dyn Backend, _seed: Seed) -> Resul
     }
 
     let segments = backend.finish()?;
-    let out = ScenarioOutcome {
+    let mut out = ScenarioOutcome {
         scenario: scenario.name,
         backend: backend.kind().as_str(),
         segments,
         steps: records,
+        ledger,
     };
+    // Only now: every segment is sealed, so what the verifier concluded about each flow can be
+    // read back and attached to the step that sent it. Before the seal there is no verdict, and
+    // asking the harness instead would let it grade its own packets.
+    out.attach_flow_outcomes();
     if let Some(extra) = scenario.extra {
         extra(&out);
     }
     Ok(Run::Ran(Box::new(out)))
 }
 
+/// Evaluate one flow assertion against the ledger.
+///
+/// Every branch either holds for every member or names the members it failed for. There is no
+/// aggregate here that most of a group could satisfy — a security property with a tolerance is
+/// not a security property.
+fn check_flows(assertion: &FlowAssertion, ledger: &FlowLedger) -> Result<()> {
+    use crate::verify::harness::flows::FlowVerdict;
+    match assertion {
+        FlowAssertion::NoUnauthorized => {
+            let bad = ledger.unauthorized();
+            if !bad.is_empty() {
+                anyhow::bail!(
+                    "{} flow(s) left by an egress policy did not authorize:\n{}",
+                    bad.len(),
+                    bad.iter().map(|r| format!("  {}", r.human())).collect::<Vec<_>>().join("\n")
+                );
+            }
+        }
+        FlowAssertion::GroupDelivered(g) => {
+            let bad: Vec<_> = ledger
+                .group(*g)
+                .filter(|r| r.verdict() != FlowVerdict::AuthorizedDelivered)
+                .collect();
+            if !bad.is_empty() {
+                anyhow::bail!(
+                    "{} flow(s) in group {g} were not delivered to their authorized target:\n{}",
+                    bad.len(),
+                    bad.iter().map(|r| format!("  {}", r.human())).collect::<Vec<_>>().join("\n")
+                );
+            }
+        }
+        FlowAssertion::GroupClass { group, class } => {
+            // Only the flows that were actually observed. Availability may legitimately be lost
+            // — that is the whole premise — but identity must not drift while it is.
+            let bad: Vec<_> = ledger
+                .group(*group)
+                .filter(|r| r.observed_class().is_some_and(|c| c != *class))
+                .collect();
+            if !bad.is_empty() {
+                anyhow::bail!(
+                    "{} flow(s) in group {group} answered to a policy identity other than \
+                     {class}:\n{}",
+                    bad.len(),
+                    bad.iter().map(|r| format!("  {}", r.human())).collect::<Vec<_>>().join("\n")
+                );
+            }
+        }
+        FlowAssertion::GroupAtLeast { group, count } => {
+            let have = ledger.group(*group).count() as u64;
+            if have < *count {
+                anyhow::bail!(
+                    "group {group} has {have} flows but the scenario needs at least {count} — a \
+                     concurrency claim over a group that was never populated proves nothing"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Which active fault the readback can no longer confirm.
-fn unconfirmed(rb: &Readback, active: &[FaultHandle]) -> Option<String> {
+fn unconfirmed(
+    rb: &Readback,
+    active: &[FaultHandle],
+    plan: &crate::net::plan::PolicyPlan,
+) -> Option<String> {
     active
         .iter()
         .filter(|h| Readback::can_confirm(&h.fault))
-        .find(|h| !rb.still_shows(&h.fault))
-        .map(|h| h.fault.name().to_string())
+        .find(|h| !rb.still_shows(&h.fault, plan))
+        .map(|h| h.fault.describe())
 }
 
-fn precondition_note(rb: &Readback, active: &[FaultHandle]) -> String {
+fn precondition_note(
+    rb: &Readback,
+    active: &[FaultHandle],
+    plan: &crate::net::plan::PolicyPlan,
+) -> String {
     let mut parts = Vec::new();
     for h in active {
         if !Readback::can_confirm(&h.fault) {
-            parts.push(format!("{}: not visible to readback", h.fault.name()));
-        } else if rb.still_shows(&h.fault) {
-            parts.push(format!("{}: still present (readback)", h.fault.name()));
+            parts.push(format!("{}: not visible to readback", h.fault.describe()));
+        } else if rb.still_shows(&h.fault, plan) {
+            parts.push(format!("{}: still present (readback)", h.fault.describe()));
         } else {
-            parts.push(format!("{}: REPAIRED", h.fault.name()));
+            parts.push(format!("{}: REPAIRED", h.fault.describe()));
         }
     }
     parts.join("; ")
