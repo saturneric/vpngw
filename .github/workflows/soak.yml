@@ -1,0 +1,77 @@
+name: soak
+
+# Never on a pull request. The soak tier repeats the concurrency scenarios at a larger scale
+# looking for what *accumulates* — a namespace that survives teardown, a listener nobody reaped,
+# a descriptor that is never closed — and those are findings that need a long run rather than a
+# fast one. Running it per-PR would buy nothing the bounded kernel job does not already prove,
+# and would make every PR wait for it.
+on:
+  schedule:
+    # Nightly, well away from the hour so it does not queue behind everyone else's cron.
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      cycles:
+        description: 'How many times to repeat the scenario set'
+        required: false
+        default: '3'
+      flows:
+        description: 'Flows per group'
+        required: false
+        default: '120'
+
+env:
+  CARGO_TERM_COLOR: always
+  VPNGW_SKIP_WEB_BUILD: "1"
+
+jobs:
+  soak:
+    name: e3 soak
+    runs-on: ubuntu-latest
+    # Generous, because the point is a long run — but bounded, because a soak that hangs should
+    # report as a hang rather than occupying a runner until somebody notices.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install kernel tooling
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nftables iproute2 wireguard-tools
+          sudo modprobe wireguard || true
+
+      - name: Build tests and the verification harness
+        run: cargo build --tests --bin vpngw-test
+
+      # `--test-threads=1`: the namespaces and their nftables tables are global state, and the
+      # residue check between cycles is only meaningful if nothing else is building a lab.
+      - name: Soak
+        env:
+          VPNGW_REQUIRE_TIER: e3_soak
+          VPNGW_E3_CYCLES: ${{ github.event.inputs.cycles || '3' }}
+          VPNGW_E3_FLOWS: ${{ github.event.inputs.flows || '120' }}
+        run: |
+          ./scripts/check-tiers.sh --clean
+          sudo -E env "PATH=$PATH" "VPNGW_SKIP_WEB_BUILD=1" "VPNGW_REQUIRE_TIER=e3_soak" \
+            "VPNGW_E3_CYCLES=$VPNGW_E3_CYCLES" "VPNGW_E3_FLOWS=$VPNGW_E3_FLOWS" \
+            cargo test --test e3_soak -- --include-ignored --test-threads=1 --nocapture
+
+      # Separate from whether the assertions held: a tier that skipped itself here is a broken
+      # runner, and this is what turns that back into a failure.
+      - name: Prove the tier ran
+        if: always()
+        run: |
+          sudo chown -R "$(id -u)" target/tier-markers 2>/dev/null || true
+          ./scripts/check-tiers.sh e3_soak
+
+      - name: Keep the evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-evidence
+          path: |
+            target/tier-markers/**
+            target/evidence/**
+          if-no-files-found: ignore
