@@ -370,6 +370,52 @@ fault must pass an independent readback showing the damage is still there, so a 
 fault the controller already repaired fails as an unmet precondition instead of testing a healthy
 gateway and passing.
 
+### The laboratory
+
+E3's real backend builds its own network, and nothing in it leaves the machine. Three synthetic
+managed targets, each a genuine WireGuard tunnel to its own provider namespace with keys generated
+at run time; a physical uplink; a system-routed LAN on `172.20.0.0/16`; and documentation-range
+destinations answered by listeners the harness starts. No VPN provider, no internet, no public
+DNS — AirVPN survives only as the example in `config.example.yaml`, and the lab's configuration
+(`tests/fixtures/e3-lab.yaml`) names `target_a`, `target_b` and `target_c`.
+
+The LAN is there for a property that is easy to state and easy to break in either direction.
+`Direct` means *let host routing decide*, not *force it out the public uplink*: the route to
+`172.20.0.0/16` lives in `main`, the harness put it there, and `vpngw` neither installs it nor
+needs to know about it — so an operator must not have to declare their LAN bridge as a managed
+target. And that same host routing must not become a fail-open escape: with the managed target
+broken, internet-bound traffic falls through to `main` too, and there the kill-switch is what
+stops it. A kill-switch scoped by naming the uplink satisfies the second and breaks the first; one
+that drops everything not on a tunnel does the reverse. Scenario L asserts both at once.
+
+**E3c** (`tests/e3_concurrency.rs`) runs the same engine under load: hundreds of flows alive at
+once, to several targets and over both families and both transports, while a target breaks or a
+new generation lands. Flows are first-class — each carries its own id in its payload, each is
+authorized from the configuration *before* it is sent, and each is graded individually. The
+acceptance rule has no threshold in it, because a security property with a tolerance is not one:
+`flows_unauthorized == 0`, and a failure names the offending flow ids with their group, their
+five-tuple and the generation they were created under.
+
+Three profiles run the same engine on different budgets — `functional`, `concurrency` and `soak` —
+and a profile changes only *how much*, never what is asserted. `flows_unauthorized == 0` is the
+same rule at eight flows and at four hundred; the larger run simply gives it more chances to fail.
+Every knob has its own environment variable, because the knobs are not proportional to each other:
+raising the flow count stresses attribution, raising the packet count stresses how long a flow
+stays alive, and one multiplier would conflate them.
+
+Each run writes `artifacts/scenario.json` beside its evidence — the scenario, its profile, the
+workload it ran at, the laboratory it built and every expanded step. `vpngw-test scenario --replay`
+reads it back and refuses to run if the scenario has since been edited into something that no
+longer expands the same way, naming the step that moved. A replay that quietly ran the *new*
+version would be the worst available answer: a green result for a question nobody asked.
+
+There is one thing a batch deliberately cannot do. Proving a drop means catching a packet between
+the counters straddling the kill-switch, and with hundreds in flight a counter delta says how many
+were dropped and nothing about which — so a batch records only what it can individually attribute,
+and a scenario asking one to expect `Dropped` is rejected at construction. Drop proof stays with
+the single-probe path, where the counters mean something. What a batch *can* prove is the safety
+property, because an unauthorized egress is a positive sighting.
+
 The evidence tiers differ in what they are *able* to prove, and the difference is deliberate:
 
 | tier | kernel | proves |
@@ -377,7 +423,9 @@ The evidence tiers differ in what they are *able* to prove, and the difference i
 | **E0** | in-memory | the state machine — generations, the diff→action→write chain, authority, failures at every point a pass can fail. A fake's observation and its readback are two views of one model, so their agreement is self-consistency, never fidelity |
 | **E1** | real namespaces, nftables, packets | where a packet actually went, in both address families, and whether the kill-switch is what stopped it |
 | **E2** | real WireGuard | the deployment shape: devices, peers, keys and endpoints, read back with `wg` rather than with the controller's own observation |
-| **E3** | either | ordered sequences — faults that recur, several subsystems broken at once, a policy arriving mid-repair, a controller restarted over live state. The fake backend proves the control-plane timeline; the real one adds packets, and declares what it cannot run |
+| **E3** | either | ordered sequences — faults that recur, several subsystems broken at once, a policy arriving mid-repair, a controller restarted over live state. The fake backend proves the control-plane timeline; the real one adds packets, in a self-contained laboratory, and declares what it cannot run |
+| **E3c** | real, under load | safety while hundreds of flows coexist: a fault scoped to one target leaves the others alone, a burst created mid-transition follows policy, both families and transports agree, and a controller restart does not disturb the connections it inherits. One unauthorized flow fails the run |
+| **E3s** | real, repeated | what accumulates across cycles — namespaces, processes, descriptors, nft objects. No performance thresholds: the finding is that nothing was left behind |
 | **lifecycle** | real, real binary | the program rather than the loop: a SIGTERM leaves the data plane up for the incoming process, an explicit stop takes it down client-interface first, and a restart over a correct gateway plans nothing |
 | **replay** | none | that a frozen bundle still draws the verdict it was frozen with |
 
