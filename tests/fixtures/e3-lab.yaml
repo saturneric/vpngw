@@ -1,0 +1,96 @@
+# The E3 laboratory configuration.
+#
+# Test data, not an operator's file. It lives under `tests/fixtures/` rather than beside
+# `config.example.yaml` for a load-bearing reason: `.gitignore` sends every `/config.*.yaml`
+# to the secrets rule, so the previous `config.e3.yaml` was invisible to git and the kernel CI
+# job could not construct the E3 backend at all.
+#
+# Nothing here is reachable from the internet, and no credential in it is real. The harness
+# overwrites every key at run time (`deployment::Keys::generate`) and rewrites each target's
+# endpoint to the provider namespace the lab built for it, so the placeholders below are only
+# ever parsed, never used.
+#
+# Target names are `[a-z0-9_]` because they are spliced verbatim into nftables set names
+# (`via_target_a4`, `dom_target_a6`), which is why they are not spelled `target-a`.
+
+server:
+  wg:
+    interface: wg0
+    address: 10.8.0.0/24
+    address6: fd00:8::/64
+    listen_port: 51820
+    private_key: auto
+    public_endpoint: gateway.lab.invalid
+
+# Synthetic managed targets. Each is a real WireGuard tunnel to a provider namespace the
+# harness builds; none of them is a VPN provider, and the lab needs no internet access.
+upstreams:
+  - name: target_a
+    interface: wgt_a
+    private_key: { literal: "" }
+    peer_public_key: ""
+    preshared_key: ""
+    endpoint: "192.168.2.2:51821"
+    address: 10.16.0.1/24
+    address6: fd00:16:0::1/64
+    persistent_keepalive: 25
+
+  - name: target_b
+    interface: wgt_b
+    private_key: { literal: "" }
+    peer_public_key: ""
+    preshared_key: ""
+    endpoint: "192.168.2.6:51822"
+    address: 10.16.1.1/24
+    address6: fd00:16:1::1/64
+    persistent_keepalive: 25
+
+  - name: target_c
+    interface: wgt_c
+    private_key: { literal: "" }
+    peer_public_key: ""
+    preshared_key: ""
+    endpoint: "192.168.2.10:51823"
+    address: 10.16.2.1/24
+    address6: fd00:16:2::1/64
+    persistent_keepalive: 25
+
+routing:
+  # Unmatched client traffic goes through a managed target, so the kill-switch is armed.
+  default: target_a
+  # Named so the lab's veth does not collide with whatever the host calls its real interface.
+  uplink: wan0
+
+  rules:
+    # The system-routed LAN. `main` already knows how to reach this prefix — the harness adds
+    # the bridge and its connected route, `vpngw` does not — so Direct here means "let host
+    # routing decide", not "force it out the public uplink". This carve-out is the workflow the
+    # lab exists to protect: an operator must not have to declare the LAN bridge as a target.
+    - to: direct
+      cidrs:
+        - 172.20.0.0/16
+
+    # The ordinary private carve-out.
+    - to: direct
+      cidrs:
+        - 10.0.0.0/8
+        - 192.168.0.0/16
+        - fc00::/7
+
+    # Documentation ranges, one per target, so a scenario can address a specific one and a
+    # packet arriving at the wrong provider namespace is a visible misrouting rather than a
+    # coincidence. RFC 5737 / RFC 3849: reserved for exactly this, and routable nowhere.
+    - to: target_b
+      cidrs:
+        - 203.0.113.0/24
+
+    - to: target_c
+      cidrs:
+        - 198.51.100.0/24
+        - 2001:db8:c::/48
+
+dns:
+  # Never queried: the lab resolves nothing, and a scenario that needs a dynamic answer
+  # publishes it directly rather than going through a resolver.
+  upstreams:
+    - https://dns.invalid/dns-query

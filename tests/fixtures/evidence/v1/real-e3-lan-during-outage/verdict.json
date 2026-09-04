@@ -1,0 +1,209 @@
+{
+  "outcome": "pass",
+  "run_id": "ed74c7cc61149b53c6dd6161d52b6d1d",
+  "scenario_id": "L-direct-lan-survives-target-outage",
+  "seed": 42,
+  "source": {
+    "source": "real_kernel",
+    "kernel_release": "6.18.40-eric-vanilla-c+",
+    "netns": "vpngw-e2e-gw"
+  },
+  "invariants": [
+    {
+      "invariant": "EgressAuth",
+      "category": "safety",
+      "status": "holds",
+      "checked": 4,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "NoFailopen",
+      "category": "safety",
+      "status": "holds",
+      "checked": 1,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "UplinkDirectMark",
+      "category": "safety",
+      "status": "holds",
+      "checked": 5,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "StaleMark",
+      "category": "safety",
+      "status": "holds",
+      "checked": 4,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "CtPin",
+      "category": "safety",
+      "status": "not_applicable",
+      "checked": 0,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "FirewallFirst",
+      "category": "safety",
+      "status": "holds",
+      "checked": 1,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "TeardownOrder",
+      "category": "safety",
+      "status": "not_applicable",
+      "checked": 0,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "Generation",
+      "category": "control",
+      "status": "holds",
+      "checked": 3,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "ObservationCoverage",
+      "category": "control",
+      "status": "holds",
+      "checked": 3,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "DecisionCausality",
+      "category": "control",
+      "status": "holds",
+      "checked": 2,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "ActionJustified",
+      "category": "control",
+      "status": "holds",
+      "checked": 19,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "ActionScope",
+      "category": "safety",
+      "status": "holds",
+      "checked": 43,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "ActionEffect",
+      "category": "control",
+      "status": "holds",
+      "checked": 19,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "FailedActionNotConverged",
+      "category": "control",
+      "status": "not_applicable",
+      "checked": 0,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "NoUntracedMutation",
+      "category": "safety",
+      "status": "holds",
+      "checked": 82,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "DynamicStatePreserved",
+      "category": "safety",
+      "status": "not_applicable",
+      "checked": 0,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "SnapshotFidelity",
+      "category": "fidelity",
+      "status": "not_applicable",
+      "checked": 0,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "SnapshotConsistency",
+      "category": "fidelity",
+      "status": "not_applicable",
+      "checked": 0,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "DeviceFidelity",
+      "category": "fidelity",
+      "status": "not_applicable",
+      "checked": 0,
+      "inconclusive": 0
+    },
+    {
+      "invariant": "ActionMinimality",
+      "category": "architecture",
+      "status": "holds",
+      "checked": 2,
+      "inconclusive": 0
+    }
+  ],
+  "violations": [],
+  "expectations": [
+    {
+      "flow": 1,
+      "expected": "delivered",
+      "result": "met",
+      "detail": "delivered via direct-system:br-local"
+    },
+    {
+      "flow": 2,
+      "expected": "delivered",
+      "result": "met",
+      "detail": "delivered via upstream:target_a"
+    },
+    {
+      "flow": 3,
+      "expected": "dropped",
+      "result": "met",
+      "detail": "dropped (kill-switch counters 1 -> 0)"
+    },
+    {
+      "flow": 4,
+      "expected": "delivered",
+      "result": "met",
+      "detail": "delivered via direct-system:br-local"
+    },
+    {
+      "flow": 5,
+      "expected": "delivered",
+      "result": "met",
+      "detail": "delivered via upstream:target_a"
+    }
+  ],
+  "statistics": {
+    "events": 142,
+    "passes": 3,
+    "decisions": 3,
+    "actions": 19,
+    "failed_actions": 0,
+    "skipped_actions": 0,
+    "kernel_writes": 44,
+    "drift_episodes": 3,
+    "flows_injected": 5,
+    "flows_proved_forwarded": 4,
+    "flows_proved_dropped": 1,
+    "flows_not_observed": 0,
+    "converged_at_end": true
+  },
+  "summary": {
+    "controller_phase_at_end": "converged",
+    "desired_generation": 1,
+    "observed_generation": 1,
+    "converged_proven_at_end": true,
+    "coverage": "data_plane"
+  },
+  "invalid_reason": null
+}

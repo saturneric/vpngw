@@ -1,0 +1,56 @@
+{
+  "template": "managed_plus_system_lan",
+  "families": "v4",
+  "client_ns": "vpngw-e2e-client",
+  "gateway_ns": "vpngw-e2e-gw",
+  "uplink_ns": "vpngw-e2e-uplink",
+  "uplink": "wan0",
+  "wg": "wg0",
+  "targets": [
+    {
+      "index": 0,
+      "name": "target_a",
+      "iface": "wgt_a",
+      "netns": "vpngw-e2e-upstream",
+      "provider_iface": "wgprov",
+      "gw_underlay": "192.168.2.1",
+      "provider_underlay": "192.168.2.2",
+      "underlay_iface": "up0",
+      "listen_port": 51821,
+      "tunnel_addr": "10.16.0.2"
+    },
+    {
+      "index": 1,
+      "name": "target_b",
+      "iface": "wgt_b",
+      "netns": "vpngw-e2e-upstream1",
+      "provider_iface": "wgprov1",
+      "gw_underlay": "192.168.2.5",
+      "provider_underlay": "192.168.2.6",
+      "underlay_iface": "up1",
+      "listen_port": 51822,
+      "tunnel_addr": "10.16.1.2"
+    },
+    {
+      "index": 2,
+      "name": "target_c",
+      "iface": "wgt_c",
+      "netns": "vpngw-e2e-upstream2",
+      "provider_iface": "wgprov2",
+      "gw_underlay": "192.168.2.9",
+      "provider_underlay": "192.168.2.10",
+      "underlay_iface": "up2",
+      "listen_port": 51823,
+      "tunnel_addr": "10.16.2.2"
+    }
+  ],
+  "lan": {
+    "bridge": "br-local",
+    "netns": "vpngw-e2e-lan",
+    "cidr": "172.20.0.0/16",
+    "gw_addr": "172.20.255.1",
+    "peer_addr": "172.20.255.2",
+    "link_prefix": 30,
+    "peer_iface": "lan0"
+  }
+}

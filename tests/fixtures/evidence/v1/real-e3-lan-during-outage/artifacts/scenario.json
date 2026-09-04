@@ -1,0 +1,84 @@
+{
+  "scenario": "L-direct-lan-survives-target-outage",
+  "why": "Direct is system routing, and system routing is not a way out of the kill-switch",
+  "backend": "real",
+  "profile": "functional",
+  "template": "ManagedPlusSystemLan",
+  "seed": 42,
+  "workload": {
+    "profile": "functional",
+    "flows_per_group": 8,
+    "burst": 16,
+    "concurrency": 8,
+    "packets_per_flow": 2,
+    "interval_ms": 20,
+    "cycles": 1
+  },
+  "lab": {
+    "client_ns": "vpngw-e2e-client",
+    "families": "v4",
+    "gateway_ns": "vpngw-e2e-gw",
+    "lan": {
+      "bridge": "br-local",
+      "cidr": "172.20.0.0/16",
+      "gw_addr": "172.20.255.1",
+      "link_prefix": 30,
+      "netns": "vpngw-e2e-lan",
+      "peer_addr": "172.20.255.2",
+      "peer_iface": "lan0"
+    },
+    "targets": [
+      {
+        "gw_underlay": "192.168.2.1",
+        "iface": "wgt_a",
+        "index": 0,
+        "listen_port": 51821,
+        "name": "target_a",
+        "netns": "vpngw-e2e-upstream",
+        "provider_iface": "wgprov",
+        "provider_underlay": "192.168.2.2",
+        "tunnel_addr": "10.16.0.2",
+        "underlay_iface": "up0"
+      },
+      {
+        "gw_underlay": "192.168.2.5",
+        "iface": "wgt_b",
+        "index": 1,
+        "listen_port": 51822,
+        "name": "target_b",
+        "netns": "vpngw-e2e-upstream1",
+        "provider_iface": "wgprov1",
+        "provider_underlay": "192.168.2.6",
+        "tunnel_addr": "10.16.1.2",
+        "underlay_iface": "up1"
+      },
+      {
+        "gw_underlay": "192.168.2.9",
+        "iface": "wgt_c",
+        "index": 2,
+        "listen_port": 51823,
+        "name": "target_c",
+        "netns": "vpngw-e2e-upstream2",
+        "provider_iface": "wgprov2",
+        "provider_underlay": "192.168.2.10",
+        "tunnel_addr": "10.16.2.2",
+        "underlay_iface": "up2"
+      }
+    ],
+    "template": "managed_plus_system_lan",
+    "uplink": "wan0",
+    "uplink_ns": "vpngw-e2e-uplink",
+    "wg": "wg0"
+  },
+  "steps": [
+    "TickUntilConverged{max:5}",
+    "Probe{lan-before}",
+    "Probe{tunnel-before}",
+    "Fault(upstream-route-lost)",
+    "Probe{tunnel-during-outage}",
+    "Probe{lan-during-outage}",
+    "RecoverFault(Last)",
+    "TickUntilConverged{max:5}",
+    "Probe{tunnel-after}"
+  ]
+}

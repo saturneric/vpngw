@@ -69,7 +69,7 @@ impl Env {
         let keys = Keys::generate();
         let p = dir.path();
         std::fs::write(p.join("server.key"), &keys.server.private).expect("server key");
-        std::fs::write(p.join("upstream.key"), &keys.upstream.private).expect("upstream key");
+        std::fs::write(p.join("upstream.key"), &keys.first_target().upstream.private).expect("upstream key");
         std::fs::create_dir_all(p.join("state")).expect("state dir");
 
         let config = p.join("vpngw.yaml");
@@ -107,7 +107,7 @@ impl Env {
                  \x20 token: {{ literal: lifecycle }}\n",
                 state = p.join("state").display(),
                 p = p.display(),
-                prov = keys.provider.public,
+                prov = keys.first_target().provider.public,
             ),
         )
         .expect("config");

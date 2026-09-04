@@ -38,9 +38,18 @@ pub enum Tier {
     E2eDataplane,
     E2eEvidence,
     E2eLifecycle,
-    E2eScenarios,
     /// E3 over a fake backend: ordered sequences in an ordinary `cargo test`.
     E3Scenarios,
+    /// E3 over a real kernel: the same sequences, real namespaces and real packets.
+    ///
+    /// Named for the file that runs it. It used to be `E2eScenarios`/`e2e_scenarios`, the
+    /// one place a test binary and its tier disagreed, which made `check-tiers.sh` look
+    /// like it was vouching for a tier that does not exist.
+    E3ScenariosReal,
+    /// E3 under bounded concurrent load: many simultaneous flows, real kernel.
+    E3Concurrency,
+    /// E3 repeated and larger, looking for what accumulates. Scheduled, never on a PR.
+    E3Soak,
 }
 
 impl Tier {
@@ -53,8 +62,10 @@ impl Tier {
             Tier::E2eDataplane => "e2e_dataplane",
             Tier::E2eEvidence => "e2e_evidence",
             Tier::E2eLifecycle => "e2e_lifecycle",
-            Tier::E2eScenarios => "e2e_scenarios",
             Tier::E3Scenarios => "e3_scenarios",
+            Tier::E3ScenariosReal => "e3_scenarios_real",
+            Tier::E3Concurrency => "e3_concurrency",
+            Tier::E3Soak => "e3_soak",
         }
     }
 }

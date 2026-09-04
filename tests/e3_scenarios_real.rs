@@ -14,7 +14,8 @@ mod tier;
 
 use tier::{Skip, Tier};
 use vpngw::verify::harness::scenario::real::RealBackend;
-use vpngw::verify::harness::scenario::{driver, library, BackendKind};
+use vpngw::verify::harness::scenario::profile::Profile;
+use vpngw::verify::harness::scenario::{driver, scenarios_for, BackendKind};
 use vpngw::verify::harness::topology;
 use vpngw_evidence::ids::Seed;
 
@@ -54,21 +55,30 @@ fn helper() -> Option<std::path::PathBuf> {
 }
 
 fn config() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config.e3.yaml")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/e3-lab.yaml")
 }
 
 #[test]
 #[ignore = "needs root, ip and nft; run via scripts/test-kernel.sh"]
 fn scenarios_hold_over_a_real_kernel() {
-    require_tier!(Tier::E2eScenarios, probe);
+    require_tier!(Tier::E3ScenariosReal, probe);
 
     let exe = helper().expect("helper binary");
-    for s in library::scenarios() {
+    // A substring filter, for iterating on one scenario without paying for the tier. Never a
+    // silent narrowing: it is announced, and CI does not set it — every scenario runs there.
+    let only = std::env::var("VPNGW_E3_ONLY").ok();
+    if let Some(f) = &only {
+        println!("VPNGW_E3_ONLY={f}: running only scenarios whose name contains it");
+    }
+    for s in scenarios_for(Profile::Functional) {
         if !s.backends.claims(BackendKind::Real) {
             continue;
         }
+        if only.as_ref().is_some_and(|f| !s.name.contains(f.as_str())) {
+            continue;
+        }
         let d = tempfile::tempdir().expect("scratch dir");
-        let mut backend = RealBackend::start(d.path(), s.name, &exe, &config())
+        let mut backend = RealBackend::start(d.path(), s.name, &exe, &config(), s.template)
             .unwrap_or_else(|e| panic!("{}: real backend: {e:#}", s.name));
         match driver::run(&s, &mut backend, Seed(42)).unwrap_or_else(|e| panic!("{e}")) {
             driver::Run::Ran(out) => {

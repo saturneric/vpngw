@@ -1,0 +1,86 @@
+server:
+  wg:
+    interface: wg0
+    address: 10.8.0.0/24
+    address6: fd00:8::/64
+    listen_port: 51820
+    private_key: <redacted>
+    public_endpoint: gateway.lab.invalid
+    mtu: null
+upstreams:
+- name: target_a
+  interface: wgt_a
+  private_key: <redacted>
+  peer_public_key: XFn4fDgoyfyPxpxRzfKZqdK7WPzILy0JuWBC9TN0bSI=
+  preshared_key: null
+  endpoint: 192.168.2.2:51821
+  address: 10.16.0.1/24
+  address6: fd00:16:0::1/64
+  persistent_keepalive: 25
+  mtu: null
+- name: target_b
+  interface: wgt_b
+  private_key: <redacted>
+  peer_public_key: CVBovj9/QhrOmuYqQ1xSrJWBGlzUf2zx+FALZRNbnwo=
+  preshared_key: null
+  endpoint: 192.168.2.6:51822
+  address: 10.16.1.1/24
+  address6: fd00:16:1::1/64
+  persistent_keepalive: 25
+  mtu: null
+- name: target_c
+  interface: wgt_c
+  private_key: <redacted>
+  peer_public_key: bon0VZ9rvjDxq9tgklublWo+OweyRNXJgN6/7IFO4Q4=
+  preshared_key: null
+  endpoint: 192.168.2.10:51823
+  address: 10.16.2.1/24
+  address6: fd00:16:2::1/64
+  persistent_keepalive: 25
+  mtu: null
+routing:
+  default: target_a
+  rules:
+  - to: direct
+    cidrs:
+    - 172.20.0.0/16
+    domains: []
+    domain_keywords: []
+    domain_regexes: []
+    rule_sets: []
+  - to: direct
+    cidrs:
+    - 10.0.0.0/8
+    - 192.168.0.0/16
+    - fc00::/7
+    domains: []
+    domain_keywords: []
+    domain_regexes: []
+    rule_sets: []
+  - to: target_b
+    cidrs:
+    - 203.0.113.0/24
+    domains: []
+    domain_keywords: []
+    domain_regexes: []
+    rule_sets: []
+  - to: target_c
+    cidrs:
+    - 198.51.100.0/24
+    - 2001:db8:c::/48
+    domains: []
+    domain_keywords: []
+    domain_regexes: []
+    rule_sets: []
+  uplink: wan0
+  steer_ttl_secs: 7200
+dns:
+  port: 53
+  upstreams:
+  - https://dns.invalid/dns-query
+ui:
+  listen: 0.0.0.0:51821
+  token: auto
+performance:
+  mss_clamp: true
+state_dir: /var/lib/vpngw

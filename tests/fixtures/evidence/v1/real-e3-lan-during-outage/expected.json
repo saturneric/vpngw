@@ -1,0 +1,9 @@
+{
+  "outcome": "pass",
+  "violated": [],
+  "inconclusive": [],
+  "phase": "converged",
+  "converged": true,
+  "coverage": "data_plane",
+  "why": "The workflow the product must never break, frozen so it can be replayed on a laptop with no kernel. `Direct` means let host routing decide, not force it out the public uplink: LAN traffic for 172.20.0.0/16 leaves by `br-local` and is still `TargetClass::Direct`, while the managed target is down and its traffic is provably eaten by the kill-switch. The two claims pull in opposite directions — a kill-switch scoped by naming the uplink satisfies the second and breaks the first — and this is the only bundle in which a `DirectSystem` observation appears at all, so it is what stops `INV-EGRESS-AUTH` from quietly going back to comparing interface names."
+}

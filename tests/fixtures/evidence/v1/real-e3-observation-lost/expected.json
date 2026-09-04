@@ -1,0 +1,11 @@
+{
+  "outcome": "inconclusive",
+  "violated": [],
+  "inconclusive": [
+    "INV-NO-FAILOPEN"
+  ],
+  "phase": "converged",
+  "converged": true,
+  "coverage": "data_plane",
+  "why": "Losing the ability to observe must weaken the proof, never manufacture one. The gateway here is fine — the route is gone, the kill-switch drops, the packet dies — but the counters that would prove it have been removed, so the run is `Inconclusive` and `INV-NO-FAILOPEN` undecided. It is the third member of the family with real-route-gone-proved-drop and real-blackhole-inconclusive: the same symptom (nothing arrives) with a third distinct cause, and the one where the fault is in the *observer* rather than the gateway. A verdict that rounded this up to a pass would be treating an inability to look as a clean bill of health."
+}

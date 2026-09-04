@@ -1,0 +1,89 @@
+{
+  "schema_version": 3,
+  "run_id": "ed74c7cc61149b53c6dd6161d52b6d1d",
+  "scenario_id": "L-direct-lan-survives-target-outage",
+  "seed": 42,
+  "source": {
+    "source": "real_kernel",
+    "kernel_release": "6.18.40-eric-vanilla-c+",
+    "netns": "vpngw-e2e-gw"
+  },
+  "software": {
+    "version": "0.1.0",
+    "git_sha": "unknown"
+  },
+  "harness_rev": "e3-scenarios",
+  "host": {
+    "kernel": "6.18.40-eric-vanilla-c+",
+    "hostname": "1bb455087f6e"
+  },
+  "started_wall": {
+    "unix_secs": 1788534363,
+    "nanos": 814890872
+  },
+  "finished_wall": {
+    "unix_secs": 1788534371,
+    "nanos": 375908545
+  },
+  "config_sha256": "sha256:fd06df0b5003ea57bc7ed1d95c819abd862a2688e153d28bc1f21fcca0e03633",
+  "plan_hash": "sha256:35c56fb86ca6d5a953b406376d183d896f169e7eee6598fb1a164904c5b7ec4c",
+  "events": {
+    "count": 142,
+    "last_seq": 141,
+    "sha256": "sha256:79330696e9627d117a390d72baa937bba2efefc4b8fc76d5bd52212950fcf8da"
+  },
+  "artifacts": [
+    {
+      "path": "capabilities.json",
+      "sha256": "sha256:d138135752f26446029120f65005e120e61d6e50263a2567c67ce81bfe6efb17"
+    },
+    {
+      "path": "config.yaml",
+      "sha256": "sha256:fd06df0b5003ea57bc7ed1d95c819abd862a2688e153d28bc1f21fcca0e03633"
+    },
+    {
+      "path": "artifacts/lab.json",
+      "sha256": "sha256:ba034e8fd01549502a30b4221ad7a3b5fab6b6eb9cd6b161599e80d52eeaeaa5"
+    },
+    {
+      "path": "policy-plan.json",
+      "sha256": "sha256:e29d87ed10136f51a0d066fef3494124bc1c67b87d10f0ca21295a69c8df8e8f"
+    },
+    {
+      "path": "snapshots/kernel-000001.json",
+      "sha256": "sha256:4078fb1ad42a0d41131b340ad717a2762eacba2d3be1636e99621b0a42c61112"
+    },
+    {
+      "path": "snapshots/kernel-000002.json",
+      "sha256": "sha256:9d1e1820933d2e549106f971c54cace450b6f609ddfd1227774eb27f98f307fe"
+    },
+    {
+      "path": "snapshots/kernel-000003.json",
+      "sha256": "sha256:52fe9ed5a0724794f1e177d79735d6acba27f5763b3b0341257aebb3989ccdd9"
+    },
+    {
+      "path": "artifacts/scenario.json",
+      "sha256": "sha256:58723af71841055a8de6f6e1d0879993a733012635cd6995aeeb25292f83d08c"
+    },
+    {
+      "path": "snapshots/kernel-000004.json",
+      "sha256": "sha256:b9030c8529a6b0659e84e0541d5f1bd677ea625a17cca8608db07cd00d37c623"
+    },
+    {
+      "path": "snapshots/kernel-000005.json",
+      "sha256": "sha256:132c0442ffbd73854294c29836c394d9eb1bc141daafc50997a23869d62256af"
+    },
+    {
+      "path": "snapshots/kernel-000006.json",
+      "sha256": "sha256:230c226d60e1629b66f03fc171671d601f95f51cf7294c22c2b5a8aa4b062222"
+    },
+    {
+      "path": "snapshots/kernel-000007.json",
+      "sha256": "sha256:4c7d2e2f1f5d1b1332e5542b36a4e84120a84a5b13850275eb79ea706e838652"
+    }
+  ],
+  "status": {
+    "status": "complete"
+  },
+  "producer": "vpngw-evidence"
+}

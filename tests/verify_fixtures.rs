@@ -133,6 +133,17 @@ fn captured() -> Vec<&'static str> {
         // down again — so `INV-TEARDOWN-ORDER` and `INV-DEVICE-FIDELITY` can be replayed by
         // anyone, on a laptop, with no kernel involved.
         "real-wg-teardown",
+        // From E3's laboratory, and each freezes a verdict nothing else here can produce.
+        //
+        // The LAN one is the only bundle containing a `DirectSystem` observation at all, so it
+        // is what stops `INV-EGRESS-AUTH` from drifting back to comparing interface names
+        // instead of policy identities — the bug that made every correct LAN delivery read as a
+        // foreign egress.
+        "real-e3-lan-during-outage",
+        // And the third member of the family with `real-route-gone-proved-drop` and
+        // `real-blackhole-inconclusive`: the same symptom, a third cause, and the only one where
+        // what failed is the *observer* rather than the gateway.
+        "real-e3-observation-lost",
     ]
 }
 
