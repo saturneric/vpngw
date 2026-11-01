@@ -156,9 +156,9 @@ function DeviceRow({
       <Table.Td>
         <Group gap="xs" wrap="nowrap">
           <IconDeviceMobile size={18} opacity={0.6} />
-          <div>
-            <UnstyledButton onClick={onOpen}>
-              <Text fw={600} size="sm">
+          <div style={{ minWidth: 0 }}>
+            <UnstyledButton onClick={onOpen} maw="100%">
+              <Text fw={600} size="sm" truncate>
                 {peer.name}
               </Text>
             </UnstyledButton>
@@ -182,16 +182,20 @@ function DeviceRow({
       </Table.Td>
       <Table.Td visibleFrom="sm">
         <Group gap={10} wrap="nowrap">
-          {trend && <Sparkline points={trend} />}
+          {/* Space is held for the sparkline and for the longest rate ("1023 KB/s"), so a
+              changing number never moves its neighbours. */}
+          <div style={{ width: 72, flexShrink: 0 }}>
+            {trend && <Sparkline points={trend} />}
+          </div>
           <Group gap={2} wrap="nowrap">
             <IconArrowUp size={13} color="var(--mantine-color-teal-5)" />
-            <Text size="xs" ff="monospace">
+            <Text size="xs" ff="monospace" w="9ch">
               {rate(flow?.up_bps ?? 0)}
             </Text>
           </Group>
           <Group gap={2} wrap="nowrap">
             <IconArrowDown size={13} color="var(--mantine-color-blue-5)" />
-            <Text size="xs" ff="monospace">
+            <Text size="xs" ff="monospace" w="9ch">
               {rate(flow?.down_bps ?? 0)}
             </Text>
           </Group>
@@ -338,20 +342,26 @@ export function Devices() {
         </Text>
       ) : (
         <Table.ScrollContainer minWidth={480}>
-          <Table verticalSpacing="sm" highlightOnHover>
+          {/* Fixed widths: with automatic layout every poll re-measured the columns, so a rate
+              going from "112 B/s" to "48.4 KB/s" shifted the whole table. */}
+          <Table verticalSpacing="sm" highlightOnHover layout="fixed">
             <Table.Thead>
               <Table.Tr>
                 <Table.Th>Device</Table.Th>
-                <Table.Th>Status</Table.Th>
-                <Table.Th visibleFrom="sm">Now</Table.Th>
-                <Table.Th visibleFrom="md">
+                <Table.Th w={110}>Status</Table.Th>
+                <Table.Th visibleFrom="sm" w={260}>
+                  Now
+                </Table.Th>
+                <Table.Th visibleFrom="md" w={160}>
                   <Hint label="Counted by the gateway's WireGuard interface: ↑ sent by the device, ↓ received by it.">
                     <Text size="sm" fw={600} td="underline dotted">
                       Total
                     </Text>
                   </Hint>
                 </Table.Th>
-                <Table.Th ta="right">Actions</Table.Th>
+                <Table.Th ta="right" w={140}>
+                  Actions
+                </Table.Th>
               </Table.Tr>
             </Table.Thead>
             <Table.Tbody>

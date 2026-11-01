@@ -312,34 +312,44 @@ export function Activity() {
             : "No active connections right now."}
         </Text>
       ) : (
-        <Table.ScrollContainer minWidth={940} maxHeight={460}>
+        <Table.ScrollContainer minWidth={1080} maxHeight={460}>
+          {/* Fixed widths, so columns hold still as rates and byte counts change every poll;
+              long names are truncated rather than allowed to widen their column. */}
           <Table
             verticalSpacing="xs"
             fz="sm"
             stickyHeader
             highlightOnHover
+            layout="fixed"
             styles={{
               th: { whiteSpace: "nowrap" },
-              td: { whiteSpace: "nowrap" },
+              td: { whiteSpace: "nowrap", overflow: "hidden" },
             }}
           >
             <Table.Thead>
               <Table.Tr>
-                <Th label="Device" {...thProps("device")} />
-                <Th label="Source" {...thProps("source")} />
+                <Th label="Device" w={120} {...thProps("device")} />
+                <Th label="Source" w={120} {...thProps("source")} />
                 <Th label="Destination" {...thProps("destination")} />
-                <Th label="Egress" {...thProps("egress")} />
-                <Th label="Proto" {...thProps("proto")} />
-                <Th label="State" {...thProps("state")} />
-                <Th label="↑ Rate" align="right" ta="right" {...thProps("up_rate")} />
+                <Th label="Egress" w={120} {...thProps("egress")} />
+                <Th label="Proto" w={70} {...thProps("proto")} />
+                <Th label="State" w={110} {...thProps("state")} />
+                <Th
+                  label="↑ Rate"
+                  align="right"
+                  ta="right"
+                  w={90}
+                  {...thProps("up_rate")}
+                />
                 <Th
                   label="↓ Rate"
                   align="right"
                   ta="right"
+                  w={90}
                   {...thProps("down_rate")}
                 />
-                <Th label="Up" align="right" ta="right" {...thProps("up")} />
-                <Th label="Down" align="right" ta="right" {...thProps("down")} />
+                <Th label="Up" align="right" ta="right" w={90} {...thProps("up")} />
+                <Th label="Down" align="right" ta="right" w={90} {...thProps("down")} />
               </Table.Tr>
             </Table.Thead>
             <Table.Tbody>
@@ -349,16 +359,19 @@ export function Activity() {
                   <Table.Td>
                     {/* Click a device to see only its flows. */}
                     <UnstyledButton
+                      maw="100%"
                       onClick={() => {
                         setDevice(deviceLabel(c));
                         setPage(1);
                       }}
                     >
-                      <Text size="sm">{deviceLabel(c)}</Text>
+                      <Text size="sm" truncate title={deviceLabel(c)}>
+                        {deviceLabel(c)}
+                      </Text>
                     </UnstyledButton>
                   </Table.Td>
                   <Table.Td>
-                    <Text size="xs" c="dimmed" ff="monospace">
+                    <Text size="xs" c="dimmed" ff="monospace" truncate title={c.src_ip}>
                       {c.src_ip}
                     </Text>
                   </Table.Td>
@@ -370,6 +383,9 @@ export function Activity() {
                       ff="monospace"
                       c="var(--mantine-color-text)"
                       underline="hover"
+                      display="block"
+                      truncate
+                      title={destination(c)}
                     >
                       {destination(c)}
                     </Anchor>
