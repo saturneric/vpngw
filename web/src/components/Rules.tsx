@@ -349,6 +349,7 @@ export function Rules({
           />
           <Select
             placeholder="Any egress"
+            aria-label="Filter by egress"
             clearable
             data={data?.actions ?? []}
             value={action}
@@ -360,6 +361,7 @@ export function Rules({
           />
           <Select
             placeholder="Any origin"
+            aria-label="Filter by origin"
             clearable
             data={data?.origins ?? []}
             value={origin}
@@ -371,6 +373,7 @@ export function Rules({
           />
           <Select
             placeholder="Any kind"
+            aria-label="Filter by kind"
             clearable
             data={["domain", "keyword", "regex", "cidr"]}
             value={kind}
@@ -396,55 +399,57 @@ export function Rules({
           </Text>
         )}
 
-        <Table striped highlightOnHover>
-          <Table.Thead>
-            <Table.Tr>
-              <Table.Th>Matcher</Table.Th>
-              <Table.Th>Kind</Table.Th>
-              <Table.Th>Egress</Table.Th>
-              <Table.Th>Origin</Table.Th>
-              <Table.Th>Order</Table.Th>
-            </Table.Tr>
-          </Table.Thead>
-          <Table.Tbody>
-            {(data?.rules ?? []).map((e) => (
-              <Table.Tr key={e.id}>
-                <Table.Td>
-                  <Code>{e.match}</Code>
-                </Table.Td>
-                <Table.Td>
-                  <Text size="xs">{e.kind}</Text>
-                </Table.Td>
-                <Table.Td>
-                  <EgressBadge to={e.action} />
-                </Table.Td>
-                <Table.Td>
-                  <Group gap={4}>
-                    {e.origin.length === 0 ? (
-                      <Text size="xs" c="dimmed">
-                        —
-                      </Text>
-                    ) : (
-                      e.origin.map((o, i) => (
-                        <Badge
-                          key={i}
-                          size="xs"
-                          variant="light"
-                          color={o.source === "config" ? "blue" : "grape"}
-                        >
-                          {originLabel(o)}
-                        </Badge>
-                      ))
-                    )}
-                  </Group>
-                </Table.Td>
-                <Table.Td>
-                  <OrderCell entry={e} />
-                </Table.Td>
+        <Table.ScrollContainer minWidth={640}>
+          <Table striped highlightOnHover>
+            <Table.Thead>
+              <Table.Tr>
+                <Table.Th>Matcher</Table.Th>
+                <Table.Th>Kind</Table.Th>
+                <Table.Th>Egress</Table.Th>
+                <Table.Th>Origin</Table.Th>
+                <Table.Th>Order</Table.Th>
               </Table.Tr>
-            ))}
-          </Table.Tbody>
-        </Table>
+            </Table.Thead>
+            <Table.Tbody>
+              {(data?.rules ?? []).map((e) => (
+                <Table.Tr key={e.id}>
+                  <Table.Td>
+                    <Code>{e.match}</Code>
+                  </Table.Td>
+                  <Table.Td>
+                    <Text size="xs">{e.kind}</Text>
+                  </Table.Td>
+                  <Table.Td>
+                    <EgressBadge to={e.action} />
+                  </Table.Td>
+                  <Table.Td>
+                    <Group gap={4}>
+                      {e.origin.length === 0 ? (
+                        <Text size="xs" c="dimmed">
+                          —
+                        </Text>
+                      ) : (
+                        e.origin.map((o, i) => (
+                          <Badge
+                            key={i}
+                            size="xs"
+                            variant="light"
+                            color={o.source === "config" ? "blue" : "grape"}
+                          >
+                            {originLabel(o)}
+                          </Badge>
+                        ))
+                      )}
+                    </Group>
+                  </Table.Td>
+                  <Table.Td>
+                    <OrderCell entry={e} />
+                  </Table.Td>
+                </Table.Tr>
+              ))}
+            </Table.Tbody>
+          </Table>
+        </Table.ScrollContainer>
 
         {!isLoading && (data?.rules.length ?? 0) === 0 && (
           <Text size="sm" c="dimmed" mt="md">

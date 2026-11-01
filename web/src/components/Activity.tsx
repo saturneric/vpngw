@@ -110,7 +110,10 @@ function Th({
 } & React.ComponentProps<typeof Table.Th>) {
   const Icon = !active ? IconSelector : desc ? IconArrowDown : IconArrowUp;
   return (
-    <Table.Th {...rest}>
+    <Table.Th
+      aria-sort={!active ? "none" : desc ? "descending" : "ascending"}
+      {...rest}
+    >
       <UnstyledButton
         onClick={() => onSort(sortKey)}
         w="100%"
@@ -284,8 +287,9 @@ export function Activity() {
               </Table.Tr>
             </Table.Thead>
             <Table.Tbody>
-              {pageRows.map((c, i) => (
-                <Table.Tr key={`${c.src_ip}-${c.dst_ip}-${c.dst_port}-${i}`}>
+              {/* Keyed by the flow, not its position, so a row stays put while the list polls. */}
+              {pageRows.map((c) => (
+                <Table.Tr key={connKey(c)}>
                   <Table.Td>
                     <Text size="sm">{deviceLabel(c)}</Text>
                   </Table.Td>

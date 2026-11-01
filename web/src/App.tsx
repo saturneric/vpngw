@@ -108,7 +108,7 @@ function HealthBadge() {
 
   return (
     <Tooltip label={tooltip}>
-      <Badge variant="dot" color={color} visibleFrom="xs">
+      <Badge variant="dot" color={color}>
         {label}
       </Badge>
     </Tooltip>
@@ -133,7 +133,10 @@ export default function App() {
               <HealthBadge />
             </Group>
             <Group gap="lg" wrap="nowrap">
-              <ThroughputPill />
+              {/* Phones get the health badge instead; the dashboard shows throughput too. */}
+              <Group visibleFrom="xs">
+                <ThroughputPill />
+              </Group>
               <ColorSchemeToggle />
             </Group>
           </Group>

@@ -12,7 +12,7 @@ import {
 } from "@mantine/core";
 import { IconAlertTriangle } from "@tabler/icons-react";
 import { isDisabled, type Controller, type Drift } from "../../lib/api";
-import { since } from "../../lib/format";
+import { duration, since } from "../../lib/format";
 
 export function phaseColor(phase: string): string {
   switch (phase) {
@@ -168,7 +168,7 @@ export function ControllerCard({
                   <Table.Td>
                     {u.last_handshake_age_secs === null
                       ? "—"
-                      : `${u.last_handshake_age_secs}s ago`}
+                      : `${duration(u.last_handshake_age_secs)} ago`}
                   </Table.Td>
                   {/* Verbatim. The field exists so a red verdict explains itself; showing the
                       verdict without its reason repeats the mistake it was added to fix. */}
