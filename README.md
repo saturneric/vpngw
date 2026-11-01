@@ -481,3 +481,7 @@ the job stops with nothing changed rather than part of a gateway built.
 - `./scripts/test-kernel.sh` runs the tests that need a real kernel — routing and packet
   conformance, the data-plane evidence tier, and the full WireGuard deployment — in a privileged
   container, demanding that every tier actually runs rather than accepting a skip.
+- `scripts/remote.sh cargo <args>` runs cargo on a faster build host (`VPNGW_REMOTE`, default
+  `debian.local`) over a mirror of the working tree, and `scripts/remote.sh kernel` runs the
+  kernel tiers there natively under sudo. Only files git would not ignore are copied. Prepare the
+  host once with `scripts/remote-setup.sh`.
