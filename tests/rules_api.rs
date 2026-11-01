@@ -295,3 +295,29 @@ fn without_a_plan_an_ip_lookup_declines_rather_than_inventing_one() {
     assert!(answer.ip.is_none(), "the packet layer does not");
     assert_eq!(answer.agree, None);
 }
+
+/// A domain answer names the list each match came from, so "why does this go there?" can point
+/// at a rule-set rather than only at an egress.
+#[test]
+fn a_domain_lookup_names_where_each_match_came_from() {
+    use vpngw::ruleset::provenance::{MatcherKind, Origin};
+    let cfg = config(vec![
+        direct(&[], &["icloud.com"]),
+        via("vpna", &[], &["mask.icloud.com"]),
+    ]);
+    let mut eff = effective(cfg.clone());
+    let mut prov = Provenance::with_rules(cfg.routing.rules.len());
+    let apple = Origin::RuleSet { url: "https://example.test/geosite-apple.srs".into() };
+    prov.rule_mut(0).note(MatcherKind::Domain, "icloud.com", apple.clone());
+    prov.rule_mut(1).note(MatcherKind::Domain, "mask.icloud.com", Origin::Config);
+    eff.provenance = Arc::new(prov);
+
+    let answer = rules::lookup(&eff, Some("mask.icloud.com"), None, &SteerRegistry::new());
+    let d = answer.domain.expect("a domain answer");
+    assert_eq!(d.egress, "vpna", "the most specific suffix wins");
+    let winner = d.matches.iter().find(|m| m.winner).expect("a winner");
+    assert_eq!(winner.r#match, "mask.icloud.com");
+    assert_eq!(winner.origin, vec![Origin::Config]);
+    let beaten = d.matches.iter().find(|m| !m.winner).expect("the shadowed match");
+    assert_eq!(beaten.origin, vec![apple]);
+}

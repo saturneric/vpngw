@@ -244,7 +244,8 @@ pub struct DomainAnswer {
     pub domain: String,
     pub egress: String,
     pub precedence: Precedence,
-    /// Every accepting route in evaluation order; the first is the winner.
+    /// Every accepting route, ordered by precedence (most specific suffix first, then keywords
+    /// and regexes in table order); the first is the winner.
     pub matches: Vec<DomainMatch>,
 }
 
@@ -255,6 +256,9 @@ pub struct DomainMatch {
     pub r#match: String,
     pub egress: String,
     pub winner: bool,
+    /// Where the matcher came from — the hand-written config or a rule-set — so "why does this
+    /// go there?" can name the list responsible.
+    pub origin: Vec<Origin>,
 }
 
 /// What the packet matcher says about an address.
@@ -295,8 +299,41 @@ pub struct Lookup {
 }
 
 const NOTE: &str = "Destinations are matched by every containing set with the last write winning; \
-                    domains by the first accepting route. The two can differ, which is why a \
-                    domain and its resolved address can be looked up together.";
+                    domains by the most specific matching suffix (keywords and regexes only when \
+                    no suffix matches). The two can differ, which is why a domain and its \
+                    resolved address can be looked up together.";
+
+/// The provenance of one compiled domain route, found by matching it back to the rule (or
+/// rules) that carry the same pattern toward the same egress.
+fn domain_origins(eff: &EffectiveRules, kind: &str, pattern: &str, to: &EgressTarget) -> Vec<Origin> {
+    let kind = match kind {
+        "keyword" => MatcherKind::Keyword,
+        "regex" => MatcherKind::Regex,
+        _ => MatcherKind::Domain,
+    };
+    let mut out: Vec<Origin> = Vec::new();
+    for (i, rule) in eff.config.routing.rules.iter().enumerate() {
+        if &rule.to != to {
+            continue;
+        }
+        let list = match kind {
+            MatcherKind::Keyword => &rule.domain_keywords,
+            MatcherKind::Regex => &rule.domain_regexes,
+            _ => &rule.domains,
+        };
+        for v in list {
+            let norm = v.trim_end_matches('.').to_ascii_lowercase();
+            if norm == pattern || v == pattern {
+                for o in eff.provenance.origins(i, kind, v) {
+                    if !out.contains(&o) {
+                        out.push(o);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
 
 pub fn lookup(
     eff: &EffectiveRules,
@@ -315,6 +352,7 @@ pub fn lookup(
                 r#match: h.pattern.clone(),
                 egress: h.target.as_str().to_string(),
                 winner: i == 0,
+                origin: domain_origins(eff, h.kind, &h.pattern, &h.target),
             })
             .collect();
         let egress = hits
