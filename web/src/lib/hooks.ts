@@ -76,11 +76,13 @@ export const usePlan = () =>
 export const useWgStats = () =>
   useQuery({ queryKey: keys.wgStats, queryFn: api.wgStats, refetchInterval: 3000 });
 
-export const useConnections = () =>
+/** Live flows. `live: false` stops polling — the dashboard's table passes its visibility, so
+ *  a card scrolled out of view does not refetch the whole conntrack table every 2 s. */
+export const useConnections = (live = true) =>
   useQuery({
     queryKey: keys.connections,
     queryFn: api.connections,
-    refetchInterval: 2000,
+    refetchInterval: live ? 2000 : false,
   });
 
 export const useTraffic = () =>

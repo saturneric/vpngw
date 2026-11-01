@@ -17,6 +17,7 @@ import {
   IconSearch,
   IconSelector,
 } from "@tabler/icons-react";
+import { useInViewport } from "@mantine/hooks";
 import { useConnections } from "../lib/hooks";
 import type { Connection } from "../lib/api";
 import { bytes, rate } from "../lib/format";
@@ -135,7 +136,8 @@ function Th({
 }
 
 export function Activity() {
-  const { data, isLoading, dataUpdatedAt } = useConnections();
+  const { ref: viewRef, inViewport } = useInViewport();
+  const { data, isLoading, dataUpdatedAt } = useConnections(inViewport);
   const [sortKey, setSortKey] = useState<SortKey>("up_rate");
   const [desc, setDesc] = useState(true);
   const [page, setPage] = useState(1);
@@ -223,7 +225,7 @@ export function Activity() {
   });
 
   return (
-    <Card withBorder padding="lg" radius="md">
+    <Card withBorder padding="lg" radius="md" ref={viewRef}>
       <Group justify="space-between" mb="md">
         <Title order={2} size="h4">
           Live connections
