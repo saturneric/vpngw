@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Alert,
   Badge,
@@ -19,6 +19,9 @@ import { useDebouncedValue } from "@mantine/hooks";
 import { IconSearch, IconRoute } from "@tabler/icons-react";
 import { useLookup, useRules } from "../lib/hooks";
 import { originLabel, type Precedence, type RuleEntry } from "../lib/api";
+
+/** A lookup target, as carried in the URL (`#rules?domain=…&ip=…`). */
+export type LookupTarget = { domain?: string; ip?: string };
 
 const PAGE = 50;
 
@@ -59,14 +62,26 @@ function OrderCell({ entry }: { entry: RuleEntry }) {
 }
 
 /** "Why would this destination take this route?" — answered by the production matchers. */
-function LookupPanel() {
-  const [domain, setDomain] = useState("");
-  const [ip, setIp] = useState("");
-  const [asked, setAsked] = useState<{ domain?: string; ip?: string } | null>(null);
+function LookupPanel({
+  target,
+  onAsk,
+}: {
+  target: LookupTarget;
+  onAsk: (t: LookupTarget) => void;
+}) {
+  // The question asked is the one in the URL, so a lookup can be linked to, survives a reload,
+  // and can be opened from another view. The inputs follow it when it changes from outside.
+  const [domain, setDomain] = useState(target.domain ?? "");
+  const [ip, setIp] = useState(target.ip ?? "");
+  useEffect(() => {
+    setDomain(target.domain ?? "");
+    setIp(target.ip ?? "");
+  }, [target.domain, target.ip]);
+
+  const asked = target.domain || target.ip ? target : null;
   const { data, isFetching, error } = useLookup(asked ?? {}, asked !== null);
 
-  const ask = () =>
-    setAsked({ domain: domain.trim() || undefined, ip: ip.trim() || undefined });
+  const ask = () => onAsk({ domain: domain.trim() || undefined, ip: ip.trim() || undefined });
 
   return (
     <Card withBorder radius="md" padding="md">
@@ -261,7 +276,13 @@ function LookupPanel() {
 
 /** The compiled routing table: what the daemon matches on, where each matcher came from, and
  *  the order its layer evaluates it in. */
-export function Rules() {
+export function Rules({
+  lookup,
+  onLookup,
+}: {
+  lookup: LookupTarget;
+  onLookup: (t: LookupTarget) => void;
+}) {
   const [search, setSearch] = useState("");
   const [debounced] = useDebouncedValue(search, 250);
   const [action, setAction] = useState<string | null>(null);
@@ -286,7 +307,7 @@ export function Rules() {
 
   return (
     <Stack gap="lg">
-      <LookupPanel />
+      <LookupPanel target={lookup} onAsk={onLookup} />
 
       <Card withBorder radius="md" padding="md">
         <Group justify="space-between" mb="xs">

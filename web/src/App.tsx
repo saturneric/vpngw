@@ -23,9 +23,9 @@ import {
   IconShieldLock,
   IconSun,
 } from "@tabler/icons-react";
-import { useState } from "react";
 import { useController, useTraffic } from "./lib/hooks";
 import { rate } from "./lib/format";
+import { useRoute, type Tab } from "./lib/route";
 import { Overview } from "./components/Overview";
 import { Devices } from "./components/Devices";
 import { Activity } from "./components/Activity";
@@ -116,9 +116,9 @@ function HealthBadge() {
 }
 
 export default function App() {
-  // Controlled rather than defaulted, so a dashboard notice can send the operator to the detail
-  // behind it instead of describing where to look for it.
-  const [tab, setTab] = useState<string | null>("dashboard");
+  // In the URL hash, so a reload keeps its place and a dashboard notice can send the operator
+  // to the detail behind it instead of describing where to look for it.
+  const [route, go] = useRoute();
 
   return (
     <AppShell header={{ height: 60 }} padding="md">
@@ -142,7 +142,11 @@ export default function App() {
 
       <AppShell.Main>
         <Container size="lg">
-          <Tabs value={tab} onChange={setTab} keepMounted={false}>
+          <Tabs
+            value={route.tab}
+            onChange={(t) => t && go(t as Tab)}
+            keepMounted={false}
+          >
             <Tabs.List mb="lg">
               <Tabs.Tab
                 value="dashboard"
@@ -163,7 +167,7 @@ export default function App() {
 
             <Tabs.Panel value="dashboard">
               <Stack gap="lg">
-                <GatewayStatus onShowSystem={() => setTab("system")} />
+                <GatewayStatus onShowSystem={() => go("system")} />
                 <Overview />
                 <Devices />
                 <Activity />
@@ -171,7 +175,13 @@ export default function App() {
             </Tabs.Panel>
 
             <Tabs.Panel value="rules">
-              <Rules />
+              <Rules
+                lookup={{
+                  domain: route.params.get("domain") ?? undefined,
+                  ip: route.params.get("ip") ?? undefined,
+                }}
+                onLookup={(t) => go("rules", t)}
+              />
             </Tabs.Panel>
 
             <Tabs.Panel value="system">
