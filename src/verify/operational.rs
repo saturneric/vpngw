@@ -145,6 +145,12 @@ pub struct OperationalSink {
     /// the nudge.
     compress: std::sync::mpsc::Sender<PathBuf>,
     rotations: AtomicUsize,
+    /// The bundle being written right now, shared with the compressor so retention can never
+    /// pick it.
+    ///
+    /// Its own mutex rather than a read of `state`: the compressor runs on its own thread and
+    /// must not contend with a producer mid-write just to learn which directory to skip.
+    live: Arc<Mutex<Option<PathBuf>>>,
     /// Ourselves, so an [`OperationScope`] can reach the sink when it drops without a raw
     /// pointer and without keeping the sink alive past its own lifetime.
     me: Weak<OperationalSink>,
@@ -162,12 +168,14 @@ impl OperationalSink {
     /// reconcile.
     pub fn start(seed: SegmentSeed) -> Arc<OperationalSink> {
         let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
+        let live = Arc::new(Mutex::new(None));
         let sink = Arc::new_cyclic(|me| OperationalSink {
             state: Mutex::new(State::Disabled),
             scopes: Arc::new(AtomicUsize::new(0)),
             t0: Instant::now(),
             compress: tx,
             rotations: AtomicUsize::new(0),
+            live: live.clone(),
             me: me.clone(),
             seed,
         });
@@ -179,12 +187,15 @@ impl OperationalSink {
         let compression = sink.seed.compression;
         std::thread::Builder::new()
             .name("vpngw-evidence".into())
-            .spawn(move || compressor(root, retention, compression, rx))
+            .spawn(move || compressor(root, retention, compression, live, rx))
             .map_err(|e| warn!(error = %e, "no compression worker; segments will stay uncompressed"))
             .ok();
 
         match sink.open_first() {
-            Ok(active) => *sink.state.lock().expect("state") = State::Recording(Box::new(active)),
+            Ok(active) => {
+                sink.set_live(Some(active.dir.clone()));
+                *sink.state.lock().expect("state") = State::Recording(Box::new(active));
+            }
             Err(e) => {
                 error!(error = %e, "could not start evidence recording; the gateway is unaffected");
                 *sink.state.lock().expect("state") =
@@ -296,6 +307,7 @@ impl OperationalSink {
             info!(dir = %a.dir.display(), "evidence segment sealed");
         }
         *st = State::Disabled;
+        self.set_live(None);
     }
 
     /// The live bundle directory, if recording.
@@ -390,19 +402,23 @@ impl OperationalSink {
             Ok(active) => {
                 info!(segment = next, reason = %reason, "rotated evidence segment");
                 self.rotations.fetch_add(1, Ordering::Relaxed);
+                // Before the sealed segment is handed over: the compressor prunes after every
+                // archive, and must already know which directory is the new live one.
+                self.set_live(Some(active.dir.clone()));
                 *st = State::Recording(Box::new(active));
                 let _ = self.compress.send(sealed);
             }
             Err(e) => {
                 error!(error = %e, "could not open a successor segment; recording stops here");
                 *st = State::Degraded { reason: e.to_string(), since: now_unix() };
+                self.set_live(None);
                 let _ = self.compress.send(sealed);
             }
         }
     }
 
     /// Latch the first failure and stop. Never propagated to the caller.
-    fn degrade(st: &mut State, e: &vpngw_evidence::sink::SinkError) {
+    fn degrade(&self, st: &mut State, e: &vpngw_evidence::sink::SinkError) {
         if let State::Recording(a) = st {
             error!(
                 error = %e,
@@ -416,7 +432,13 @@ impl OperationalSink {
                 false,
             );
             *st = State::Degraded { reason: e.to_string(), since: now_unix() };
+            // Sealed `Aborted` above: history now, and retention may age it out like any other.
+            self.set_live(None);
         }
+    }
+
+    fn set_live(&self, dir: Option<PathBuf>) {
+        *self.live.lock().expect("live") = dir;
     }
 
     /// Run one writer call, swallowing failure. `None` once nothing is being recorded.
@@ -427,7 +449,7 @@ impl OperationalSink {
         match f(&writer) {
             Ok(v) => Some(v),
             Err(e) => {
-                Self::degrade(&mut st, &e);
+                self.degrade(&mut st, &e);
                 None
             }
         }
@@ -490,7 +512,7 @@ impl TraceSink for OperationalSink {
                 Ok(seq)
             }
             Err(e) => {
-                Self::degrade(&mut st, &e);
+                self.degrade(&mut st, &e);
                 Ok(0)
             }
         }
@@ -601,6 +623,7 @@ fn compressor(
     root: PathBuf,
     retention: Retention,
     compression: Compression,
+    live: Arc<Mutex<Option<PathBuf>>>,
     rx: std::sync::mpsc::Receiver<PathBuf>,
 ) {
     while let Ok(dir) = rx.recv() {
@@ -617,7 +640,7 @@ fn compressor(
                 }
             }
         }
-        match segments::prune(&root, None, retention) {
+        match prune_around(&root, &live, retention) {
             Ok(p) if !p.removed.is_empty() => {
                 info!(removed = p.removed.len(), freed = p.freed, "pruned old evidence")
             }
@@ -625,6 +648,18 @@ fn compressor(
             Err(e) => warn!(error = %e, "could not apply evidence retention"),
         }
     }
+}
+
+/// Retention, with the live bundle excluded.
+///
+/// The one path both the worker and [`OperationalSink::drain_for_test`] take. They used to differ
+/// — the test helper passed the live directory and the worker passed `None` — so every test
+/// passed while production deleted the bundle it was writing on the first rotation after a
+/// restart, the moment a new session's `seg-0000` sorted ahead of the previous session's archives.
+fn prune_around(root: &Path, live: &Mutex<Option<PathBuf>>, retention: Retention) -> Result<segments::Pruned> {
+    // Cloned out so the lock is not held across directory walks and deletions.
+    let active = live.lock().expect("live").clone();
+    segments::prune(root, active.as_deref(), retention)
 }
 
 /// Where a segment directory lives, for tests and diagnostics.
@@ -637,7 +672,7 @@ impl OperationalSink {
     #[doc(hidden)]
     pub fn drain_for_test(&self, dir: &Path) -> Result<()> {
         segments::compress(dir)?;
-        segments::prune(&self.seed.root, self.bundle_dir().as_deref(), self.seed.retention)?;
+        prune_around(&self.seed.root, &self.live, self.seed.retention)?;
         Ok(())
     }
 }

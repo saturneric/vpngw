@@ -314,6 +314,7 @@ fn rotation_happens_without_a_controller() {
                 target: vpngw_evidence::records::EgressRef::Direct,
                 ips: vec!["10.0.0.1".parse().expect("ip")],
                 ttl_secs: 60,
+                host: None,
             }),
         );
         drop(scope);
@@ -509,4 +510,94 @@ fn recovery_removes_only_our_own_partial_output() {
     assert!(!partial.exists(), "our partial is cleaned up");
     assert!(foreign.exists(), "an archive with no sidecar is never deleted");
     assert!(rec.unowned.iter().any(|(p, _)| p == &foreign));
+}
+
+/// The production failure, through the production path: the compression *worker* prunes after
+/// every archive, and it must never pick the bundle being written.
+///
+/// It used to pass `None` for the live directory while the synchronous test helper passed the
+/// right one, so every test passed and the deployed gateway deleted its live segment and the
+/// archive it had just made on every rotation after a restart.
+#[test]
+fn the_compression_worker_never_prunes_the_live_bundle() {
+    let tmp = tempfile::TempDir::new().expect("tmp");
+    let limits = Limits { segment_bytes: 1, segment_age: Duration::from_secs(86_400) };
+    // Retain nothing: any candidate at all will be deleted, so only the exclusion can save it.
+    let retention = Retention { max_total_bytes: 0, keep_segments: 0 };
+    let mut s = seed(tmp.path(), limits, retention);
+    s.compression = Compression::Enabled;
+    let sink = OperationalSink::start(s);
+    let first = sink.bundle_dir().expect("recording");
+    write_pass(&sink, 1); // crosses the byte budget: rotates at the boundary
+    let live = sink.bundle_dir().expect("still recording");
+    assert_ne!(first, live, "the pass boundary must have rotated");
+
+    // The worker owns the schedule; wait until it has dealt with the sealed segment.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while first.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!first.exists(), "the sealed segment was compressed and then pruned");
+    assert!(
+        live.join("events.jsonl").exists(),
+        "the bundle being written survived a sweep that was allowed to keep nothing"
+    );
+    write_pass(&sink, 2);
+    assert_eq!(sink.status().phase, Phase::Recording, "and recording carried on");
+    sink.finish(RunOutcome::Completed, true);
+}
+
+/// Retention deletes the oldest evidence, not the lowest-numbered.
+///
+/// Segment numbers restart at zero with every process, so the newest session's `seg-0000` sorts
+/// ahead of the previous session's `seg-0047` by name. Ordering by name deleted every fresh
+/// segment and kept sixteen days of stale ones.
+#[test]
+fn retention_orders_by_age_not_by_segment_number() {
+    let tmp = tempfile::TempDir::new().expect("tmp");
+    let (l, r) = generous();
+
+    let old = OperationalSink::start(seed(tmp.path(), l, r));
+    write_pass(&old, 1);
+    let old_dir = old.bundle_dir().expect("recording");
+    old.finish(RunOutcome::Completed, true);
+    // A long-lived previous session ends on a high segment number.
+    let old_dir = {
+        let to = tmp.path().join("seg-0047-0000000000000000000000000000000f");
+        std::fs::rename(&old_dir, &to).expect("rename");
+        to
+    };
+
+    std::thread::sleep(Duration::from_millis(5)); // distinct start times
+    let new = OperationalSink::start(seed(tmp.path(), l, r));
+    write_pass(&new, 1);
+    let new_dir = new.bundle_dir().expect("recording");
+    new.finish(RunOutcome::Completed, true);
+    assert!(new_dir < old_dir, "precondition: the newer segment sorts first by name");
+
+    let pruned =
+        segments::prune(tmp.path(), None, Retention { max_total_bytes: u64::MAX, keep_segments: 1 })
+            .expect("prune");
+    assert_eq!(pruned.removed, vec![old_dir.clone()], "the older session goes first");
+    assert!(new_dir.exists(), "and the newest evidence is what survives");
+}
+
+/// A bundle removed out from under a live writer is lost, and must be *seen* to be lost.
+///
+/// The writer used to `create_dir_all` before each artifact, quietly rebuilding a directory of
+/// snapshots with no event stream while appends went to an unlinked inode — and status kept
+/// reading "recording" for a segment that no longer existed.
+#[test]
+fn a_bundle_deleted_mid_run_degrades_instead_of_reappearing() {
+    let tmp = tempfile::TempDir::new().expect("tmp");
+    let (l, r) = generous();
+    let sink = OperationalSink::start(seed(tmp.path(), l, r));
+    write_pass(&sink, 1);
+    let dir = sink.bundle_dir().expect("recording");
+
+    std::fs::remove_dir_all(&dir).expect("delete the live bundle");
+    write_pass(&sink, 2);
+
+    assert_eq!(sink.status().phase, Phase::Degraded, "the loss is reported");
+    assert!(!dir.exists(), "and nothing rebuilt a bundle with no event stream");
 }

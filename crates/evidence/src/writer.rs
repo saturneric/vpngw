@@ -521,10 +521,18 @@ impl TraceSink for EvidenceWriter {
 
     fn artifact(&self, name: &str, bytes: &[u8]) -> SinkResult<ArtifactRef> {
         let full = self.layout.resolve(name);
-        if let Some(parent) = full.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let write = std::fs::write(&full, bytes);
+        // The events file is the bundle. If it has gone, something removed the bundle under us,
+        // and `create_dir_all` below would quietly rebuild a directory holding artifacts and no
+        // stream — while appends kept landing in an unlinked inode and the run still looked
+        // healthy. Poison instead, so the loss is visible.
+        let write = if !self.layout.events().exists() {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("{} was removed while the run was recording", self.layout.events().display()),
+            ))
+        } else {
+            full.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&full, bytes))
+        };
         let mut st = self.state.lock().expect("evidence writer mutex");
         if let Err(e) = write {
             st.poisoned = Some(e.to_string());

@@ -333,7 +333,7 @@ pub fn prune(root: &Path, active: Option<&Path>, r: Retention) -> Result<Pruned>
     let entries = scan(root)?;
     let mut out = Pruned::default();
 
-    let mut sealed: Vec<(PathBuf, u64, Option<PathBuf>)> = Vec::new();
+    let mut sealed: Vec<(Age, PathBuf, u64, Option<PathBuf>)> = Vec::new();
     for e in &entries {
         match e {
             Entry::Unowned { path, reason } => out.unowned.push((path.clone(), reason.clone())),
@@ -345,21 +345,22 @@ pub fn prune(root: &Path, active: Option<&Path>, r: Retention) -> Result<Pruned>
                 }
                 // An unsealed bundle from a dead process is history, not garbage: it says a run
                 // was killed. It counts toward the budget and can age out like anything else.
-                let _ = meta;
-                sealed.push((dir.clone(), *bytes, None));
+                sealed.push((Age::of(meta), dir.clone(), *bytes, None));
             }
-            Entry::Archive { archive, sidecar, bytes, .. } => {
-                sealed.push((archive.clone(), *bytes, Some(sidecar.clone())))
+            Entry::Archive { archive, sidecar, meta, bytes } => {
+                sealed.push((Age::of(meta), archive.clone(), *bytes, Some(sidecar.clone())))
             }
         }
     }
-    // Names carry a sortable timestamp, so lexicographic order is chronological. Never mtime: a
-    // restored or copied bundle would sort by when it was copied.
-    sealed.sort_by(|a, b| a.0.cmp(&b.0));
+    // Oldest first, by when each segment says it started. Not by name: `seg-NNNN` restarts at
+    // zero with every process, so a fresh session's `seg-0000` sorts ahead of the archives it
+    // follows and a name sort deletes the newest evidence first. Never mtime either: a restored
+    // or copied bundle would sort by when it was copied.
+    sealed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    let mut total: u64 = sealed.iter().map(|(_, b, _)| *b).sum::<u64>() + out.kept_bytes;
+    let mut total: u64 = sealed.iter().map(|(_, _, b, _)| *b).sum::<u64>() + out.kept_bytes;
     let mut count = sealed.len();
-    for (path, bytes, sidecar) in sealed {
+    for (_, path, bytes, sidecar) in sealed {
         if total <= r.max_total_bytes && count <= r.keep_segments {
             break;
         }
@@ -387,6 +388,28 @@ pub fn prune(root: &Path, active: Option<&Path>, r: Retention) -> Result<Pruned>
         warn!(path = %path.display(), reason = %reason, "leaving unrecognised evidence in place");
     }
     Ok(out)
+}
+
+/// Retention order for one segment, taken from its own metadata.
+///
+/// The start time decides. Within a session the segment number breaks a tie between two segments
+/// that began in the same instant. A bundle with no start time sorts first — the oldest we can
+/// claim — because one we cannot place should not outlive evidence we can.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Age {
+    started: Option<(u64, u32)>,
+    session: Option<String>,
+    segment: Option<u32>,
+}
+
+impl Age {
+    fn of(meta: &Meta) -> Age {
+        Age {
+            started: meta.started_wall.as_ref().map(|w| (w.unix_secs, w.nanos)),
+            session: meta.session_id.clone(),
+            segment: meta.segment,
+        }
+    }
 }
 
 /// What a fresh process should do with what the last one left behind.
