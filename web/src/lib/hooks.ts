@@ -8,7 +8,7 @@ import {
 } from "@tanstack/react-query";
 import { notifications } from "@mantine/notifications";
 import { api } from "./api";
-import type { RulesFilter } from "./api";
+import type { RulesFilter, TrafficWindow } from "./api";
 
 export const keys = {
   status: ["status"] as const,
@@ -83,6 +83,15 @@ export const useConnections = (live = true) =>
     queryKey: keys.connections,
     queryFn: api.connections,
     refetchInterval: live ? 2000 : false,
+  });
+
+/** Throughput history. The 10-minute series moves every second; the minute series once a
+ *  minute, so it is polled accordingly. */
+export const useTrafficHistory = (w: TrafficWindow) =>
+  useQuery({
+    queryKey: ["trafficHistory", w],
+    queryFn: () => api.trafficHistory(w),
+    refetchInterval: w === "10m" ? 3000 : 30000,
   });
 
 export const useTraffic = () =>

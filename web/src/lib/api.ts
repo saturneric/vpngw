@@ -48,6 +48,17 @@ export interface PeerCreated extends Peer {
   preshared_key?: string;
 }
 
+/** `GET /api/traffic/history`: parallel arrays, one entry per `step` seconds. */
+export interface TrafficSeries {
+  step: number;
+  ts: number[];
+  up: number[];
+  down: number[];
+  /** Per device public key: `[up, down]` at each `ts`. */
+  devices: Record<string, [number, number][]>;
+}
+
+export type TrafficWindow = "10m" | "1h" | "24h";
 
 /** Live WireGuard transfer/handshake stats for one peer. */
 export interface PeerStat {
@@ -469,6 +480,8 @@ export const api = {
   wgStats: () => req<PeerStat[]>("/api/wg/stats"),
   connections: () => req<Connection[]>("/api/connections"),
   traffic: () => req<Traffic>("/api/traffic"),
+  trafficHistory: (w: TrafficWindow) =>
+    req<TrafficSeries>(`/api/traffic/history?window=${w}`),
   peerDns: (pk: string) =>
     req<QueryRecord[]>(`/api/peers/${encodeURIComponent(pk)}/dns`),
 

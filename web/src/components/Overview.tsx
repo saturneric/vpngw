@@ -1,8 +1,26 @@
-import { SimpleGrid } from "@mantine/core";
+import { useState } from "react";
+import {
+  Badge,
+  Card,
+  Group,
+  SegmentedControl,
+  SimpleGrid,
+  Stack,
+  Text,
+  Title,
+  Tooltip,
+} from "@mantine/core";
 import { Stat } from "./Stat";
-import { useController, usePeers, useStatus, useTraffic, useWgStats } from "../lib/hooks";
-import { duration, isOnline, rate } from "../lib/format";
-import { isDisabled, type Controller } from "../lib/api";
+import { TrafficChart } from "./TrafficChart";
+import {
+  useController,
+  usePeers,
+  useStatus,
+  useTrafficHistory,
+  useWgStats,
+} from "../lib/hooks";
+import { duration, isOnline } from "../lib/format";
+import { isDisabled, type Controller, type TrafficWindow } from "../lib/api";
 
 /** What the controller says about the tunnel traffic leaves by, in a few words.
  *
@@ -28,20 +46,112 @@ function egressHint(
     : `handshake ${duration(up.last_handshake_age_secs)} ago`;
 }
 
-/** The controller's verdict as a short label. Never "healthy": converged means the kernel
- *  matches the plan, which is a narrower claim, and the phase can be one this build predates. */
+/** The controller's verdict in plain words, with the generation numbers kept as the hint for
+ *  anyone who wants them. Never "healthy": converged means the kernel matches the plan, which is
+ *  a narrower claim — and a phase this build predates is shown as the daemon words it rather than
+ *  folded into one of the known ones. */
 function policy(controller: Controller | undefined): [string, string | undefined] {
   if (!controller) return ["—", undefined];
-  if (isDisabled(controller)) return ["no kernel", "nothing is programmed"];
+  if (isDisabled(controller)) return ["Not managed", "no kernel state"];
   const gens =
     controller.desired_generation === controller.observed_generation
       ? `g${controller.desired_generation}`
       : `g${controller.desired_generation} → g${controller.observed_generation}`;
-  // The phase is shown as the daemon words it, including a value this build predates: widening
-  // to `string` is deliberate, so a newer phase reaches the operator instead of falling into a
-  // branch that quietly reports something else.
   const phase: string = controller.phase;
-  return [phase, gens];
+  const drift = controller.drift.length;
+  switch (phase) {
+    case "converged":
+      return ["Up to date", gens];
+    case "reconciling":
+      return ["Applying…", gens];
+    case "degraded":
+      return ["Problem", drift > 0 ? `${drift} issue${drift === 1 ? "" : "s"}` : gens];
+    default:
+      return [phase, gens];
+  }
+}
+
+/** Each tunnel at a glance: where it points and whether anything is coming back through it. */
+function Upstreams() {
+  const { data: status } = useStatus();
+  const controller = useController();
+  const list = status?.upstreams ?? [];
+  if (list.length === 0) return null;
+  const health = (name: string) =>
+    controller.data && !isDisabled(controller.data)
+      ? controller.data.upstreams.find((u) => u.name === name)
+      : undefined;
+
+  return (
+    <Card withBorder radius="md" padding="md">
+      <Title order={2} size="h5" mb="xs">
+        Upstreams
+      </Title>
+      <Stack gap={6}>
+        {list.map((u) => {
+          const h = health(u.name);
+          const [color, label] = !h
+            ? ["gray", "unknown"]
+            : !h.structural_ok
+              ? ["red", "down"]
+              : h.suspect
+                ? ["yellow", "no traffic returning"]
+                : ["teal", "up"];
+          return (
+            <Group key={u.name} justify="space-between" wrap="nowrap" gap="xs">
+              <Group gap="xs" wrap="nowrap" style={{ minWidth: 0 }}>
+                <Badge variant="dot" color={color} size="sm">
+                  {u.name}
+                </Badge>
+                <Text size="xs" c="dimmed" ff="monospace" truncate>
+                  {u.endpoint}
+                </Text>
+              </Group>
+              <Tooltip label={h?.evidence ?? "no controller data"} multiline w={280}>
+                <Text size="xs" c="dimmed" style={{ whiteSpace: "nowrap" }}>
+                  {label}
+                  {h?.last_handshake_age_secs != null
+                    ? ` · ${duration(h.last_handshake_age_secs)} ago`
+                    : ""}
+                </Text>
+              </Tooltip>
+            </Group>
+          );
+        })}
+      </Stack>
+    </Card>
+  );
+}
+
+/** Throughput over time — the figure the header pill shows, with its recent past. */
+function Traffic() {
+  const [win, setWin] = useState<TrafficWindow>("10m");
+  const { data } = useTrafficHistory(win);
+  return (
+    <Card withBorder radius="md" padding="md">
+      <Group justify="space-between" mb="xs">
+        <Title order={2} size="h5">
+          Traffic
+        </Title>
+        <SegmentedControl
+          size="xs"
+          value={win}
+          onChange={(v) => setWin(v as TrafficWindow)}
+          data={[
+            { value: "10m", label: "10 min" },
+            { value: "1h", label: "1 h" },
+            { value: "24h", label: "24 h" },
+          ]}
+        />
+      </Group>
+      <TrafficChart
+        ts={data?.ts ?? []}
+        up={data?.up ?? []}
+        down={data?.down ?? []}
+        step={data?.step ?? 1}
+      />
+    </Card>
+  );
 }
 
 /** At-a-glance dashboard: is the policy in force, are devices connected, what's flowing. */
@@ -49,7 +159,6 @@ export function Overview() {
   const { data: status, isLoading } = useStatus();
   const { data: peers } = usePeers();
   const { data: stats } = useWgStats();
-  const { data: traffic } = useTraffic();
   const controller = useController();
 
   const online = (stats ?? []).filter((s) => isOnline(s.last_handshake_secs)).length;
@@ -57,37 +166,31 @@ export function Overview() {
   const [phase, gens] = policy(controller.data);
 
   return (
-    <SimpleGrid cols={{ base: 2, sm: 3, lg: 5 }} spacing="md">
-      {/* First, because it is the only figure here that says whether the rest means anything:
-          throughput keeps moving through a policy the kernel never adopted. */}
-      <Stat
-        label="Policy"
-        value={controller.isError ? "unreachable" : phase}
-        hint={controller.isError ? undefined : gens}
-        loading={controller.isLoading}
-      />
-      <Stat
-        label="Default egress"
-        value={status?.default_egress ?? "—"}
-        hint={egressHint(controller.data, status?.default_egress, status?.uplink)}
-        loading={isLoading}
-      />
-      <Stat
-        label="Devices online"
-        value={online}
-        hint={`of ${total}`}
-        loading={isLoading}
-      />
-      <Stat
-        label="Download"
-        value={rate(traffic?.down_bps ?? 0)}
-        loading={isLoading}
-      />
-      <Stat
-        label="Upload"
-        value={rate(traffic?.up_bps ?? 0)}
-        loading={isLoading}
-      />
-    </SimpleGrid>
+    <Stack gap="md">
+      <SimpleGrid cols={{ base: 2, sm: 3 }} spacing="md">
+        {/* First, because it is the only figure here that says whether the rest means anything:
+            throughput keeps moving through a policy the kernel never adopted. */}
+        <Stat
+          label="Policy"
+          value={controller.isError ? "Unreachable" : phase}
+          hint={controller.isError ? undefined : gens}
+          loading={controller.isLoading}
+        />
+        <Stat
+          label="Default egress"
+          value={status?.default_egress ?? "—"}
+          hint={egressHint(controller.data, status?.default_egress, status?.uplink)}
+          loading={isLoading}
+        />
+        <Stat
+          label="Devices online"
+          value={online}
+          hint={`of ${total}`}
+          loading={isLoading}
+        />
+      </SimpleGrid>
+      <Traffic />
+      <Upstreams />
+    </Stack>
   );
 }

@@ -33,8 +33,10 @@ import {
   usePeerMutation,
   usePeers,
   useTraffic,
+  useTrafficHistory,
   useWgStats,
 } from "../lib/hooks";
+import { Sparkline } from "./TrafficChart";
 import { bytes, isOnline, rate, since } from "../lib/format";
 import { Hint } from "./Hint";
 import { PeerDetail } from "./PeerDetail";
@@ -86,10 +88,13 @@ function AddDevice({ onAdded }: { onAdded: (peer: Peer) => void }) {
 function DeviceRow({
   peer,
   stat,
+  trend,
   onOpen,
 }: {
   peer: Peer;
   stat: PeerStat | undefined;
+  /** The last couple of minutes of this device's throughput, for the sparkline. */
+  trend: [number, number][] | undefined;
   onOpen: () => void;
 }) {
   const { data: traffic } = useTraffic();
@@ -177,6 +182,7 @@ function DeviceRow({
       </Table.Td>
       <Table.Td visibleFrom="sm">
         <Group gap={10} wrap="nowrap">
+          {trend && <Sparkline points={trend} />}
           <Group gap={2} wrap="nowrap">
             <IconArrowUp size={13} color="var(--mantine-color-teal-5)" />
             <Text size="xs" ff="monospace">
@@ -245,6 +251,7 @@ function DeviceRow({
 export function Devices() {
   const { data: peers, isLoading } = usePeers();
   const { data: stats } = useWgStats();
+  const { data: history } = useTrafficHistory("10m");
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<SortKey>("name");
   // One detail modal for the whole table, so a just-created device can be opened before the
@@ -353,6 +360,7 @@ export function Devices() {
                   key={p.public_key}
                   peer={p}
                   stat={statOf(p.public_key)}
+                  trend={history?.devices[p.public_key]?.slice(-120)}
                   onOpen={() => setOpen(p)}
                 />
               ))}
