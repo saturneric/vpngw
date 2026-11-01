@@ -24,9 +24,7 @@ import {
   IconSun,
 } from "@tabler/icons-react";
 import { useState } from "react";
-import { useController, useStatus, useTraffic } from "./lib/hooks";
-import { UnauthorizedError } from "./lib/api";
-import { TokenGate } from "./components/TokenGate";
+import { useController, useTraffic } from "./lib/hooks";
 import { rate } from "./lib/format";
 import { Overview } from "./components/Overview";
 import { Devices } from "./components/Devices";
@@ -118,13 +116,9 @@ function HealthBadge() {
 }
 
 export default function App() {
-  const status = useStatus();
   // Controlled rather than defaulted, so a dashboard notice can send the operator to the detail
   // behind it instead of describing where to look for it.
   const [tab, setTab] = useState<string | null>("dashboard");
-  // A 401 means the token is missing or wrong — ask for it rather than rendering an app
-  // whose every panel would fail to load.
-  if (status.error instanceof UnauthorizedError) return <TokenGate />;
 
   return (
     <AppShell header={{ height: 60 }} padding="md">

@@ -289,23 +289,19 @@ pub struct DnsConfig {
 pub struct UiConfig {
     #[serde(default = "default_ui_listen")]
     pub listen: SocketAddr,
-    /// Bearer token required on every `/api/*` request.
+    /// No longer used. The API is unauthenticated by design — it is reached only from the
+    /// user's own devices over the tunnel — so `ui.listen` must stay off untrusted networks.
     ///
-    /// `auto` (the default) generates one on first boot, persists it in the state store and
-    /// logs it once at startup. `{ literal: … }` / `{ file: … }` pin a known value, which is
-    /// what you want if something else needs to call the API.
-    ///
-    /// This exists because the API is a full administrative surface — it can mint peers and
-    /// hand out their configs — and it was previously wide open to anyone who could reach
-    /// the port. Set `{ literal: "" }` to disable authentication, which is only reasonable
-    /// when the listen address is genuinely unreachable from anywhere untrusted.
-    #[serde(default)]
-    pub token: Key,
+    /// Still accepted, so a config written when this was a bearer token keeps booting under
+    /// `deny_unknown_fields`; startup warns that it is ignored. Never serialized, so the old
+    /// value does not reach `/api/config` and an apply drops it from the file.
+    #[serde(default, skip_serializing)]
+    pub token: Option<serde_yaml::Value>,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
-        UiConfig { listen: default_ui_listen(), token: Key::Auto }
+        UiConfig { listen: default_ui_listen(), token: None }
     }
 }
 
@@ -329,8 +325,8 @@ pub enum Key {
 
 /// Serializes as `"<redacted>"`, never as the key material.
 ///
-/// `Key` is reachable from `Config` through `server.wg.private_key`, every
-/// `upstreams[].private_key` and `ui.token`. Nothing serializes a whole `Config` today, but
+/// `Key` is reachable from `Config` through `server.wg.private_key` and every
+/// `upstreams[].private_key`. Nothing serializes a whole `Config` today, but
 /// the API does hand back hand-picked slices of it, and a future `json!(cfg)` or a debug
 /// endpoint would otherwise leak every secret the daemon holds. Redacting at the type makes
 /// that impossible by construction rather than by remembering.
@@ -434,7 +430,6 @@ pub fn merge_secrets(submitted: &str, current: &str) -> anyhow::Result<String> {
         at(&prev, &["server", "wg", "private_key"]),
         "server.wg.private_key",
     )?;
-    restore(&mut next, &["ui", "token"], at(&prev, &["ui", "token"]), "ui.token")?;
 
     // Upstreams are a sequence, so they need the name-keyed pass the paths above do not.
     let previous_upstreams: Vec<Value> = prev
@@ -604,12 +599,6 @@ impl Config {
         }
         if self.ui.listen != next.ui.listen {
             out.push("ui.listen");
-        }
-        // Compared through their redacted form: this runs before secrets are restored in the
-        // dry-run path, and comparing key material here would be pointless anyway.
-        if serde_yaml::to_string(&self.ui.token).ok() != serde_yaml::to_string(&next.ui.token).ok()
-        {
-            out.push("ui.token");
         }
         if self.dns.port != next.dns.port {
             out.push("dns.port");
@@ -846,7 +835,6 @@ dns:
     fn a_redacted_round_trip_keeps_every_secret() {
         let mut cfg = base();
         cfg.server.wg.private_key = Key::Literal("SERVERKEY".into());
-        cfg.ui.token = Key::Literal("UITOKEN".into());
         cfg.upstreams[0].private_key = Key::Literal("UPKEY".into());
         cfg.upstreams[0].preshared_key = Some(Secret::from("UPPSK".to_string()));
 
@@ -862,7 +850,6 @@ dns:
         assert!(!merged.contains(REDACTED), "no sentinel may reach the file: {merged}");
         let back: Config = serde_yaml::from_str(&merged).expect("parses");
         assert!(matches!(&back.server.wg.private_key, Key::Literal(k) if k == "SERVERKEY"));
-        assert!(matches!(&back.ui.token, Key::Literal(k) if k == "UITOKEN"));
         assert!(matches!(&back.upstreams[0].private_key, Key::Literal(k) if k == "UPKEY"));
         assert_eq!(back.upstreams[0].preshared_key.as_ref().map(|s| s.as_str()), Some("UPPSK"));
     }
@@ -983,7 +970,6 @@ dns:
             };
         }
         put(&mut doc, &["server", "wg", "private_key"], &cfg.server.wg.private_key);
-        put(&mut doc, &["ui", "token"], &cfg.ui.token);
         for (i, up) in cfg.upstreams.iter().enumerate() {
             let list = doc["upstreams"].as_sequence_mut().expect("sequence");
             let entry = &mut list[i];
@@ -1033,6 +1019,22 @@ dns:
 
     // --- defaults & serde spellings -----------------------------------------
 
+    /// `ui.token` was once the API's bearer token. A config that still sets it must boot rather
+    /// than fail `deny_unknown_fields`, and the obsolete value must not be echoed back.
+    #[test]
+    fn a_legacy_ui_token_is_accepted_and_never_serialized() {
+        for spelling in ["auto", "\"literal-token\"", "{ file: /run/secrets/token }"] {
+            let mut doc: serde_yaml::Value =
+                serde_yaml::from_str(&disk_document(&base())).expect("parses");
+            doc["ui"] = serde_yaml::from_str(&format!("{{ token: {spelling} }}")).expect("ui");
+            let cfg: Config =
+                serde_yaml::from_value(doc).unwrap_or_else(|e| panic!("{spelling}: {e}"));
+            assert!(cfg.ui.token.is_some(), "{spelling}");
+            let shown = serde_yaml::to_string(&cfg).expect("serializes");
+            assert!(!shown.contains("token"), "{spelling} was echoed back: {shown}");
+        }
+    }
+
     #[test]
     fn applies_serde_defaults() {
         let cfg = base();
@@ -1041,6 +1043,7 @@ dns:
         assert_eq!(cfg.upstreams[0].persistent_keepalive, 25);
         assert_eq!(cfg.state_dir, PathBuf::from("/var/lib/vpngw"));
         assert_eq!(cfg.ui.listen, "0.0.0.0:51821".parse().unwrap());
+        assert!(cfg.ui.token.is_none());
         assert!(cfg.routing.rules.is_empty());
         // Performance block is optional and defaults with MSS clamp on, no MTU override.
         assert!(cfg.performance.mss_clamp);

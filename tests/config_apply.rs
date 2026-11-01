@@ -24,7 +24,6 @@ fn disk_config(cfg: &Config) -> String {
     let mut doc: serde_yaml::Value =
         serde_yaml::from_str(&serde_yaml::to_string(cfg).unwrap()).unwrap();
     doc["server"]["wg"]["private_key"] = "cHJpdmF0ZUtleVNlbnRpbmVsMDAwMDAwMDAwMDAwMDA=".into();
-    doc["ui"]["token"] = "a-real-looking-token".into();
     if let Some(list) = doc["upstreams"].as_sequence_mut() {
         for up in list.iter_mut() {
             up["private_key"] = "dXBzdHJlYW1LZXkwMDAwMDAwMDAwMDAwMDAwMDAwMDA=".into();

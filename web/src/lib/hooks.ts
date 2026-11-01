@@ -7,15 +7,8 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { notifications } from "@mantine/notifications";
-import { api, UnauthorizedError } from "./api";
+import { api } from "./api";
 import type { RulesFilter } from "./api";
-
-/**
- * Retry policy shared by every query: never retry a 401. The token is wrong or missing, so
- * retrying just delays showing the prompt that can actually fix it.
- */
-const retry = (count: number, error: unknown) =>
-  !(error instanceof UnauthorizedError) && count < 3;
 
 export const keys = {
   status: ["status"] as const,
@@ -39,7 +32,6 @@ export const useStatus = () =>
     queryKey: keys.status,
     queryFn: api.status,
     refetchInterval: 5000,
-    retry,
   });
 
 export const usePeers = () =>
@@ -60,7 +52,6 @@ export const useRules = (filter: RulesFilter) =>
     queryFn: () => api.rules(filter),
     placeholderData: (prev) => prev,
     refetchInterval: 30000,
-    retry,
   });
 
 /** A destination's route, answered by the daemon's own matchers. Only runs once asked. */
@@ -69,7 +60,6 @@ export const useLookup = (target: { domain?: string; ip?: string }, enabled: boo
     queryKey: [...keys.lookup, target] as const,
     queryFn: () => api.lookup(target),
     enabled,
-    retry,
   });
 
 /// The configuration on disk. Slow-moving, and re-fetched after an apply rather than polled.
@@ -78,11 +68,10 @@ export const useConfig = () =>
     queryKey: keys.config,
     queryFn: api.config,
     refetchInterval: false,
-    retry,
   });
 
 export const usePlan = () =>
-  useQuery({ queryKey: keys.plan, queryFn: api.plan, refetchInterval: 30000, retry });
+  useQuery({ queryKey: keys.plan, queryFn: api.plan, refetchInterval: 30000 });
 
 export const useWgStats = () =>
   useQuery({ queryKey: keys.wgStats, queryFn: api.wgStats, refetchInterval: 3000 });
@@ -104,7 +93,6 @@ export const useController = () =>
     queryKey: keys.controller,
     queryFn: api.controller,
     refetchInterval: 5000,
-    retry,
   });
 
 export const useControllerEvents = () =>
@@ -112,7 +100,6 @@ export const useControllerEvents = () =>
     queryKey: keys.controllerEvents,
     queryFn: api.controllerEvents,
     refetchInterval: 5000,
-    retry,
   });
 
 // Counters and a byte total, not a live scope.
@@ -121,7 +108,6 @@ export const useEvidence = () =>
     queryKey: keys.evidence,
     queryFn: api.evidence,
     refetchInterval: 10000,
-    retry,
   });
 
 // The build cannot change without a restart, which drops the connection anyway.
@@ -131,7 +117,6 @@ export const useVersion = () =>
     queryFn: api.version,
     staleTime: Infinity,
     refetchInterval: false,
-    retry,
   });
 
 export const usePeerDns = (pk: string, enabled: boolean) =>

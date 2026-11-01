@@ -28,7 +28,6 @@ fn disk_config(cfg: &Config) -> String {
     let mut doc: serde_yaml::Value =
         serde_yaml::from_str(&serde_yaml::to_string(cfg).unwrap()).unwrap();
     doc["server"]["wg"]["private_key"] = "cHJpdmF0ZUtleVNlbnRpbmVsMDAwMDAwMDAwMDAwMDA=".into();
-    doc["ui"]["token"] = "a-real-looking-token".into();
     if let Some(list) = doc["upstreams"].as_sequence_mut() {
         for up in list.iter_mut() {
             up["private_key"] = "dXBzdHJlYW1LZXkwMDAwMDAwMDAwMDAwMDAwMDAwMDA=".into();
@@ -38,8 +37,8 @@ fn disk_config(cfg: &Config) -> String {
     serde_yaml::to_string(&doc).unwrap()
 }
 
-/// A router over a temporary store, plus the token it requires.
-async fn app(cfg: Config) -> (axum::Router, String, tempfile::TempDir) {
+/// A router over a temporary store.
+async fn app(cfg: Config) -> (axum::Router, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = cfg;
     cfg.state_dir = dir.path().to_path_buf();
@@ -54,7 +53,6 @@ async fn app(cfg: Config) -> (axum::Router, String, tempfile::TempDir) {
     std::fs::write(&config_file, disk_config(&cfg)).unwrap();
 
     let store = Arc::new(tokio::sync::Mutex::new(Store::open(&cfg.state_dir).unwrap()));
-    let token = store.lock().await.api_token(&cfg).unwrap().expect("auto token");
     let meter = meter::spawn(cfg.clone());
     let state = AppState::new(vpngw::api::Services {
         cfg,
@@ -93,22 +91,17 @@ async fn app(cfg: Config) -> (axum::Router, String, tempfile::TempDir) {
     .await
     .unwrap();
 
-    (router(state), token, dir)
+    (router(state), dir)
 }
 
-fn get(uri: &str, token: Option<&str>) -> Request<Body> {
-    let mut b = Request::builder().uri(uri).method("GET");
-    if let Some(t) = token {
-        b = b.header("authorization", format!("Bearer {t}"));
-    }
-    b.body(Body::empty()).unwrap()
+fn get(uri: &str) -> Request<Body> {
+    Request::builder().uri(uri).method("GET").body(Body::empty()).unwrap()
 }
 
-fn post(uri: &str, token: &str, json: &str) -> Request<Body> {
+fn post(uri: &str, json: &str) -> Request<Body> {
     Request::builder()
         .uri(uri)
         .method("POST")
-        .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .body(Body::from(json.to_string()))
         .unwrap()
@@ -143,38 +136,15 @@ const READ_ENDPOINTS: &[&str] = &[
     "/api/config",
 ];
 
-// --- authentication -----------------------------------------------------------
+// --- reachability ---------------------------------------------------------------
 
+/// The API is unauthenticated by design (it is reached only over the tunnel), so every read
+/// endpoint answers a bare request — including health, which the HEALTHCHECK polls.
 #[tokio::test]
-async fn every_api_endpoint_requires_the_token() {
-    let (app, _token, _dir) = app(example()).await;
-    for uri in READ_ENDPOINTS {
-        let res = app.clone().oneshot(get(uri, None)).await.unwrap();
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{uri} must require a token");
-    }
-}
-
-#[tokio::test]
-async fn a_wrong_token_is_rejected() {
-    let (app, _token, _dir) = app(example()).await;
-    let res = app.oneshot(get("/api/status", Some("not-the-token"))).await.unwrap();
-    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn the_health_endpoint_is_deliberately_public() {
-    // The container HEALTHCHECK and `--health-check` have nowhere to get a token from, and the
-    // response carries only liveness booleans and the build id.
-    let (app, _token, _dir) = app(example()).await;
-    let res = app.oneshot(get("/api/health", None)).await.unwrap();
-    assert_ne!(res.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn the_right_token_is_accepted_everywhere() {
-    let (app, token, _dir) = app(example()).await;
-    for uri in READ_ENDPOINTS {
-        let res = app.clone().oneshot(get(uri, Some(&token))).await.unwrap();
+async fn every_read_endpoint_answers() {
+    let (app, _dir) = app(example()).await;
+    for uri in READ_ENDPOINTS.iter().chain(&["/api/health"]) {
+        let res = app.clone().oneshot(get(uri)).await.unwrap();
         assert!(res.status().is_success(), "{uri} returned {}", res.status());
     }
 }
@@ -183,8 +153,8 @@ async fn the_right_token_is_accepted_everywhere() {
 
 #[tokio::test]
 async fn the_config_endpoint_redacts_every_secret() {
-    let (app, token, _dir) = app(example()).await;
-    let res = app.oneshot(get("/api/config", Some(&token))).await.unwrap();
+    let (app, _dir) = app(example()).await;
+    let res = app.oneshot(get("/api/config")).await.unwrap();
     let body: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
     let yaml = body["yaml"].as_str().expect("the document");
 
@@ -198,9 +168,9 @@ async fn the_config_endpoint_redacts_every_secret() {
 /// private key with the string `<redacted>` and break the next handshake.
 #[tokio::test]
 async fn applying_an_unedited_config_keeps_the_secrets_it_never_showed() {
-    let (app, token, dir) = app(example()).await;
+    let (app, dir) = app(example()).await;
 
-    let res = app.clone().oneshot(get("/api/config", Some(&token))).await.unwrap();
+    let res = app.clone().oneshot(get("/api/config")).await.unwrap();
     let body: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
     let yaml = body["yaml"].as_str().expect("the document").to_string();
     assert!(yaml.contains("<redacted>"));
@@ -208,7 +178,7 @@ async fn applying_an_unedited_config_keeps_the_secrets_it_never_showed() {
     let submission = serde_json::json!({ "yaml": yaml }).to_string();
     let res = app
         .clone()
-        .oneshot(post("/api/config/apply", &token, &submission))
+        .oneshot(post("/api/config/apply", &submission))
         .await
         .unwrap();
     let out: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
@@ -228,17 +198,17 @@ async fn applying_an_unedited_config_keeps_the_secrets_it_never_showed() {
 /// A dry run checks everything and writes nothing.
 #[tokio::test]
 async fn validating_a_config_changes_nothing_on_disk() {
-    let (app, token, dir) = app(example()).await;
+    let (app, dir) = app(example()).await;
     let path = dir.path().join("config.yaml");
     let before = std::fs::read_to_string(&path).expect("config");
 
-    let res = app.clone().oneshot(get("/api/config", Some(&token))).await.unwrap();
+    let res = app.clone().oneshot(get("/api/config")).await.unwrap();
     let body: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
     let yaml = body["yaml"].as_str().expect("the document").to_string();
 
     let submission = serde_json::json!({ "yaml": yaml }).to_string();
     let res = app
-        .oneshot(post("/api/config/validate", &token, &submission))
+        .oneshot(post("/api/config/validate", &submission))
         .await
         .unwrap();
     let out: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
@@ -251,7 +221,7 @@ async fn validating_a_config_changes_nothing_on_disk() {
 /// exactly as it was — the next start reads that file, so a bad write is a refusal to boot.
 #[tokio::test]
 async fn a_broken_config_is_refused_and_nothing_is_written() {
-    let (app, token, dir) = app(example()).await;
+    let (app, dir) = app(example()).await;
     let path = dir.path().join("config.yaml");
     let before = std::fs::read_to_string(&path).expect("config");
 
@@ -263,7 +233,7 @@ async fn a_broken_config_is_refused_and_nothing_is_written() {
         let submission = serde_json::json!({ "yaml": bad }).to_string();
         let res = app
             .clone()
-            .oneshot(post("/api/config/apply", &token, &submission))
+            .oneshot(post("/api/config/apply", &submission))
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad:?} should be refused");
@@ -278,8 +248,8 @@ async fn a_broken_config_is_refused_and_nothing_is_written() {
 /// Changes the running process cannot adopt are reported rather than silently claimed.
 #[tokio::test]
 async fn a_change_needing_a_restart_says_so() {
-    let (app, token, _dir) = app(example()).await;
-    let res = app.clone().oneshot(get("/api/config", Some(&token))).await.unwrap();
+    let (app, _dir) = app(example()).await;
+    let res = app.clone().oneshot(get("/api/config")).await.unwrap();
     let body: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
     let yaml = body["yaml"].as_str().expect("the document").to_string();
 
@@ -289,7 +259,7 @@ async fn a_change_needing_a_restart_says_so() {
     let submission =
         serde_json::json!({ "yaml": serde_yaml::to_string(&cfg).unwrap() }).to_string();
     let res = app
-        .oneshot(post("/api/config/validate", &token, &submission))
+        .oneshot(post("/api/config/validate", &submission))
         .await
         .unwrap();
     let out: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
@@ -306,11 +276,11 @@ async fn a_change_needing_a_restart_says_so() {
 async fn no_read_endpoint_ever_returns_key_material() {
     // The assertion that matters most. A peer exists (so its key is in the store), and every
     // GET is checked against every secret the gateway holds.
-    let (app, token, _dir) = app(example()).await;
+    let (app, _dir) = app(example()).await;
 
     let created = app
         .clone()
-        .oneshot(post("/api/peers", &token, r#"{"name":"phone"}"#))
+        .oneshot(post("/api/peers", r#"{"name":"phone"}"#))
         .await
         .unwrap();
     assert!(created.status().is_success());
@@ -321,13 +291,13 @@ async fn no_read_endpoint_ever_returns_key_material() {
     // Includes the server private key the compiled plan was built with: `/api/plan` serializes
     // a `PlanRecord`, whose whole point is that it has nowhere to put one.
     const SERVER_KEY: &str = "cHJpdmF0ZUtleVNlbnRpbmVsMDAwMDAwMDAwMDAwMDA=";
-    let secrets: Vec<&str> = [peer_priv, peer_psk, token.as_str(), SERVER_KEY]
+    let secrets: Vec<&str> = [peer_priv, peer_psk, SERVER_KEY]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect();
 
     for uri in READ_ENDPOINTS {
-        let res = app.clone().oneshot(get(uri, Some(&token))).await.unwrap();
+        let res = app.clone().oneshot(get(uri)).await.unwrap();
         let body = body_text(res).await;
         for secret in &secrets {
             assert!(
@@ -342,13 +312,13 @@ async fn no_read_endpoint_ever_returns_key_material() {
 async fn the_peer_listing_has_no_private_key_field_at_all() {
     // Not merely absent-because-null: the field must not exist, so a client cannot come to
     // depend on it and no future change can populate it by accident.
-    let (app, token, _dir) = app(example()).await;
+    let (app, _dir) = app(example()).await;
     app.clone()
-        .oneshot(post("/api/peers", &token, r#"{"name":"phone"}"#))
+        .oneshot(post("/api/peers", r#"{"name":"phone"}"#))
         .await
         .unwrap();
 
-    let res = app.oneshot(get("/api/peers", Some(&token))).await.unwrap();
+    let res = app.oneshot(get("/api/peers")).await.unwrap();
     let peers: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
     let first = &peers[0];
     assert!(first.get("private_key").is_none(), "listing must not carry private_key: {first}");
@@ -361,11 +331,11 @@ async fn the_peer_listing_has_no_private_key_field_at_all() {
 
 #[tokio::test]
 async fn peer_create_list_config_qr_disable_delete_round_trip() {
-    let (app, token, _dir) = app(example()).await;
+    let (app, _dir) = app(example()).await;
 
     let created = app
         .clone()
-        .oneshot(post("/api/peers", &token, r#"{"name":"laptop"}"#))
+        .oneshot(post("/api/peers", r#"{"name":"laptop"}"#))
         .await
         .unwrap();
     let created: serde_json::Value = serde_json::from_str(&body_text(created).await).unwrap();
@@ -374,13 +344,13 @@ async fn peer_create_list_config_qr_disable_delete_round_trip() {
     // hazard this suite exists to pin down.
     let encoded = urlencode(&pubkey);
 
-    let res = app.clone().oneshot(get("/api/peers", Some(&token))).await.unwrap();
+    let res = app.clone().oneshot(get("/api/peers")).await.unwrap();
     let peers: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
     assert_eq!(peers.as_array().unwrap().len(), 1);
 
     let res = app
         .clone()
-        .oneshot(get(&format!("/api/peers/{encoded}/config"), Some(&token)))
+        .oneshot(get(&format!("/api/peers/{encoded}/config")))
         .await
         .unwrap();
     assert!(res.status().is_success(), "config: {}", res.status());
@@ -390,7 +360,7 @@ async fn peer_create_list_config_qr_disable_delete_round_trip() {
 
     let res = app
         .clone()
-        .oneshot(get(&format!("/api/peers/{encoded}/qr"), Some(&token)))
+        .oneshot(get(&format!("/api/peers/{encoded}/qr")))
         .await
         .unwrap();
     assert!(res.status().is_success());
@@ -398,7 +368,7 @@ async fn peer_create_list_config_qr_disable_delete_round_trip() {
 
     let res = app
         .clone()
-        .oneshot(post(&format!("/api/peers/{encoded}/enabled"), &token, r#"{"enabled":false}"#))
+        .oneshot(post(&format!("/api/peers/{encoded}/enabled"), r#"{"enabled":false}"#))
         .await
         .unwrap();
     assert!(res.status().is_success(), "disable: {}", res.status());
@@ -406,13 +376,12 @@ async fn peer_create_list_config_qr_disable_delete_round_trip() {
     let del = Request::builder()
         .uri(format!("/api/peers/{encoded}"))
         .method("DELETE")
-        .header("authorization", format!("Bearer {token}"))
         .body(Body::empty())
         .unwrap();
     let res = app.clone().oneshot(del).await.unwrap();
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
 
-    let res = app.oneshot(get("/api/peers", Some(&token))).await.unwrap();
+    let res = app.oneshot(get("/api/peers")).await.unwrap();
     let peers: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
     assert!(peers.as_array().unwrap().is_empty());
 }
@@ -421,17 +390,17 @@ async fn peer_create_list_config_qr_disable_delete_round_trip() {
 async fn an_unencoded_pubkey_does_not_silently_match_a_different_route() {
     // A raw `/` inside a public key would split the path and hit another route. The client
     // contract is that keys are percent-encoded; this pins what happens when they are not.
-    let (app, token, _dir) = app(example()).await;
+    let (app, _dir) = app(example()).await;
     let created = app
         .clone()
-        .oneshot(post("/api/peers", &token, r#"{"name":"phone"}"#))
+        .oneshot(post("/api/peers", r#"{"name":"phone"}"#))
         .await
         .unwrap();
     let created: serde_json::Value = serde_json::from_str(&body_text(created).await).unwrap();
     let pubkey = created["public_key"].as_str().unwrap().to_string();
 
     let res = app
-        .oneshot(get(&format!("/api/peers/{pubkey}/config"), Some(&token)))
+        .oneshot(get(&format!("/api/peers/{pubkey}/config")))
         .await
         .unwrap();
     // Either the key had no `/` and this worked, or it did and the route no longer matches —
@@ -447,11 +416,11 @@ async fn an_unencoded_pubkey_does_not_silently_match_a_different_route() {
 
 #[tokio::test]
 async fn an_unknown_peer_is_404_not_500() {
-    let (app, token, _dir) = app(example()).await;
+    let (app, _dir) = app(example()).await;
     for suffix in ["config", "qr", "dns"] {
         let res = app
             .clone()
-            .oneshot(get(&format!("/api/peers/{}/{suffix}", urlencode("nope=")), Some(&token)))
+            .oneshot(get(&format!("/api/peers/{}/{suffix}", urlencode("nope="))))
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND, "{suffix}");
@@ -460,7 +429,7 @@ async fn an_unknown_peer_is_404_not_500() {
 
 #[tokio::test]
 async fn malformed_and_invalid_input_is_rejected_with_4xx() {
-    let (app, token, _dir) = app(example()).await;
+    let (app, _dir) = app(example()).await;
 
     for (body, why) in [
         ("not json at all", "malformed JSON"),
@@ -468,7 +437,7 @@ async fn malformed_and_invalid_input_is_rejected_with_4xx() {
         (r#"{"name":""}"#, "empty name"),
         (r#"{"name":"   "}"#, "whitespace-only name"),
     ] {
-        let res = app.clone().oneshot(post("/api/peers", &token, body)).await.unwrap();
+        let res = app.clone().oneshot(post("/api/peers", body)).await.unwrap();
         assert!(
             res.status().is_client_error(),
             "{why} should be a 4xx, got {}",
@@ -478,7 +447,7 @@ async fn malformed_and_invalid_input_is_rejected_with_4xx() {
 
     // An over-long name is rejected rather than stored.
     let long = format!(r#"{{"name":"{}"}}"#, "x".repeat(200));
-    let res = app.oneshot(post("/api/peers", &token, &long)).await.unwrap();
+    let res = app.oneshot(post("/api/peers", &long)).await.unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 }
 
@@ -486,12 +455,12 @@ async fn malformed_and_invalid_input_is_rejected_with_4xx() {
 async fn internal_errors_do_not_echo_their_detail() {
     // The old handler mapped every error to a 500 carrying the raw `anyhow` text, which leaked
     // SQLite messages and on-disk paths to an unauthenticated caller.
-    let (app, token, dir) = app(example()).await;
+    let (app, dir) = app(example()).await;
     // Make the store unusable underneath the running app.
     std::fs::remove_dir_all(dir.path()).ok();
     std::fs::write(dir.path(), b"not a directory").ok();
 
-    let res = app.oneshot(get("/api/peers", Some(&token))).await.unwrap();
+    let res = app.oneshot(get("/api/peers")).await.unwrap();
     if res.status() == StatusCode::INTERNAL_SERVER_ERROR {
         let body = body_text(res).await;
         assert!(!body.contains(".db"), "a 500 must not echo internal detail: {body}");
@@ -503,8 +472,8 @@ async fn internal_errors_do_not_echo_their_detail() {
 
 #[tokio::test]
 async fn status_reports_the_configured_egresses() {
-    let (app, token, _dir) = app(example()).await;
-    let res = app.oneshot(get("/api/status", Some(&token))).await.unwrap();
+    let (app, _dir) = app(example()).await;
+    let res = app.oneshot(get("/api/status")).await.unwrap();
     let status: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
     assert_eq!(status["default_egress"], "airvpn");
     assert_eq!(status["wg_interface"], "wg0");
@@ -520,14 +489,14 @@ async fn status_reports_the_configured_egresses() {
 /// kernel had already moved. It now reads the same `EffectiveRules` snapshot the Rules tab does.
 #[tokio::test]
 async fn status_follows_an_applied_change_rather_than_the_startup_config() {
-    let (app, token, _dir) = app(example()).await;
+    let (app, _dir) = app(example()).await;
 
-    let res = app.clone().oneshot(get("/api/status", Some(&token))).await.unwrap();
+    let res = app.clone().oneshot(get("/api/status")).await.unwrap();
     let before: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
     assert_eq!(before["default_egress"], "airvpn");
 
     // Take the document the API serves and change one routing decision in it.
-    let res = app.clone().oneshot(get("/api/config", Some(&token))).await.unwrap();
+    let res = app.clone().oneshot(get("/api/config")).await.unwrap();
     let view: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
     let mut doc: serde_yaml::Value =
         serde_yaml::from_str(view["yaml"].as_str().expect("the document")).unwrap();
@@ -537,13 +506,13 @@ async fn status_follows_an_applied_change_rather_than_the_startup_config() {
 
     let res = app
         .clone()
-        .oneshot(post("/api/config/apply", &token, &submission))
+        .oneshot(post("/api/config/apply", &submission))
         .await
         .unwrap();
     let out: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
     assert_eq!(out["applied"], true, "{out}");
 
-    let res = app.oneshot(get("/api/status", Some(&token))).await.unwrap();
+    let res = app.oneshot(get("/api/status")).await.unwrap();
     let after: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
     assert_eq!(after["default_egress"], "direct", "the dashboard still shows the old egress");
     assert_eq!(after["upstream_endpoint"], "direct");
@@ -553,8 +522,8 @@ async fn status_follows_an_applied_change_rather_than_the_startup_config() {
 /// same shape, rather than returning an empty object a client has to guess about.
 #[tokio::test]
 async fn the_evidence_endpoint_reports_disabled_when_not_recording() {
-    let (app, token, _dir) = app(example()).await;
-    let res = app.oneshot(get("/api/evidence", Some(&token))).await.unwrap();
+    let (app, _dir) = app(example()).await;
+    let res = app.oneshot(get("/api/evidence")).await.unwrap();
     let body: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
     assert_eq!(body["phase"], "disabled");
     assert!(body["detail"].as_str().is_some_and(|d| d.contains("evidence-root")));
@@ -562,8 +531,8 @@ async fn the_evidence_endpoint_reports_disabled_when_not_recording() {
 
 #[tokio::test]
 async fn the_controller_endpoint_reports_disabled_without_a_kernel() {
-    let (app, token, _dir) = app(example()).await;
-    let res = app.oneshot(get("/api/controller", Some(&token))).await.unwrap();
+    let (app, _dir) = app(example()).await;
+    let res = app.oneshot(get("/api/controller")).await.unwrap();
     let body: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
     assert_eq!(body["phase"], "disabled");
 }

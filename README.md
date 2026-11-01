@@ -58,15 +58,10 @@ Manage devices at the web UI on `ui.listen` (default `:51821`): add a device, sc
 the WireGuard app, done. Live throughput, active connections, per-device DNS log, and gateway
 status are on the same page.
 
-The API and UI require an access token. One is generated on first boot and logged once:
-
-```
-docker compose logs vpngw | grep "API bearer token"
-```
-
-Paste it into the UI when prompted; it is kept in that browser. Pin your own with `ui.token`
-instead. Compose publishes the UI on the host's loopback only, so reach it over an SSH tunnel
-(`ssh -L 51821:localhost:51821 gateway`) or through the VPN itself.
+The API and UI are **unauthenticated** by design: they are meant to be reached from your own
+devices over the VPN (the gateway's `wg0` address, e.g. `http://10.8.0.1:51821`). Anyone who can
+reach the port can mint peers and read their configs, so keep it off untrusted networks — check
+the `ports:` binding in `docker-compose.yml` and the host firewall.
 
 ## Upgrading safely
 
@@ -112,12 +107,8 @@ One file, `config.yaml` (see `config.example.yaml` for a fully-commented templat
   rule egresses direct.
 - `dns` — DoH/Do53 `upstreams` and the resolver `port`.
 - `performance` — optional kernel tuning (`mss_clamp`, per-interface `mtu`).
-- `ui.listen` — where the management UI/API listens (default `0.0.0.0:51821`; compose publishes
-  it on the host's `127.0.0.1` only).
-- `ui.token` — bearer token required on `/api/*`. `auto` (default) generates and persists one,
-  logged once at startup; `{ literal: … }` / `{ file: … }` pin a known value. `{ literal: "" }`
-  disables authentication, which is only reasonable when the listen address is unreachable from
-  anywhere untrusted.
+- `ui.listen` — where the management UI/API listens (default `0.0.0.0:51821`). The API is
+  unauthenticated; `ui.token` from older configs is accepted, ignored, and warned about.
 - `state_dir` — mutable state directory (default `/var/lib/vpngw`).
 
 Device state (peers, generated keys, allocated fwmarks/table ids) is **not** in this file —
@@ -149,11 +140,10 @@ verbose logging.
 
 Served by the axum API on `ui.listen`:
 
-All routes except `/api/health` require `Authorization: Bearer <ui.token>`. Health is exempt so
-the container HEALTHCHECK can reach it; it exposes only liveness booleans and the build id.
+No route requires authentication; see the note on reachability above.
 
 - `GET /api/health` — 200 when the controller has converged and every plane is up, else 503,
-  with per-plane detail, convergence phase and build id. **Unauthenticated.**
+  with per-plane detail, convergence phase and build id.
 - `GET /api/controller` — the full controller status: desired vs observed generation,
   convergence phase, outstanding drift, failed actions, per-upstream evidence.
 - `GET /api/version` — version + git sha.

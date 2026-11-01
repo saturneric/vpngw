@@ -18,11 +18,9 @@ services:
     # `wg0`'s listen_port must be reachable from the user's devices; DNAT publishes it.
     # WireGuard is roaming UDP, so it tolerates the port-forward.
     #
-    # The API/UI on 51821 is bound to the host's loopback explicitly. Without the
-    # `127.0.0.1:` prefix Docker publishes on every host interface, which is what this
-    # previously did while the comment claimed otherwise — leaving a management API that can
-    # mint peers and hand out their configs reachable from the network. Reach it over SSH
-    # (`ssh -L 51821:localhost:51821 host`) or through the tunnel itself.
+    # The API/UI on 51821 is unauthenticated and published on every host interface. VPN
+    # clients do not need this publish (they reach it at the wg0 address inside the
+    # container), so the host's firewall is what keeps it off untrusted networks.
     ports:
       - "51820:51820/udp"
       - "0.0.0.0:51821:51821/tcp"
@@ -30,8 +28,8 @@ services:
       - NET_ADMIN
     environment:
       # The daemon's tracing filter defaults to `warn`, which suppressed the startup banner,
-      # "nftables ruleset applied", "policy routing installed", "upstream tunnel up" and the
-      # API token line — so a healthy boot produced no output at all.
+      # "nftables ruleset applied", "policy routing installed" and "upstream tunnel up" — so a
+      # healthy boot produced no output at all.
       VPNGW_LOG: ${VPNGW_LOG:-info}
       # Verification recording, on by default.
       #

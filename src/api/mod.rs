@@ -43,8 +43,6 @@ pub struct AppState {
     /// The file the daemon was started from, and the unmerged configuration it holds.
     config_path: Arc<std::path::PathBuf>,
     base: crate::config::ConfigHandle,
-    /// Bearer token required on `/api/*`, or `None` when auth is explicitly disabled.
-    token: Option<Arc<str>>,
 }
 
 /// Everything the API serves, gathered so adding a view does not mean another positional
@@ -66,8 +64,7 @@ pub struct Services {
 }
 
 impl AppState {
-    /// Assemble the shared state, reading the API token from the store (generating and
-    /// persisting an `auto` one on first boot).
+    /// Assemble the shared state.
     pub async fn new(svc: Services) -> anyhow::Result<AppState> {
         let Services {
             cfg,
@@ -82,7 +79,6 @@ impl AppState {
             config_path,
             base,
         } = svc;
-        let token = store.lock().await.api_token(&cfg)?.map(Arc::from);
         Ok(AppState {
             cfg,
             store,
@@ -95,7 +91,6 @@ impl AppState {
             steer,
             config_path,
             base,
-            token,
         })
     }
 }
@@ -118,12 +113,11 @@ pub enum ShutdownReason {
 pub async fn serve(svc: Services) -> anyhow::Result<ShutdownReason> {
     let listen = svc.cfg.ui.listen;
     let state = AppState::new(svc).await?;
-    match &state.token {
-        Some(t) => info!(token = %t, "API bearer token (send as `Authorization: Bearer <token>`)"),
-        None => warn!(
-            "ui.token is empty: the management API is UNAUTHENTICATED. Anyone who can reach \
-             {listen} can read every peer's private key and create new peers."
-        ),
+    if state.cfg.ui.token.is_some() {
+        warn!(
+            "ui.token is no longer used and is ignored: the management API on {listen} is \
+             unauthenticated by design. Remove it from the config."
+        );
     }
 
     let app = router(state);
@@ -191,13 +185,12 @@ pub async fn serve(svc: Services) -> anyhow::Result<ShutdownReason> {
 /// Build the API + UI router. Split out from [`serve`] so the whole HTTP surface can be
 /// driven directly in tests (via `tower`'s `oneshot`) without binding a socket.
 pub fn router(state: AppState) -> Router {
-    // `/api/health` sits outside the token gate: it is what the container HEALTHCHECK and
-    // `--health-check` poll, and neither has anywhere to get a token from. It exposes only
-    // per-plane liveness booleans and the build id — no peer data, no key material, and no
-    // way to change anything.
-    let public = Router::new().route("/api/health", get(health));
-
-    let guarded = Router::new()
+    // The API is unauthenticated by design: it is reached only from the user's own devices over
+    // the tunnel. Keep `ui.listen` off untrusted networks — it can mint peers and hand out their
+    // configs.
+    Router::new()
+        // What the container HEALTHCHECK and `--health-check` poll.
+        .route("/api/health", get(health))
         .route("/api/version", get(version))
         .route("/api/controller", get(controller_status))
         .route("/api/evidence", get(evidence_status))
@@ -218,55 +211,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/wg/stats", get(wg_stats))
         .route("/api/connections", get(connections))
         .route("/api/traffic", get(traffic))
-        // `route_layer` runs only for paths that matched a route in *this* router, so the
-        // public health route and the SPA fallback stay reachable without a token.
-        .route_layer(axum::middleware::from_fn_with_state(state.clone(), require_token));
-
-    public
-        .merge(guarded)
         .with_state(state)
-        // Everything else is the embedded React UI (see the `web/` project). Unauthenticated:
-        // it is a static bundle holding no data of its own, and gating it would only stop the
-        // page that asks for the token from loading.
+        // Everything else is the embedded React UI (see the `web/` project).
         .fallback(static_asset)
-}
-
-/// Reject any `/api/*` request without the configured bearer token.
-///
-/// Compared in constant time so a wrong token leaks nothing through timing. Skipped entirely
-/// when no token is configured, which the startup log calls out loudly.
-async fn require_token(
-    State(st): State<AppState>,
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    let Some(expected) = st.token.as_deref() else { return next.run(req).await };
-
-    let presented = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim)
-        .unwrap_or_default();
-
-    if constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
-        next.run(req).await
-    } else {
-        // A fixed delay on failure. The token is 256 bits, so this is not what makes guessing
-        // infeasible — it caps the rate at which a scanner can generate log noise and burn
-        // connections.
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        (StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response()
-    }
-}
-
-/// Byte comparison that does not short-circuit on the first mismatch.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 // --- error helper ---

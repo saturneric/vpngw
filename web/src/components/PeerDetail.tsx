@@ -25,9 +25,8 @@ import { usePeerDns } from "../lib/hooks";
 import { clock } from "../lib/format";
 
 /**
- * The peer's config QR, fetched with the API client so the request carries the bearer
- * token. Only fetched while the modal is open, so closing it doesn't keep the key material
- * in the query cache longer than needed.
+ * The peer's config QR. Only fetched while the modal is open, so closing it doesn't keep the key
+ * material in the query cache longer than needed.
  */
 function QrImage({ peer, enabled }: { peer: Peer; enabled: boolean }) {
   const { data, isLoading, isError } = useQuery({
