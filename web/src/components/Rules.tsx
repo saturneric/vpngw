@@ -13,12 +13,12 @@ import {
   Text,
   TextInput,
   Title,
-  Tooltip,
 } from "@mantine/core";
 import { useDebouncedValue } from "@mantine/hooks";
 import { IconSearch, IconRoute } from "@tabler/icons-react";
 import { useLookup, useRules } from "../lib/hooks";
 import { originLabel, type Precedence, type RuleEntry } from "../lib/api";
+import { Hint } from "./Hint";
 
 /** A lookup target, as carried in the URL (`#rules?domain=…&ip=…`). */
 export type LookupTarget = { domain?: string; ip?: string };
@@ -48,7 +48,7 @@ const PRECEDENCE_HELP: Record<Precedence, string> = {
  *  it would be worse than showing nothing. */
 function OrderCell({ entry }: { entry: RuleEntry }) {
   return (
-    <Tooltip label={PRECEDENCE_HELP[entry.precedence]} multiline w={320} withArrow>
+    <Hint label={PRECEDENCE_HELP[entry.precedence]}>
       <Group gap={4} wrap="nowrap">
         <Text size="xs" ff="monospace">
           {entry.evaluation_order}
@@ -57,7 +57,7 @@ function OrderCell({ entry }: { entry: RuleEntry }) {
           {entry.precedence === "last-write-wins" ? "last wins" : "first wins"}
         </Text>
       </Group>
-    </Tooltip>
+    </Hint>
   );
 }
 
@@ -321,11 +321,11 @@ export function Rules({
               </Badge>
               {/* The dynamic half moves on every DNS answer, so it carries its own counter — a
                   reader can see which of the two changed between requests. */}
-              <Tooltip label="Resolver-learned steering changes independently of the plan generation.">
+              <Hint label="Resolver-learned steering changes independently of the plan generation.">
                 <Badge variant="outline" size="sm">
                   steer rev {data.dynamic_revision}
                 </Badge>
-              </Tooltip>
+              </Hint>
             </Group>
           )}
         </Group>
