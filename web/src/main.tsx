@@ -11,6 +11,7 @@ import "@mantine/notifications/styles.css";
 import "./styles.css";
 
 import App from "./App";
+import { UnauthorizedError } from "./lib/api";
 import { theme } from "./theme";
 
 // One shared query client. Sensible everyday defaults: keep showing the last good
@@ -18,7 +19,8 @@ import { theme } from "./theme";
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
-      retry: 1,
+      // Never retry a 401: the login screen is already up, and a retry would only 401 again.
+      retry: (count, error) => !(error instanceof UnauthorizedError) && count < 1,
       refetchOnWindowFocus: false,
       staleTime: 2000,
     },

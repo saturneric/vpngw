@@ -28,6 +28,7 @@ import {
 import { api, type ConfigOutcome } from "../lib/api";
 import { useConfig, keys } from "../lib/hooks";
 import { hunks, lineDiff } from "../lib/diff";
+import { PasskeysCard } from "./PasskeysCard";
 
 /** The change about to be applied, as a compact diff against what the daemon is running. */
 function ChangePreview({ before, after }: { before: string; after: string }) {
@@ -205,6 +206,8 @@ export function ConfigTab() {
 
   return (
     <Stack gap="lg">
+      <PasskeysCard />
+
       <Card withBorder radius="md" padding="md">
         <Group justify="space-between" mb="xs">
           <Title order={3} size="h5">

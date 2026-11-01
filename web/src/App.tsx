@@ -26,6 +26,8 @@ import {
 import { useController, useTraffic } from "./lib/hooks";
 import { rate } from "./lib/format";
 import { useRoute, type Tab } from "./lib/route";
+import { useLocked } from "./lib/auth";
+import { PasskeyLogin } from "./components/PasskeyLogin";
 import { Overview } from "./components/Overview";
 import { Devices } from "./components/Devices";
 import { Activity } from "./components/Activity";
@@ -119,6 +121,10 @@ export default function App() {
   // In the URL hash, so a reload keeps its place and a dashboard notice can send the operator
   // to the detail behind it instead of describing where to look for it.
   const [route, go] = useRoute();
+  // Set by any 401 and cleared only by a successful login — never derived from a query's error,
+  // which TanStack resets on every refetch. Unmounting the app here also stops all polling.
+  const locked = useLocked();
+  if (locked) return <PasskeyLogin />;
 
   return (
     <AppShell header={{ height: 60 }} padding="md">

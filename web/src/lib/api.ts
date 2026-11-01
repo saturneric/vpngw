@@ -1,6 +1,8 @@
 // Typed client for the vpngw management API. Shapes mirror the axum handlers in
 // src/api/mod.rs — keep them in sync when the Rust side changes.
 
+import { lock } from "./auth";
+
 export interface Upstream {
   name: string;
   endpoint: string;
@@ -435,8 +437,21 @@ try {
   /* storage blocked */
 }
 
+/** Thrown on a 401: a passkey is registered and this browser has no session. */
+export class UnauthorizedError extends Error {
+  constructor() {
+    super("log in with a passkey");
+    this.name = "UnauthorizedError";
+  }
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
+  if (res.status === 401) {
+    // Raises the login screen. Its visibility is held in `auth`, not derived from this error.
+    lock();
+    throw new UnauthorizedError();
+  }
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
     throw new Error(detail || `${res.status} ${res.statusText}`);
@@ -451,7 +466,41 @@ const json = (body: unknown): RequestInit => ({
   body: JSON.stringify(body),
 });
 
+export interface AuthStatus {
+  /** `ui.passkey` is configured. */
+  available: boolean;
+  /** A passkey is registered, so the API needs a session. */
+  enrolled: boolean;
+  authenticated: boolean;
+  origin?: string;
+}
+
+export interface PasskeyInfo {
+  id: string;
+  name: string;
+  created_at: number;
+  last_used_at?: number;
+}
+
+export interface Ceremony {
+  id: string;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  options: any;
+}
+
 export const api = {
+  authStatus: () => req<AuthStatus>("/api/auth/status"),
+  registerStart: (name: string) => req<Ceremony>("/api/auth/register/start", json({ name })),
+  registerFinish: (id: string, credential: unknown) =>
+    req<PasskeyInfo>("/api/auth/register/finish", json({ id, credential })),
+  loginStart: () => req<Ceremony>("/api/auth/login/start", json({})),
+  loginFinish: (id: string, credential: unknown) =>
+    req<void>("/api/auth/login/finish", json({ id, credential })),
+  logout: () => req<void>("/api/auth/logout", json({})),
+  passkeys: () => req<PasskeyInfo[]>("/api/auth/passkeys"),
+  deletePasskey: (id: string) =>
+    req<void>(`/api/auth/passkeys/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
   status: () => req<Status>("/api/status"),
   controller: () => req<Controller>("/api/controller"),
   controllerEvents: () =>
