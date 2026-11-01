@@ -33,8 +33,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use nftables::expr::{
-    Elem, Expression, Meta, MetaKey, NamedExpression, Payload, PayloadField, Prefix, RTKey,
-    SetItem, TcpOption, CT, RT,
+    Elem, Expression, Fib, FibFlag, FibResult, Meta, MetaKey, NamedExpression, Payload,
+    PayloadField, Prefix, RTKey, SetItem, TcpOption, CT, RT,
 };
 use nftables::helper;
 use nftables::schema::{
@@ -103,6 +103,17 @@ pub fn effective_protection(
     if !present.ct_save {
         return Err("conntrack mark saving is not installed, so pinned flows lose their egress"
             .into());
+    }
+    // Protection, not tidiness: without it an established default-egress flow is re-classified
+    // per packet, and the first time its destination is steered direct it leaves the uplink
+    // still carrying its tunnel NAT binding.
+    if fw.pin_default_flows && !present.ct_pin_default {
+        return Err("established default-egress flows are not pinned, so a steering change can \
+                    move one onto the uplink mid-flow"
+            .into());
+    }
+    if fw.killswitch && !present.invalid_drop {
+        return Err("invalid-state packets are not dropped, so they can leave un-NATed".into());
     }
     // Compared as a *set*: nftables returns set elements in its own (ascending) order, which
     // is not necessarily the order they were written in. `known_marks` is canonically sorted
@@ -491,6 +502,32 @@ fn rule_objects(fw: &FirewallSpec) -> Vec<NfObject<'static>> {
         ))));
     }
 
+    // premark, part 0b — pin default-egress flows too. An unmatched flow saves `ct mark 0`,
+    // and 0 is deliberately not a trusted mark (it is also what a brand-new flow carries), so
+    // without this every packet of a default-egress flow was re-classified. The moment the
+    // resolver steered its destination direct — a shared CDN address answering for some
+    // direct domain, or the element landing a few milliseconds after the client's SYN — the
+    // flow switched to the direct mark mid-stream. Its masquerade binding was fixed on the
+    // first packet, so the packets left the uplink still carrying the tunnel address: the
+    // connection died, VPN-intended traffic reached the uplink, and the kill-switch let it by
+    // because the mark said direct.
+    //
+    // `established` is what tells a classified-default flow from a new one, which is why the
+    // gap that remains is a SYN retransmitted before the first reply. `original` keeps the
+    // reply direction of a flow somebody else opened towards a client classified as before.
+    if fw.pin_default_flows {
+        objs.push(add(NfListObject::Rule(rule(
+            "premark",
+            vec![
+                iif(wg),
+                ct_match("direction", Expression::String("original".into())),
+                ct_match("state", Expression::String("established".into())),
+                ct_match("mark", Expression::Number(0)),
+                Statement::Return(None),
+            ],
+        ))));
+    }
+
     // premark, parts 1 and 2 — classification, in `steer_order`: upstream sets first, direct
     // sets last. Every matching rule fires and the last write wins, which is precisely how
     // "a destination in both a direct and an upstream carve-out egresses direct" is
@@ -528,10 +565,15 @@ fn rule_objects(fw: &FirewallSpec) -> Vec<NfObject<'static>> {
     // so v4 queries land on the v4 resolver and v6 on the v6 one automatically. Redirected
     // packets go to local input, so they never reach the forward hook and the kill-switch and
     // steering never see them.
+    //
+    // A query already addressed to the gateway is left alone: it reaches the resolver without
+    // help, and NATing it anyway is what made a client's parallel A and AAAA queries — same
+    // socket, same tuple — race each other into conntrack, where one of the pair is dropped as
+    // an insert clash and the client waits out a retry.
     for proto in ["udp", "tcp"] {
         objs.push(add(NfListObject::Rule(rule(
             "dnsnat",
-            vec![iif(wg), l4proto(proto), dport(proto, 53), redirect(fw.dns_port)],
+            vec![iif(wg), daddr_not_local(), l4proto(proto), dport(proto, 53), redirect(fw.dns_port)],
         ))));
     }
 
@@ -562,6 +604,15 @@ fn rule_objects(fw: &FirewallSpec) -> Vec<NfObject<'static>> {
     // set-membership check would wrongly drop it. Family-agnostic, since `meta mark` is
     // L3-independent, so one rule covers v4 and v6.
     if fw.killswitch {
+        // A packet conntrack cannot place has no NAT binding, so whatever it is it would leave
+        // with the client's own tunnel address — out the uplink, if its destination happened to
+        // be direct. Dropped first; a flow that is merely out of window has nowhere useful to
+        // go anyway.
+        objs.push(add(NfListObject::Rule(rule(
+            "killswitch",
+            vec![iif(wg), ct_match("state", Expression::String("invalid".into())), Statement::Drop(None)],
+        ))));
+
         // Authorization, not NAT — see `FirewallSpec::managed_egress_interfaces`.
         let mut exempt: Vec<String> = vec![wg.to_string()];
         exempt.extend(fw.managed_egress_interfaces().iter().cloned());
@@ -734,7 +785,12 @@ fn element(set: impl Into<Cow<'static, str>>, ips: &[&IpAddr], ttl_secs: u32) ->
             Expression::Named(NamedExpression::Elem(Elem {
                 val: Box::new(Expression::String(ip.to_string().into())),
                 timeout: Some(ttl_secs),
-                expires: None,
+                // Stated, not left to default. `add` on an element that already exists keeps
+                // its original expiry unless an expiration is given too (kernels since 6.10
+                // honour it), so without this every steered address left the set `ttl` after
+                // its *first* answer however often it was re-resolved — and a client still
+                // holding the answer was routed through the default egress until it asked again.
+                expires: Some(ttl_secs),
                 comment: None,
                 counter: None,
             }))
@@ -811,6 +867,31 @@ fn dport(proto: &'static str, port: u16) -> Statement<'static> {
         }))),
         right: Expression::Number(port as u32),
         op: Operator::EQ,
+    })
+}
+
+/// `ct <key> <value>`, e.g. `ct state established`.
+fn ct_match(key: &str, value: Expression<'static>) -> Statement<'static> {
+    Statement::Match(Match {
+        left: Expression::Named(NamedExpression::CT(CT {
+            key: key.to_string().into(),
+            family: None,
+            dir: None,
+        })),
+        right: value,
+        op: Operator::EQ,
+    })
+}
+
+/// `fib daddr type != local` — the destination is not one of this host's own addresses.
+fn daddr_not_local() -> Statement<'static> {
+    Statement::Match(Match {
+        left: Expression::Named(NamedExpression::Fib(Fib {
+            result: FibResult::Type,
+            flags: [FibFlag::Daddr].into_iter().collect(),
+        })),
+        right: Expression::String("local".into()),
+        op: Operator::NEQ,
     })
 }
 

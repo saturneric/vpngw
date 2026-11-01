@@ -67,9 +67,14 @@ impl NftSink {
 impl EgressSink for NftSink {
     fn steer(&self, host: &str, target: &EgressTarget, ips: &[IpAddr], ttl: Duration) {
         // Remembered before the write, so what we believe is steered can never claim more than
-        // what we tried to program.
-        self.registry.record(host, target, ips, ttl);
-        let (target, ips) = (target.clone(), ips.to_vec());
+        // what we tried to program. Only what the set lacks, or holds with less than half its
+        // life left, is written; the rest is already there.
+        let ips = self.registry.record(host, target, ips, ttl);
+        if ips.is_empty() {
+            return;
+        }
+        let registry = self.registry.clone();
+        let target = target.clone();
         let trace = self.trace.clone();
         let set = crate::net::firewall::domain_set_label(&target);
         let _ = trace.emit(
@@ -80,6 +85,7 @@ impl EgressSink for NftSink {
                 target: crate::verify::convert::egress(&target),
                 ips: ips.clone(),
                 ttl_secs: ttl.as_secs(),
+                host: Some(host.to_ascii_lowercase()),
             }),
         );
         // `nft` is a blocking subprocess; keep it off the resolver's runtime threads.
@@ -87,6 +93,7 @@ impl EgressSink for NftSink {
             let auth = MutationAuthority::resolver(set, trace);
             if let Err(e) = crate::net::firewall::add_domain_ips(&auth, &target, &ips, ttl) {
                 warn!(error = %e, "failed to add steered IPs to nftables");
+                registry.forget(&target, &ips);
             }
         });
     }
@@ -158,19 +165,19 @@ pub struct RouteHit {
     pub target: EgressTarget,
 }
 
-/// Every route that accepts `fqdn`, in evaluation order.
+/// Every route that accepts `fqdn`, best first.
 ///
 /// [`match_route`] answers *where*; this answers *why*, and why not the others. The first entry
-/// is the winner, because the table is first-match-wins — which is the opposite of how the same
-/// question resolves at the packet layer, where every matching set fires and the last write
-/// wins. Showing the runners-up is what lets an operator see that difference rather than
-/// guessing at it.
+/// is the winner under [`match_route`]'s precedence — the longest matching suffix, then the
+/// first keyword or regex — and `order` still says where each sits in the table. That is not
+/// how the same question resolves at the packet layer, where every matching set fires and the
+/// last write wins; showing the runners-up is what lets an operator see the difference.
 pub fn explain_domain(routes: &[Route], fqdn: &str) -> Vec<RouteHit> {
     let name = fqdn.to_ascii_lowercase();
-    routes
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.matches(&name))
+    let mut hits: Vec<(usize, &Route)> =
+        routes.iter().enumerate().filter(|(_, r)| r.matches(&name)).collect();
+    hits.sort_by_key(|(order, r)| (precedence(r), *order));
+    hits.into_iter()
         .map(|(order, r)| RouteHit {
             order,
             kind: r.matcher_kind(),
@@ -180,7 +187,15 @@ pub fn explain_domain(routes: &[Route], fqdn: &str) -> Vec<RouteHit> {
         .collect()
 }
 
-/// The domain → egress steering table, first-match-wins by list order.
+/// Sort key for one accepting route: suffixes before anything else, longer before shorter.
+fn precedence(r: &Route) -> (u8, std::cmp::Reverse<usize>) {
+    match &r.matcher {
+        Matcher::Suffix(s) => (0, std::cmp::Reverse(s.len())),
+        _ => (1, std::cmp::Reverse(0)),
+    }
+}
+
+/// The domain → egress steering table. See [`match_route`] for how it is decided.
 pub type Routes = Vec<Route>;
 
 /// A hot-swappable handle to the steering table. The DNS handler reads it per query; the
@@ -208,7 +223,8 @@ pub struct Handler {
 }
 
 /// Build the domain→egress steering table from config: all of the `direct` rules' matchers
-/// first (so they win ties), then each upstream's, in upstream declaration order. Each
+/// first (so they win ties between equally specific suffixes), then each upstream's, in
+/// upstream declaration order. Each
 /// target contributes its suffixes, then keywords, then regexes. Invalid regexes are logged
 /// and skipped rather than dropping the whole table.
 pub fn build_routes(cfg: &Config) -> Routes {
@@ -336,12 +352,19 @@ impl Handler {
 
         // 1. Forward over DoH.
         let lookup = self.resolver.lookup(fqdn.clone(), qtype).await;
-        let records: Vec<Record> = match &lookup {
+        let records: Vec<Record> = match lookup {
             Ok(l) => l.records().to_vec(),
             Err(e) => {
                 debug!(name = %fqdn, error = %e, "upstream lookup failed");
+                let (code, authority) = negative_answer(&e);
+                self.tracker.record_failure(src_ip, &fqdn, &qtype.to_string(), &code.to_string());
+                let mut header = Header::response_from_request(request.header());
+                header.set_message_type(MessageType::Response);
+                header.set_recursion_available(true);
+                header.set_response_code(code);
+                let empty: Vec<Record> = Vec::new();
                 let builder = MessageResponseBuilder::from_message_request(request);
-                let msg = builder.error_msg(request.header(), ResponseCode::NXDomain);
+                let msg = builder.build(header, &empty, &authority, &empty, &empty);
                 return Ok(response_handle.send_response(msg).await?);
             }
         };
@@ -403,6 +426,33 @@ impl Handler {
     }
 }
 
+/// The response code and authority section to answer with when the upstream lookup failed.
+///
+/// Every failure used to become NXDOMAIN, which is the one answer a client is entitled to
+/// generalise: RFC 8020 says no name exists *under* it either, and stub resolvers cache it for
+/// the whole name. So a name with an A record and no AAAA — answered NODATA upstream — told the
+/// client the name did not exist at all, as did every upstream timeout and every reply dropped
+/// as malformed. On the production gateway 45% of answers were NXDOMAIN, and more of them in
+/// quiet seconds than busy ones: systematic, not load.
+///
+/// * A negative answer from upstream is passed through with its own code — NoError (NODATA) or
+///   NXDOMAIN — and its SOA, so the client can cache it for the right time.
+/// * Anything else means we do not know, which is SERVFAIL: retryable, and never cached as a
+///   statement about the name.
+pub fn negative_answer(e: &hickory_resolver::ResolveError) -> (ResponseCode, Vec<Record>) {
+    use hickory_proto::ProtoErrorKind;
+    match e.proto().map(|p| p.kind()) {
+        Some(ProtoErrorKind::NoRecordsFound { response_code, soa, .. }) => {
+            let authority = soa
+                .as_ref()
+                .map(|s| vec![s.as_ref().clone().into_record_of_rdata()])
+                .unwrap_or_default();
+            (*response_code, authority)
+        }
+        _ => (ResponseCode::ServFail, Vec::new()),
+    }
+}
+
 /// The A/AAAA addresses in an answer and how long they should stay pinned to their egress —
 /// `None` when there is nothing to steer. Pure, so the TTL policy is directly testable.
 ///
@@ -415,13 +465,21 @@ pub fn steer_plan(records: &[Record], steer_ttl: Duration) -> Option<(Vec<IpAddr
     let mut ips: Vec<IpAddr> = Vec::new();
     let mut max_ttl = 0u32;
     for r in records {
-        match r.data() {
-            RData::A(a) => ips.push(IpAddr::V4(a.0)),
-            RData::AAAA(a) => ips.push(normalize(IpAddr::V6(a.0))),
+        let ip = match r.data() {
+            RData::A(a) => IpAddr::V4(a.0),
+            RData::AAAA(a) => normalize(IpAddr::V6(a.0)),
             // CNAMEs and everything else carry no address to steer. The resolver returns the
             // whole chain, so the A/AAAA at the end of a CNAME is still picked up here.
             _ => continue,
+        };
+        // Nothing the kernel would forward. A blocking upstream answers `0.0.0.0`/`::` for every
+        // name it refuses, so each blocked name under a direct domain used to put the
+        // unspecified address into the direct set — along with the odd loopback answer from a
+        // misconfigured record. None of it can match a forwarded packet.
+        if crate::net::sim::is_martian(ip) {
+            continue;
         }
+        ips.push(ip);
         max_ttl = max_ttl.max(r.ttl());
     }
     if ips.is_empty() {
@@ -446,11 +504,43 @@ pub fn normalize(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Core steering: the first [`Route`] whose matcher accepts `fqdn` wins (suffix, keyword, or
-/// regex). Pure, so it's unit-tested and benchmarked directly.
+/// Core steering: which egress a name resolves to. Pure, so it's unit-tested and benchmarked
+/// directly.
+///
+/// The **most specific domain suffix wins**, whichever egress it belongs to; among equally long
+/// suffixes the earlier route wins, and `build_routes` puts direct first. Only when no suffix
+/// accepts the name are keywords and regexes consulted, first match winning.
+///
+/// It used to be first-match-wins over a table with every direct matcher ahead of every upstream
+/// one, which made an exception impossible to express: geosite-apple sends `icloud.com` direct,
+/// and an upstream rule for `mask.icloud.com` — iCloud Private Relay's ingress — could never
+/// beat it, so every Apple device's relay traffic left the uplink instead of the tunnel.
 pub fn match_route<'a>(routes: &'a [Route], fqdn: &str) -> Option<&'a EgressTarget> {
     let name = fqdn.to_ascii_lowercase();
-    routes.iter().find_map(|r| r.matcher.matches(&name).then_some(&r.target))
+    let mut best: Option<(usize, &Route)> = None; // (suffix length, route)
+    let mut first_other: Option<&Route> = None;
+    for r in routes {
+        match &r.matcher {
+            Matcher::Suffix(s) => {
+                if suffix_matches(&name, s) {
+                    // The name itself is the longest suffix there can be, and an earlier one
+                    // would already have returned: nothing later can beat it.
+                    if s.len() == name.len() {
+                        return Some(&r.target);
+                    }
+                    if best.is_none_or(|(len, _)| s.len() > len) {
+                        best = Some((s.len(), r));
+                    }
+                }
+            }
+            m => {
+                if first_other.is_none() && m.matches(&name) {
+                    first_other = Some(r);
+                }
+            }
+        }
+    }
+    best.map(|(_, r)| r).or(first_other).map(|r| &r.target)
 }
 
 /// Exact match, or a dot-boundary suffix match — `github.com` matches `github.com` and
@@ -498,8 +588,14 @@ fn build_resolver(upstreams: &[String]) -> Result<Res> {
     }
     let group = NameServerConfigGroup::from(servers);
     let config = ResolverConfig::from_parts(None, vec![], group);
-    let resolver = Resolver::builder_with_config(config, TokioConnectionProvider::default()).build();
-    Ok(resolver)
+    let mut builder = Resolver::builder_with_config(config, TokioConnectionProvider::default());
+    // hickory leaves EDNS0 off by default, which caps every UDP answer at 512 bytes. A DKIM key
+    // or an HTTPS record carrying ECH config does not fit: the upstream truncated it mid-record,
+    // hickory dropped the reply as malformed ("rdata length too large"), and the client got an
+    // error for a name that resolves perfectly well — every one of the gateway's malformed-reply
+    // warnings followed a large TXT lookup.
+    builder.options_mut().edns0 = true;
+    Ok(builder.build())
 }
 
 /// Extract the host from a `https://host[/path]` DoH URL.
@@ -620,13 +716,42 @@ mod tests {
     }
 
     #[test]
-    fn match_route_first_match_wins() {
+    fn an_equally_specific_suffix_tie_goes_direct() {
         // Handler builds direct entries first so a domain listed under both wins to direct.
         let r = routes(&[
             ("stream.example", EgressTarget::Direct),
             ("stream.example", EgressTarget::Upstream("us".into())),
         ]);
         assert_eq!(match_route(&r, "cdn.stream.example"), Some(&EgressTarget::Direct));
+    }
+
+    #[test]
+    fn a_more_specific_upstream_suffix_beats_a_broader_direct_one() {
+        // The exception that used to be inexpressible: direct `icloud.com` from geosite-apple,
+        // upstream `mask.icloud.com` for Private Relay. Direct is listed first, as built.
+        let r = routes(&[
+            ("icloud.com", EgressTarget::Direct),
+            ("mask.icloud.com", EgressTarget::Upstream("airvpn".into())),
+        ]);
+        let vpn = Some(&EgressTarget::Upstream("airvpn".into()));
+        assert_eq!(match_route(&r, "mask.icloud.com"), vpn);
+        assert_eq!(match_route(&r, "x.mask.icloud.com"), vpn);
+        assert_eq!(match_route(&r, "www.icloud.com"), Some(&EgressTarget::Direct));
+
+        // And the explanation agrees with the decision, naming the winner first.
+        let hits = explain_domain(&r, "mask.icloud.com");
+        assert_eq!(hits[0].pattern, "mask.icloud.com");
+        assert_eq!(hits[1].pattern, "icloud.com");
+    }
+
+    #[test]
+    fn a_suffix_beats_a_keyword_whichever_comes_first() {
+        let r = vec![
+            keyword_route("openai", EgressTarget::Direct),
+            Route { matcher: Matcher::Suffix("openai.com".into()), target: EgressTarget::Upstream("us".into()) },
+        ];
+        assert_eq!(match_route(&r, "api.openai.com"), Some(&EgressTarget::Upstream("us".into())));
+        assert_eq!(match_route(&r, "openai.dev"), Some(&EgressTarget::Direct), "keyword still catches the rest");
     }
 
     #[test]

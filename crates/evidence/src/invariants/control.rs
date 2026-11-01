@@ -989,6 +989,17 @@ pub fn effective_protection(
         return Err("conntrack mark saving is not installed, so pinned flows lose their egress"
             .into());
     }
+    // Both demanded only of a plan that asked for them: `pin_default_flows` is absent from
+    // pre-v4 plans and reads `false`, so older evidence keeps the verdict it was frozen with.
+    // The invalid-state drop arrived in the same build, so the same flag dates it.
+    if plan.pin_default_flows && !fw.ct_pin_default {
+        return Err("established default-egress flows are not pinned, so a steering change can \
+                    move one onto the uplink mid-flow"
+            .into());
+    }
+    if plan.pin_default_flows && plan.killswitch && !fw.invalid_drop {
+        return Err("invalid-state packets are not dropped, so they can leave un-NATed".into());
+    }
     // As a set: nftables returns set elements ascending, whatever order they were installed
     // in, so an ordered comparison here would call a correct firewall ineffective.
     let same_marks = |a: &[u32], b: &[u32]| {

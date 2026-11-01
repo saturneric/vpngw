@@ -76,15 +76,30 @@ impl RequestHandler for Zone {
         request: &Request,
         mut response_handle: R,
     ) -> ResponseInfo {
-        let name = request.request_info().unwrap().query.name().to_string();
+        let info = request.request_info().unwrap();
+        let name = info.query.name().to_string();
+        let qtype = info.query.query_type();
         let key = name.trim_end_matches('.').to_ascii_lowercase();
         let empty: Vec<Record> = Vec::new();
-        let answers = self.0.get(&key).unwrap_or(&empty);
+        // A name we hold answers with the records of the asked type (and any CNAME chain); a
+        // name we hold with nothing of that type is NODATA — NoError, no answers — and only a
+        // name we do not hold at all is NXDOMAIN. The distinction is what the gateway's error
+        // mapping has to preserve.
+        let known = self.0.get(&key);
+        let answers: Vec<Record> = known
+            .map(|rs| {
+                rs.iter()
+                    .filter(|r| r.record_type() == qtype || r.record_type() == RecordType::CNAME)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let answers = &answers;
 
         let mut header = Header::response_from_request(request.header());
         header.set_message_type(MessageType::Response);
         header.set_authoritative(true);
-        if answers.is_empty() {
+        if known.is_none() {
             header.set_response_code(ResponseCode::NXDomain);
         }
         let builder = MessageResponseBuilder::from_message_request(request);
@@ -465,6 +480,109 @@ async fn an_ipv4_mapped_aaaa_answer_is_steered_as_ipv4() {
     );
 }
 
+// --- negative answers and large answers ---------------------------------------
+
+/// Boot the gateway resolver against `upstream` and return its address and tracker.
+async fn gateway(upstream: SocketAddr) -> (SocketAddr, Arc<Tracker>) {
+    let port = free_port();
+    let cfg = resolver_cfg(upstream, port);
+    let tracker = Tracker::new();
+    spawn_with_sink(&cfg, tracker.clone(), Arc::new(RecSink(Arc::new(Recorder::default()))))
+        .await
+        .unwrap();
+    (SocketAddr::from((Ipv4Addr::LOCALHOST, port)), tracker)
+}
+
+/// Ask the gateway one question and return its reply, advertising EDNS0 so a large answer can
+/// come back over UDP.
+async fn ask(server: SocketAddr, qname: &str, qtype: RecordType) -> hickory_proto::op::Message {
+    use hickory_proto::op::{Edns, Message, OpCode, Query};
+    use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+
+    let mut msg = Message::new();
+    let mut edns = Edns::new();
+    edns.set_max_payload(4096);
+    msg.set_id(0x5151)
+        .set_message_type(MessageType::Query)
+        .set_op_code(OpCode::Query)
+        .set_recursion_desired(true)
+        .add_query(Query::query(Name::parse(qname, Some(&Name::root())).unwrap(), qtype))
+        .set_edns(edns);
+    let sock = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    sock.send_to(&msg.to_bytes().unwrap(), server).await.unwrap();
+    let mut buf = [0u8; 4096];
+    // Generous: an unreachable upstream fails only after hickory's own timeouts and retries.
+    let (n, _) = tokio::time::timeout(Duration::from_secs(30), sock.recv_from(&mut buf))
+        .await
+        .expect("gateway must answer")
+        .unwrap();
+    Message::from_bytes(&buf[..n]).unwrap()
+}
+
+#[tokio::test]
+async fn a_name_without_the_asked_type_is_nodata_not_nxdomain() {
+    // The case behind 45% NXDOMAIN on the production gateway: a v4-only name asked for AAAA.
+    // NXDOMAIN tells the client the *name* does not exist (RFC 8020), and it caches that.
+    let upstream = start_authority(vec![(
+        "v4only.test",
+        vec![record("v4only.test.", 300, RData::A(A(Ipv4Addr::new(192, 0, 2, 7))))],
+    )])
+    .await;
+    let (gw, tracker) = gateway(upstream).await;
+
+    let reply = ask(gw, "v4only.test", RecordType::AAAA).await;
+    assert_eq!(reply.response_code(), ResponseCode::NoError, "NODATA, not NXDOMAIN");
+    assert!(reply.answers().is_empty());
+
+    let reply = ask(gw, "missing.test", RecordType::A).await;
+    assert_eq!(reply.response_code(), ResponseCode::NXDomain, "a genuinely absent name still is");
+
+    // And the failure is in the device's log rather than missing from it.
+    let log = tracker.recent_queries(IpAddr::from(Ipv4Addr::LOCALHOST));
+    assert!(
+        log.iter().any(|q| q.name == "missing.test" && q.rcode.as_deref() == Some("Non-Existent Domain")),
+        "failed queries are recorded with their code: {:?}",
+        log.iter().map(|q| (&q.name, &q.rcode)).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_upstream_is_servfail_not_nxdomain() {
+    // Nothing listens here, so the lookup fails without any answer at all. That is "I do not
+    // know", which a client retries — not "this name does not exist", which it caches.
+    let dead = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+    let (gw, _) = gateway(dead).await;
+    let reply = ask(gw, "anything.test", RecordType::A).await;
+    assert_eq!(reply.response_code(), ResponseCode::ServFail);
+}
+
+#[tokio::test]
+async fn an_answer_larger_than_512_bytes_survives_the_upstream_hop() {
+    // A 2048-bit DKIM key is ~400 bytes of TXT. Without EDNS0 the upstream truncated it, the
+    // reply was dropped as malformed, and the client got an error for a perfectly good name.
+    use hickory_proto::rr::rdata::TXT;
+    let chunk = "k".repeat(250);
+    let txt = TXT::new(vec![chunk.clone(), chunk.clone(), chunk.clone()]);
+    let upstream = start_authority(vec![(
+        "sel._domainkey.big.test",
+        vec![record("sel._domainkey.big.test.", 300, RData::TXT(txt))],
+    )])
+    .await;
+    let (gw, _) = gateway(upstream).await;
+
+    let reply = ask(gw, "sel._domainkey.big.test", RecordType::TXT).await;
+    assert_eq!(reply.response_code(), ResponseCode::NoError);
+    let got: usize = reply
+        .answers()
+        .iter()
+        .filter_map(|r| match r.data() {
+            RData::TXT(t) => Some(t.txt_data().iter().map(|d| d.len()).sum::<usize>()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(got, 750, "the whole record arrived");
+}
+
 // --- the TTL policy, unit-tested directly -------------------------------------
 
 mod ttl {
@@ -503,5 +621,37 @@ mod ttl {
     #[test]
     fn nothing_to_steer_is_none_not_an_empty_write() {
         assert!(steer_plan(&[], Duration::from_secs(60)).is_none());
+    }
+
+    fn rec(rdata: RData) -> Record {
+        Record::from_rdata(Name::parse("blocked.test.", None).unwrap(), 300, rdata)
+    }
+
+    #[test]
+    fn a_blocking_upstreams_sinkhole_answer_is_never_steered() {
+        // AdGuard answers `0.0.0.0` and `::` for every name it blocks. Production put those into
+        // the direct set 180 times in one day, along with `127.0.0.1`: none of them can match a
+        // forwarded packet.
+        use hickory_proto::rr::rdata::AAAA;
+        use std::net::Ipv6Addr;
+        for rdata in [
+            RData::A(A(Ipv4Addr::UNSPECIFIED)),
+            RData::AAAA(AAAA(Ipv6Addr::UNSPECIFIED)),
+            RData::A(A(Ipv4Addr::LOCALHOST)),
+            RData::A(A(Ipv4Addr::new(169, 254, 169, 254))),
+            RData::A(A(Ipv4Addr::new(224, 0, 0, 1))),
+        ] {
+            assert!(
+                steer_plan(&[rec(rdata.clone())], Duration::from_secs(60)).is_none(),
+                "{rdata:?} must not be steered"
+            );
+        }
+        // A routable address beside a sinkhole still is.
+        let (ips, _) = steer_plan(
+            &[rec(RData::A(A(Ipv4Addr::UNSPECIFIED))), a(60)],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert_eq!(ips, vec![std::net::IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]);
     }
 }

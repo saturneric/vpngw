@@ -62,6 +62,7 @@ pub fn verify(run: &LoadedRun) -> VerificationReport {
     dataplane::egress_auth(run, &tl, &mut f);
     dataplane::no_failopen(run, &tl, &mut f);
     dataplane::uplink_direct_mark(run, &tl, &mut f);
+    dataplane::steer_justified(run, &mut f);
     dataplane::stale_mark(run, &tl, &mut f);
     dataplane::ct_pin(run, &tl, &mut f);
 

@@ -222,14 +222,180 @@ pub fn uplink_direct_mark(run: &LoadedRun, tl: &Timeline, f: &mut Findings) {
     }
 }
 
-/// Whether the resolver had published this address for direct egress before a given point.
-fn steered_direct(run: &LoadedRun, before: usize, dst: IpAddr) -> bool {
-    run.events[..before].iter().any(|env| match &env.event {
+/// Whether the resolver had published this address for direct egress, and it was still live,
+/// at a given point.
+///
+/// Live means within the `ttl_secs` that steer granted. Any steer ever made used to count, so an
+/// address the kernel had long since expired from the direct set — or one steered once, hours
+/// earlier, for a name nobody asks about any more — still justified a packet reaching the uplink.
+fn steered_direct(run: &LoadedRun, at: usize, dst: IpAddr) -> bool {
+    let now = run.events.get(at).map_or(u64::MAX, |e| e.monotonic_ns);
+    run.events[..at.min(run.events.len())].iter().any(|env| match &env.event {
         Event::DynamicSteerApplied(e) => {
-            matches!(e.target, EgressRef::Direct) && e.ips.contains(&dst)
+            matches!(e.target, EgressRef::Direct)
+                && e.ips.contains(&dst)
+                && env.monotonic_ns.saturating_add(e.ttl_secs.saturating_mul(1_000_000_000)) >= now
         }
         _ => false,
     })
+}
+
+/// Every steered address must be forwardable, and — where it can be decided — claimed by a rule.
+///
+/// Two halves, with different reach:
+///
+/// * **Forwardable**, for every steer in every bundle. An unspecified, loopback, link-local,
+///   multicast or broadcast address can never match a forwarded packet, so steering one is the
+///   resolver acting on something that is not policy: a blocking upstream's `0.0.0.0`, most
+///   often. The production gateway did it up to 2,233 times a day.
+/// * **Claimed**, for a steer that names its host (schema v4) in a bundle that recorded its
+///   configuration. The host must be accepted by a domain or keyword the operator wrote for that
+///   egress. This reads `config.yaml` itself — never the plan, never the daemon's table — so a
+///   resolver bug that steered a name nobody configured cannot vouch for itself. A host that
+///   only a regex or a `.srs` rule-set could claim is left ungraded: the configuration recorded
+///   is the unmerged one, and a verifier that guessed would be inventing a second opinion.
+pub fn steer_justified(run: &LoadedRun, f: &mut Findings) {
+    let claims = run.config_yaml.as_deref().and_then(ConfiguredClaims::parse);
+    for (at, env) in run.events.iter().enumerate() {
+        let Event::DynamicSteerApplied(e) = &env.event else { continue };
+        for ip in &e.ips {
+            f.checked(InvariantId::SteerJustified);
+            if !forwardable(*ip) {
+                f.violate(Violation {
+                    invariant: InvariantId::SteerJustified,
+                    seq: run.seq_of(at),
+                    seq_end: None,
+                    message: format!(
+                        "steered {ip} into {} for {}, but no packet can be forwarded to it",
+                        e.set,
+                        e.host.as_deref().unwrap_or("an unnamed answer"),
+                    ),
+                    chain: CausalChain::default(),
+                    flow: None,
+                    phase: None,
+                });
+            }
+        }
+        let (Some(host), Some(claims)) = (&e.host, &claims) else { continue };
+        match claims.claim(&e.target, host) {
+            Claim::Undecidable => {}
+            Claim::Yes => f.checked(InvariantId::SteerJustified),
+            Claim::No => {
+                f.checked(InvariantId::SteerJustified);
+                f.violate(Violation {
+                    invariant: InvariantId::SteerJustified,
+                    seq: run.seq_of(at),
+                    seq_end: None,
+                    message: format!(
+                        "steered {host} to {}, but no rule in the recorded configuration claims it",
+                        egress_name(&e.target)
+                    ),
+                    chain: CausalChain::default(),
+                    flow: None,
+                    phase: None,
+                });
+            }
+        }
+    }
+}
+
+/// The verifier's own copy of "can the kernel forward to this", over the evidence's types.
+fn forwardable(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast())
+        }
+        IpAddr::V6(v6) => {
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+fn egress_name(e: &EgressRef) -> &str {
+    match e {
+        EgressRef::Direct => "direct",
+        EgressRef::Upstream { name } => name,
+    }
+}
+
+enum Claim {
+    Yes,
+    No,
+    Undecidable,
+}
+
+/// The domain half of `routing.rules`, read from the recorded YAML.
+struct ConfiguredClaims {
+    rules: Vec<ConfiguredRule>,
+}
+
+struct ConfiguredRule {
+    to: String,
+    suffixes: Vec<String>,
+    keywords: Vec<String>,
+    /// Regexes or rule-sets: something this verifier will not evaluate.
+    opaque: bool,
+}
+
+impl ConfiguredClaims {
+    fn parse(yaml: &str) -> Option<ConfiguredClaims> {
+        let doc: serde_yaml::Value = serde_yaml::from_str(yaml).ok()?;
+        let strings = |v: &serde_yaml::Value| -> Vec<String> {
+            v.as_sequence()
+                .map(|s| {
+                    s.iter()
+                        .filter_map(|x| x.as_str())
+                        .map(|x| x.trim().trim_end_matches('.').to_ascii_lowercase())
+                        .filter(|x| !x.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let non_empty = |v: &serde_yaml::Value| v.as_sequence().is_some_and(|s| !s.is_empty());
+        let rules = doc.get("routing")?.get("rules")?.as_sequence()?;
+        Some(ConfiguredClaims {
+            rules: rules
+                .iter()
+                .filter_map(|r| {
+                    Some(ConfiguredRule {
+                        to: r.get("to")?.as_str()?.to_string(),
+                        suffixes: r.get("domains").map(strings).unwrap_or_default(),
+                        keywords: r.get("domain_keywords").map(strings).unwrap_or_default(),
+                        opaque: r.get("domain_regexes").is_some_and(non_empty)
+                            || r.get("rule_sets").is_some_and(non_empty),
+                    })
+                })
+                .collect(),
+        })
+    }
+
+    fn claim(&self, target: &EgressRef, host: &str) -> Claim {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let mine: Vec<&ConfiguredRule> =
+            self.rules.iter().filter(|r| r.to == egress_name(target)).collect();
+        let named = mine.iter().any(|r| {
+            r.suffixes.iter().any(|s| {
+                host == *s
+                    || (host.len() > s.len()
+                        && host.ends_with(s.as_str())
+                        && host.as_bytes()[host.len() - s.len() - 1] == b'.')
+            }) || r.keywords.iter().any(|k| host.contains(k.as_str()))
+        });
+        if named {
+            Claim::Yes
+        } else if mine.iter().any(|r| r.opaque) {
+            Claim::Undecidable
+        } else {
+            Claim::No
+        }
+    }
 }
 
 /// A mark the plan does not own must not buy passage anywhere.

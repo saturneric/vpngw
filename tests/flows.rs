@@ -148,6 +148,27 @@ fn established_upstream_flows_are_not_recaptured_by_a_direct_rule() {
     assert_eq!(p.verdict(&pinned), upstream("us"), "an established flow keeps its egress");
 }
 
+#[test]
+fn established_default_flows_are_not_recaptured_when_their_address_is_steered() {
+    // The case the test above never covered, because it pins with an *explicit* upstream mark.
+    // A flow that matched no set saves `ct mark 0`, which is not a trusted mark — so it used to
+    // be re-classified on every packet. Production steered ~6,700 addresses a day into `ddns`,
+    // 979 of them shared CDN edges, and any VPN connection already open to one of them moved
+    // onto the uplink mid-flow, still carrying the tunnel's NAT binding.
+    let cfg = example();
+    let mut p = plan(&cfg);
+    let dst = ip("104.18.32.47");
+    let open = Flow::new(&cfg.server.wg.interface, dst);
+    assert_eq!(p.verdict(&open), upstream("airvpn"), "before: an unsteered address");
+
+    p.steer_ip(&EgressTarget::Direct, dst);
+    let established = open.clone().established_default();
+    let d = p.decide(&established);
+    assert_eq!(p.verdict(&established), upstream("airvpn"), "the open connection stays put");
+    assert_eq!(d.reason, Reason::CtPinnedDefault);
+    assert_eq!(p.verdict(&open), Verdict::Direct, "while a new connection follows the steering");
+}
+
 // --- DNS interception --------------------------------------------------------
 
 #[test]

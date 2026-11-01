@@ -289,13 +289,21 @@ fn diff_firewall(plan: &PolicyPlan, seen: &KernelSnapshot, d: &mut Diff) {
     if !live.ct_save {
         stale.push(fw_stale(FirewallStale::CtSaveMissing));
     }
+    if live.ct_pin_default != fw.pin_default_flows {
+        stale.push(fw_stale(FirewallStale::DefaultFlowPinning));
+    }
+    if live.invalid_drop != fw.killswitch {
+        stale.push(fw_stale(FirewallStale::InvalidDrop));
+    }
     if live.killswitch_rule != fw.killswitch {
         stale.push(fw_stale(FirewallStale::KillswitchPresence { want: fw.killswitch }));
     }
     if live.masquerade != fw.masquerade {
         stale.push(fw_stale(FirewallStale::Masquerade));
     }
-    if !live.dns_redirect {
+    // An interception that NATs gateway-addressed queries still intercepts, but it is the old
+    // shape and the conntrack clashes it causes are why it changed; converge onto the new one.
+    if !live.dns_redirect || !live.dns_redirect_skips_local {
         stale.push(fw_stale(FirewallStale::DnsRedirect));
     }
 

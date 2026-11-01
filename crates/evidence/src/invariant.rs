@@ -73,6 +73,10 @@ invariants! {
     UplinkDirectMark => "INV-UPLINK-DIRECT-MARK", Safety;
     /// A mark the plan does not own must not buy uplink access.
     StaleMark => "INV-STALE-MARK", Safety;
+    /// Every address the resolver steered must be one a packet can be forwarded to, and — where
+    /// the answer names its host and the configuration can decide — claimed for that egress by a
+    /// rule the operator wrote. Without it the resolver's act of steering was its own warrant.
+    SteerJustified => "INV-STEER-JUSTIFIED", Safety;
     /// An established pinned flow must not silently change egress mid-flow.
     CtPin => "INV-CT-PIN", Safety;
     /// Before the client-facing interface can carry ingress, effective fail-closed protection

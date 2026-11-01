@@ -46,12 +46,20 @@ pub struct FirewallPresent {
     pub ct_restore_marks: Option<Vec<u32>>,
     /// Whether the `ct mark set meta mark` save rule is present.
     pub ct_save: bool,
-    /// Whether the kill-switch drop rule is present.
+    /// Whether the rule keeping established default-egress (`ct mark 0`) flows from being
+    /// re-classified is present.
+    pub ct_pin_default: bool,
+    /// Whether the kill-switch drop rule is present. Only the mark-gated drop counts: the
+    /// invalid-state drop shares the chain and must never be mistaken for it.
     pub killswitch_rule: bool,
+    /// Whether the `ct state invalid drop` rule is present in the kill-switch chain.
+    pub invalid_drop: bool,
     /// Interfaces the `postnat` chain masquerades out of.
     pub masquerade: Vec<String>,
     /// Whether both DNS redirect rules (udp + tcp) are present.
     pub dns_redirect: bool,
+    /// Whether both redirect rules leave queries addressed to the gateway itself un-NATed.
+    pub dns_redirect_skips_local: bool,
     /// Objects inside our table that the plan cannot account for. **Reported, never removed**:
     /// an operator may have added a counter for debugging, and reconciliation is not a licence
     /// to make the whole machine equal our snapshot.
@@ -205,6 +213,10 @@ pub enum FirewallStale {
     /// The conntrack-restore rule trusts a different set of marks than the plan owns.
     CtRestoreMarks,
     CtSaveMissing,
+    /// The rule keeping established default-egress flows pinned differs from the plan.
+    DefaultFlowPinning,
+    /// The kill-switch chain's `ct state invalid drop` differs from the plan.
+    InvalidDrop,
     KillswitchPresence {
         want: bool,
     },
@@ -236,6 +248,8 @@ impl fmt::Display for FirewallStale {
             }
             FirewallStale::CtRestoreMarks => write!(f, "conntrack-restore rule differs"),
             FirewallStale::CtSaveMissing => write!(f, "conntrack-save rule missing"),
+            FirewallStale::DefaultFlowPinning => write!(f, "default-flow pinning rule differs"),
+            FirewallStale::InvalidDrop => write!(f, "invalid-state drop rule differs"),
             FirewallStale::KillswitchPresence { .. } => {
                 write!(f, "kill-switch rule presence differs")
             }
@@ -397,6 +411,8 @@ impl StableIdentity for Drift {
                     FirewallStale::SteeringOrder => k.field("what", "steering-order"),
                     FirewallStale::CtRestoreMarks => k.field("what", "ct-restore-marks"),
                     FirewallStale::CtSaveMissing => k.field("what", "ct-save-missing"),
+                    FirewallStale::DefaultFlowPinning => k.field("what", "default-flow-pinning"),
+                    FirewallStale::InvalidDrop => k.field("what", "invalid-drop"),
                     FirewallStale::KillswitchPresence { want } => {
                         k.field("what", "killswitch-presence").field("want", want)
                     }

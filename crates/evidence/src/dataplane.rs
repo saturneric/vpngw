@@ -72,6 +72,8 @@ pub enum Disposition {
 pub enum SteerReason {
     /// Pinned to a mark this plan owns, restored from conntrack.
     CtPinned { mark: u32 },
+    /// Established on the default egress and kept there rather than re-classified (v4).
+    CtPinnedDefault,
     StaticSet { name: String },
     DynamicSet { name: String },
     /// No steering rule matched; the interface fallthrough decides.

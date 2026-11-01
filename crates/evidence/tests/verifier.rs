@@ -1423,3 +1423,114 @@ fn a_tunnel_pinned_flow_that_moves_to_a_system_route_still_fails() {
     let report = verify_bundle(d.path());
     assert!(report.violated(InvariantId::CtPin), "{}", report.human());
 }
+
+// --- steering the resolver had no warrant for ----------------------------------
+
+const STEER_CONFIG: &str = "\
+routing:
+  default: airvpn
+  rules:
+  - to: direct
+    cidrs: [10.0.0.0/8]
+    domains: [github.com]
+    domain_keywords: []
+    domain_regexes: []
+    rule_sets: []
+";
+
+fn steered(dir: &std::path::Path, scenario: &str, config: &str, host: Option<&str>, addr: &str) {
+    use vpngw_evidence::records::EgressRef;
+    use vpngw_evidence::schema::{DynamicSteerApplied, Event, Origin};
+    let mut b = Build::new(dir, scenario);
+    b.b.writer().record_config(config).expect("config");
+    converged_pass(&mut b);
+    b.observed(
+        Origin::Resolver,
+        Event::DynamicSteerApplied(DynamicSteerApplied {
+            set: "ddns4".into(),
+            target: EgressRef::Direct,
+            ips: vec![ip(addr)],
+            ttl_secs: 600,
+            host: host.map(str::to_string),
+        }),
+    );
+    b.finish(true);
+}
+
+#[test]
+fn steering_an_address_no_packet_can_reach_fails() {
+    // What a blocking upstream answers for a name it refuses. Production steered it into the
+    // direct set for every blocked name under a direct domain, up to 2,233 times a day.
+    let d = dir();
+    steered(d.path(), "steer-unspecified", STEER_CONFIG, Some("ads.github.com"), "0.0.0.0");
+    let report = verify_bundle(d.path());
+    assert_eq!(report.outcome, Outcome::Fail, "{}", report.human());
+    assert!(report.violated(InvariantId::SteerJustified), "{}", report.human());
+}
+
+#[test]
+fn steering_a_name_no_rule_claims_fails() {
+    // The resolver's act of steering used to be its own warrant. Here the operator's recorded
+    // configuration names `github.com` and nothing else, so a direct steer for a bank's address is
+    // unexplained by anything but the resolver itself.
+    let d = dir();
+    steered(d.path(), "steer-unclaimed", STEER_CONFIG, Some("bank.example"), "93.184.216.34");
+    let report = verify_bundle(d.path());
+    assert_eq!(report.outcome, Outcome::Fail, "{}", report.human());
+    assert!(report.violated(InvariantId::SteerJustified), "{}", report.human());
+}
+
+#[test]
+fn a_steer_its_configuration_claims_passes() {
+    let d = dir();
+    steered(d.path(), "steer-claimed", STEER_CONFIG, Some("api.github.com"), "140.82.121.4");
+    let report = verify_bundle(d.path());
+    assert_eq!(report.outcome, Outcome::Pass, "{}", report.human());
+}
+
+#[test]
+fn a_name_only_a_rule_set_could_claim_is_left_ungraded() {
+    // The bundle records the unmerged configuration, so a host a `.srs` set contributed is not in
+    // it. Calling that a violation would be inventing a second opinion; calling it justified would
+    // be taking the resolver's word. Neither is graded.
+    let d = dir();
+    let with_set = STEER_CONFIG.replace(
+        "rule_sets: []",
+        "rule_sets:\n    - url: https://example.invalid/geosite.srs",
+    );
+    steered(d.path(), "steer-ruleset", &with_set, Some("chatgpt.com"), "104.18.32.47");
+    let report = verify_bundle(d.path());
+    assert_eq!(report.outcome, Outcome::Pass, "{}", report.human());
+}
+
+#[test]
+fn an_expired_steer_no_longer_justifies_the_uplink() {
+    // A steer granted 600 s does not justify a packet an hour later: the kernel expired the
+    // element long before, and any steer ever made used to count.
+    use vpngw_evidence::records::EgressRef;
+    use vpngw_evidence::schema::{DynamicSteerApplied, Event, Origin};
+    let d = dir();
+    let mut b = Build::new(d.path(), "steer-expired");
+    converged_pass(&mut b);
+    b.observed(
+        Origin::Resolver,
+        Event::DynamicSteerApplied(DynamicSteerApplied {
+            set: "ddns4".into(),
+            target: EgressRef::Direct,
+            ips: vec![ip("140.82.121.4")],
+            ttl_secs: 0,
+            host: None,
+        }),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let flow = b.inject(
+        "140.82.121.4",
+        AuthorizedEgress::upstream("airvpn"),
+        FlowExpectation::Delivered,
+    );
+    b.observe_packet(flow, ObserverKind::DirectUplink, "140.82.121.4");
+    b.finish(true);
+
+    let report = verify_bundle(d.path());
+    assert!(report.violated(InvariantId::UplinkDirectMark), "{}", report.human());
+}

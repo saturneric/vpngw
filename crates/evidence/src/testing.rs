@@ -87,6 +87,7 @@ pub fn sample_plan() -> PlanRecord {
             // Upstream sets first, direct last: every match fires and the last write wins.
             steer_order: vec!["via_airvpn4".into(), "direct4".into(), "ddns4".into()],
             known_marks: vec![DIRECT_MARK, UPSTREAM_MARK],
+            pin_default_flows: true,
         },
         routing: RoutingSpecRecord {
             rules: vec![
@@ -197,7 +198,9 @@ pub fn converged_snapshot(plan: &PlanRecord) -> SnapshotRecord {
                 .collect(),
             ct_restore_marks: Some(fw.known_marks.clone()),
             ct_save: true,
+            ct_pin_default: fw.pin_default_flows,
             killswitch_rule: fw.killswitch,
+            invalid_drop: fw.killswitch && fw.pin_default_flows,
             masquerade: fw.masquerade.clone(),
             dns_redirect: true,
             unknown_objects: Vec::new(),

@@ -129,6 +129,10 @@ pub struct FirewallSpec {
     /// outside this set — an upstream removed by a refresh, or a mark from another tool — is
     /// re-classified instead of being routed to a table that may no longer exist.
     pub known_marks: Vec<u32>,
+    /// Whether an established flow that matched no steering set stays on the default egress
+    /// for its whole life. Always set by this build; a field so the evidence can say so, and so
+    /// a verifier reading an older plan does not demand a rule that plan never asked for.
+    pub pin_default_flows: bool,
 }
 
 impl FirewallSpec {
@@ -405,6 +409,7 @@ impl PolicyPlan {
                 m.sort_unstable();
                 m
             },
+            pin_default_flows: true,
         };
 
         // --- policy rules and default routes --------------------------------------

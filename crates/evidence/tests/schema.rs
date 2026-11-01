@@ -156,6 +156,7 @@ fn samples() -> Vec<Event> {
             target: EgressRef::Direct,
             ips: vec![ip("140.82.121.4")],
             ttl_secs: 600,
+            host: None,
         }),
         Event::FlowInjected(FlowInjected {
             flow_id: FlowId(1),

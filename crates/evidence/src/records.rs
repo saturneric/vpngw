@@ -248,6 +248,12 @@ pub struct FirewallSpecRecord {
     /// what stops a flow pinned to a since-removed upstream from being routed to a table that
     /// no longer exists.
     pub known_marks: Vec<u32>,
+    /// Whether the plan pins established flows that matched no steering set (schema v4).
+    ///
+    /// Absent before v4 and read as `false`, so a verifier never demands of an older plan a rule
+    /// that plan did not ask for. Omitted when false so v1–v3 encodings stay byte-identical.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pin_default_flows: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,7 +408,13 @@ pub struct FirewallPresentRecord {
     pub premark_steering: Vec<SteerRecord>,
     pub ct_restore_marks: Option<Vec<u32>>,
     pub ct_save: bool,
+    /// Default-egress flow pinning rule observed (schema v4; absent reads as `false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ct_pin_default: bool,
     pub killswitch_rule: bool,
+    /// `ct state invalid drop` observed in the kill-switch chain (schema v4; absent is `false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invalid_drop: bool,
     pub masquerade: Vec<String>,
     pub dns_redirect: bool,
     /// Objects inside our table the plan cannot account for. Reported, never removed.
@@ -751,7 +763,9 @@ impl ManagedStateProjection {
                     },
                 );
                 e.insert(fw_key("ct-save"), p.ct_save.to_string());
+                e.insert(fw_key("ct-pin-default"), p.ct_pin_default.to_string());
                 e.insert(fw_key("killswitch"), p.killswitch_rule.to_string());
+                e.insert(fw_key("invalid-drop"), p.invalid_drop.to_string());
                 e.insert(fw_key("masquerade"), join(&p.masquerade));
                 e.insert(fw_key("dns-redirect"), p.dns_redirect.to_string());
             }

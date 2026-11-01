@@ -158,6 +158,9 @@ pub struct LoadedRun {
     /// sharing one is either a replay or a forgery, and a verifier that counted the same write
     /// twice would let a duplicated `KernelWrite` stand in for one that never happened.
     pub mutation_at: BTreeMap<MutationId, usize>,
+    /// The recorded configuration, digest-checked, if the run recorded one. The authority a
+    /// steered answer is judged against: the operator's own words, not the daemon's derivation.
+    pub config_yaml: Option<String>,
 }
 
 impl LoadedRun {
@@ -207,6 +210,7 @@ impl LoadedRun {
             flow_at: BTreeMap::new(),
             fault_at: BTreeMap::new(),
             mutation_at: BTreeMap::new(),
+            config_yaml: None,
         };
         run.index_identities()?;
         run.check_references()?;
@@ -349,7 +353,8 @@ impl LoadedRun {
                     self.plans.insert(e.generation, record);
                 }
                 Event::ConfigLoaded(e) => {
-                    read_checked(layout, &e.path, &e.sha256)?;
+                    let bytes = read_checked(layout, &e.path, &e.sha256)?;
+                    self.config_yaml = String::from_utf8(bytes).ok();
                 }
                 Event::ScenarioRecorded(e) => {
                     read_checked(layout, &e.path, &e.sha256)?;

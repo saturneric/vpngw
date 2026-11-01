@@ -13,12 +13,13 @@
 //!
 //! * **Destinations** are matched by nftables `premark`, where *every* containing set fires and
 //!   the **last write wins**. That is how a direct carve-out beats an upstream one.
-//! * **Domains** are matched by walking an ordered list where the **first hit wins**, ordered
-//!   direct-then-upstreams and, within each, suffix-then-keyword-then-regex.
+//! * **Domains** are decided by the **most specific suffix**, whichever egress it belongs to;
+//!   equally specific suffixes fall to table order, which is direct-then-upstreams. Keywords and
+//!   regexes only apply when no suffix matches, and then the first hit wins.
 //!
 //! So entries carry `evaluation_order` and the `precedence` rule that applies to them, and the
-//! interface calls the column *Order*. An operator can then see why a later IP rule wins while an
-//! earlier domain route does.
+//! interface calls the column *Order*. An operator can then see why a later IP rule wins, and why
+//! a domain route further down the table can still beat a broader one above it.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -36,8 +37,9 @@ use crate::ruleset::provenance::{MatcherKind, Origin};
 pub enum Precedence {
     /// Packet layer: every containing set fires, the last write decides.
     LastWriteWins,
-    /// Domain layer: the first accepting route decides.
-    FirstMatchWins,
+    /// Domain layer: the longest matching suffix decides, whatever its egress (ties go
+    /// direct); keywords and regexes only when no suffix matches, first match winning.
+    MostSpecificWins,
 }
 
 /// One compiled matcher.
@@ -143,7 +145,7 @@ fn entries(eff: &EffectiveRules) -> Vec<RuleEntry> {
                     upstream: upstream.clone(),
                     origin: eff.provenance.origins(i, kind, v),
                     evaluation_order: route_order(&eff.routes, v, &rule.to).unwrap_or(usize::MAX),
-                    precedence: Precedence::FirstMatchWins,
+                    precedence: Precedence::MostSpecificWins,
                     dynamic: false,
                 });
             }
@@ -322,7 +324,7 @@ pub fn lookup(
         DomainAnswer {
             domain: d.to_string(),
             egress,
-            precedence: Precedence::FirstMatchWins,
+            precedence: Precedence::MostSpecificWins,
             matches,
         }
     });

@@ -134,6 +134,12 @@ const READ_ENDPOINTS: &[&str] = &[
     "/api/plan",
     // With a destination: the bare form is a 400 by design, and this list asserts success.
     "/api/rules/lookup?dst=example.com",
+    // Addresses, one per `Reason` shape: a static carve-out, a default-egress address, and both
+    // halves at once. A set-matched address used to answer 500, because `Reason` was an
+    // internally tagged enum that serde cannot encode once a variant carries a value.
+    "/api/rules/lookup?ip=10.1.2.3",
+    "/api/rules/lookup?ip=93.184.216.34",
+    "/api/rules/lookup?domain=example.com&ip=192.168.1.1",
     "/api/config",
 ];
 

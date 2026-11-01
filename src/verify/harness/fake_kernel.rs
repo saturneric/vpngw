@@ -945,9 +945,12 @@ pub fn converged_snapshot(plan: &PolicyPlan) -> KernelSnapshot {
                 .collect(),
             ct_restore_marks: Some(fw.known_marks.clone()),
             ct_save: true,
+            ct_pin_default: fw.pin_default_flows,
             killswitch_rule: fw.killswitch,
+            invalid_drop: fw.killswitch,
             masquerade: fw.masquerade.clone(),
             dns_redirect: true,
+            dns_redirect_skips_local: true,
             unknown_objects: Vec::new(),
         })),
         routing: RoutingState {

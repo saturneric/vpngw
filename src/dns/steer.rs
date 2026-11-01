@@ -67,21 +67,39 @@ impl SteerRegistry {
         SteerRegistry::default()
     }
 
-    /// Record that `host` resolved to `ips` for `target`, good for `ttl`.
+    /// Record that `host` resolved to `ips` for `target`, good for `ttl`, and return the
+    /// addresses whose kernel element must be (re)written.
     ///
-    /// Re-resolving the same name refreshes its own lease and nothing else, which mirrors what
-    /// the kernel does with a set element's timeout.
-    pub fn record(&self, host: &str, target: &EgressTarget, ips: &[IpAddr], ttl: Duration) {
-        let deadline = Instant::now() + ttl;
+    /// Re-resolving the same name refreshes its own lease and nothing else.
+    ///
+    /// An address is returned when no lease for it on this egress has at least half of `ttl`
+    /// left — that is, when the kernel element is missing or would lapse before the next
+    /// refresh is due. Everything else is already in the set with plenty of life, and writing it
+    /// again costs an `nft` process for nothing: one hot name (re-resolved every few seconds,
+    /// for an address the static rules already cover) was forking two of them a second.
+    pub fn record(&self, host: &str, target: &EgressTarget, ips: &[IpAddr], ttl: Duration) -> Vec<IpAddr> {
+        let now = Instant::now();
+        let deadline = now + ttl;
         self.revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut leases = self.leases.lock().expect("steer registry");
         if leases.len() >= MAX_LEASES {
-            let now = Instant::now();
             leases.retain(|_, expires| *expires > now);
         }
         if leases.len() >= MAX_LEASES {
-            return; // genuinely full of live leases; the kernel set is still authoritative
+            // Genuinely full of live leases. Untracked, so nothing can vouch for the kernel
+            // element: write all of them rather than risk letting one lapse.
+            return ips.to_vec();
         }
+        let fresh_until = now + ttl / 2;
+        let stale: Vec<IpAddr> = ips
+            .iter()
+            .filter(|ip| {
+                !leases
+                    .iter()
+                    .any(|(k, e)| k.ip == **ip && k.target == *target && *e >= fresh_until)
+            })
+            .copied()
+            .collect();
         for ip in ips {
             let key = Key { host: host.to_ascii_lowercase(), target: target.clone(), ip: *ip };
             // Never shorten: two names with different TTLs both justify the address, and the
@@ -95,6 +113,18 @@ impl SteerRegistry {
                 })
                 .or_insert(deadline);
         }
+        stale
+    }
+
+    /// Withdraw the leases on `ips` for `target`, because the kernel write that should have
+    /// backed them failed.
+    ///
+    /// Without this a failed write would leave leases claiming the addresses are present, and
+    /// [`SteerRegistry::record`] would skip rewriting them until half their life had passed —
+    /// an hour with the default steer TTL, for an address that was never in the set at all.
+    pub fn forget(&self, target: &EgressTarget, ips: &[IpAddr]) {
+        let mut leases = self.leases.lock().expect("steer registry");
+        leases.retain(|k, _| !(k.target == *target && ips.contains(&k.ip)));
     }
 
     /// Live membership per egress, expired leases swept on the way past.
@@ -208,6 +238,52 @@ mod tests {
         let m = r.membership();
         assert_eq!(m[0].ips, vec![shared]);
         assert!(m[0].ttl > Duration::from_secs(500));
+    }
+
+    #[test]
+    fn only_addresses_short_of_half_their_life_need_a_write() {
+        let r = SteerRegistry::new();
+        let ttl = Duration::from_secs(7200);
+        let (a, b) = (ip("10.0.0.1"), ip("10.0.0.2"));
+        assert_eq!(r.record("x.example", &direct(), &[a], ttl), vec![a], "new: written");
+        assert!(r.record("x.example", &direct(), &[a], ttl).is_empty(), "fresh: skipped");
+        assert_eq!(
+            r.record("x.example", &direct(), &[a, b], ttl),
+            vec![b],
+            "only the address the set does not hold yet"
+        );
+        assert!(
+            r.record("y.example", &direct(), &[a], ttl).is_empty(),
+            "another name's live lease already keeps the element alive"
+        );
+        assert_eq!(
+            r.record("x.example", &EgressTarget::Upstream("vpn".into()), &[a], ttl),
+            vec![a],
+            "a lease on one egress says nothing about another egress's set"
+        );
+    }
+
+    #[test]
+    fn a_lease_past_half_its_life_is_rewritten() {
+        let r = SteerRegistry::new();
+        let a = ip("10.0.0.1");
+        r.record("x.example", &direct(), &[a], Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(
+            r.record("x.example", &direct(), &[a], Duration::from_millis(40)),
+            vec![a],
+            "a refresh must reach the kernel before the element lapses"
+        );
+    }
+
+    #[test]
+    fn a_failed_write_is_forgotten_so_the_next_answer_retries() {
+        let r = SteerRegistry::new();
+        let a = ip("10.0.0.1");
+        let ttl = Duration::from_secs(7200);
+        r.record("x.example", &direct(), &[a], ttl);
+        r.forget(&direct(), &[a]);
+        assert_eq!(r.record("x.example", &direct(), &[a], ttl), vec![a]);
     }
 
     #[test]

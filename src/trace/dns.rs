@@ -30,6 +30,10 @@ pub struct QueryRecord {
     pub qtype: String,
     /// Answer IPs (A/AAAA), if any.
     pub answers: Vec<IpAddr>,
+    /// The response code, for a query that did not resolve (`NXDOMAIN`, `SERVFAIL`). Absent for
+    /// one that did, including an empty-but-successful (NODATA) answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rcode: Option<String>,
 }
 
 struct CacheEntry {
@@ -54,6 +58,27 @@ impl Tracker {
         })
     }
 
+    /// Record a query that did not resolve, with the response code the client was given.
+    ///
+    /// Only successes used to be recorded, so the per-device log silently omitted every failure
+    /// — on the production gateway that was 45% of all queries, invisible in the one view an
+    /// operator would open to ask why a name does not work.
+    pub fn record_failure(&self, device_ip: IpAddr, name: &str, qtype: &str, rcode: &str) {
+        let rec = QueryRecord {
+            ts: now_secs(),
+            name: name.to_string(),
+            qtype: qtype.to_string(),
+            answers: Vec::new(),
+            rcode: Some(rcode.to_string()),
+        };
+        let mut log = self.dns_log.lock().unwrap();
+        let ring = log.entry(device_ip).or_default();
+        if ring.len() == MAX_QUERIES_PER_DEVICE {
+            ring.pop_front();
+        }
+        ring.push_back(rec);
+    }
+
     /// Record a resolved query: append it to the device's ring and map each answer IP
     /// back to the queried name so flows to those IPs can be labelled.
     pub fn record_query(
@@ -69,6 +94,7 @@ impl Tracker {
             name: name.to_string(),
             qtype: qtype.to_string(),
             answers: answers.to_vec(),
+            rcode: None,
         };
         {
             let mut log = self.dns_log.lock().unwrap();

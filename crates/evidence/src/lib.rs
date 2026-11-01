@@ -74,11 +74,16 @@ pub mod writer;
 /// v2 reader meeting `{"observer":"direct_system",...}` fails to parse an enum tag it does not
 /// know, so without the bump a legitimate newer bundle would be indistinguishable from a
 /// corrupt one. A version is what makes "I cannot read this" different from "this is broken".
-pub const SCHEMA_VERSION: u32 = 3;
+///
+/// v4 added the default-flow pinning and invalid-drop facts to the firewall records (plan and
+/// observation), and the steering host to `DynamicSteerApplied`. All are optional and omitted
+/// when absent, so v1–v3 bundles parse unchanged and keep their verdicts — but a v3 reader,
+/// which denies unknown fields, would reject a v4 record as malformed rather than as newer.
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Versions this build can read.
 ///
 /// v1 stays readable: every committed v1 bundle must keep drawing the verdict it was frozen
 /// with. A bundle is a file, and a file does not get to stop being evidence because the
 /// producer moved on.
-pub const SUPPORTED_SCHEMAS: &[u32] = &[1, 2, 3];
+pub const SUPPORTED_SCHEMAS: &[u32] = &[1, 2, 3, 4];

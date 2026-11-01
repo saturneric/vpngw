@@ -333,6 +333,8 @@ pub(crate) fn steer(
             target: convert::egress(target),
             ips: vec![addr],
             ttl_secs: STEER_TTL_SECS,
+            // The harness learns an address directly; no name was resolved to justify it.
+            host: None,
         }),
     )?;
     Ok(())
@@ -709,6 +711,7 @@ pub(crate) fn inject_batch(
             iif: plan.firewall.wg.clone(),
             daddr: b.dst,
             ct_mark: 0,
+            established: false,
             l4: Some((sim_proto(b.proto), b.dport)),
         });
         let predicted = match decision.egress.as_ref() {

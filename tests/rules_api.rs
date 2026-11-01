@@ -144,7 +144,7 @@ fn each_matcher_carries_the_precedence_its_layer_actually_uses() {
     for e in &page.rules {
         let want = match e.kind {
             vpngw::ruleset::provenance::MatcherKind::Cidr => Precedence::LastWriteWins,
-            _ => Precedence::FirstMatchWins,
+            _ => Precedence::MostSpecificWins,
         };
         assert_eq!(e.precedence, want, "{:?} {}", e.kind, e.r#match);
     }
@@ -266,6 +266,11 @@ fn a_lookup_accounts_for_what_the_resolver_has_already_steered() {
         std::time::Duration::from_secs(600),
     );
     let after = rules::lookup(&eff, None, Some(ip("198.51.100.7")), &steer);
+    // Serialized as the API serves it: the reason for a steered address carries the set's name,
+    // and that variant is the one serde could not encode under an internal tag.
+    let json = serde_json::to_value(&after).expect("a steered lookup must serialize");
+    assert_eq!(json["ip"]["reason"]["reason"], "dynamic_set");
+    assert_eq!(json["ip"]["reason"]["detail"], "ddns4");
     assert_eq!(
         after.ip.expect("ip").egress,
         "direct",

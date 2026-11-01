@@ -471,6 +471,16 @@ pub struct DynamicSteerApplied {
     pub target: EgressRef,
     pub ips: Vec<IpAddr>,
     pub ttl_secs: u64,
+    /// The queried name whose answer this was (schema v4).
+    ///
+    /// Without it the only thing vouching for a steered address was the resolver's own act of
+    /// steering it: a verifier could see *that* an address was put in the direct set, never
+    /// *why*, so a resolver steering the wrong name — or a blocking upstream's `0.0.0.0` — was
+    /// indistinguishable from policy. With the name, the bundle's own configuration can be asked
+    /// whether any rule claims it. Absent for steers no name caused (a test harness learning an
+    /// address directly), and omitted when absent so earlier encodings are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

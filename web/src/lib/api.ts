@@ -99,7 +99,7 @@ export type MatcherKind = "domain" | "keyword" | "regex" | "cidr";
  *  There is no single rule priority in the daemon: destinations are matched by every containing
  *  nftables set with the *last* write winning, while domains are matched by the *first* accepting
  *  route. Reporting one invented number would misdescribe both. */
-export type Precedence = "last-write-wins" | "first-match-wins";
+export type Precedence = "last-write-wins" | "most-specific-wins";
 
 export type RuleOrigin =
   | { source: "config" }

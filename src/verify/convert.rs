@@ -97,6 +97,7 @@ pub fn plan(p: &PolicyPlan) -> PlanRecord {
                 .collect(),
             steer_order: p.firewall.steer_order.clone(),
             known_marks: p.firewall.known_marks.clone(),
+            pin_default_flows: p.firewall.pin_default_flows,
         },
         routing: RoutingSpecRecord {
             rules: p.routing.rules.iter().map(|r| r.record()).collect(),
@@ -177,7 +178,9 @@ pub fn snapshot(s: &KernelSnapshot, taken_monotonic_ns: u64) -> SnapshotRecord {
                         .collect(),
                     ct_restore_marks: p.ct_restore_marks.clone(),
                     ct_save: p.ct_save,
+                    ct_pin_default: p.ct_pin_default,
                     killswitch_rule: p.killswitch_rule,
+                    invalid_drop: p.invalid_drop,
                     masquerade: p.masquerade.clone(),
                     dns_redirect: p.dns_redirect,
                     unknown_objects: p.unknown_objects.clone(),
@@ -329,6 +332,7 @@ pub fn flow_decision(d: &crate::net::sim::Decision) -> FlowDecisionRecord {
     FlowDecisionRecord {
         reason: match &d.reason {
             R::CtPinned(m) => SteerReason::CtPinned { mark: *m },
+            R::CtPinnedDefault => SteerReason::CtPinnedDefault,
             R::StaticSet(n) => SteerReason::StaticSet { name: n.clone() },
             R::DynamicSet(n) => SteerReason::DynamicSet { name: n.clone() },
             R::Unmatched => SteerReason::Unmatched,

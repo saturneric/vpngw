@@ -298,6 +298,7 @@ fn every_fatal_invariant_has_a_negative_case() {
         (InvariantId::EgressAuth, "fixture real-leak-killswitch-bypass"),
         (InvariantId::NoFailopen, "fixture real-leak-killswitch-bypass"),
         (InvariantId::UplinkDirectMark, "fixture real-leak-killswitch-bypass"),
+        (InvariantId::SteerJustified, "verifier::steering_an_address_no_packet_can_reach_fails"),
         (InvariantId::StaleMark, "verifier::a_stale_mark_that_buys_passage_fails"),
         (InvariantId::CtPin, "verifier::a_pinned_flow_that_silently_changes_egress_fails"),
         (InvariantId::FirewallFirst, "sensitivity::the firewall-first cases"),

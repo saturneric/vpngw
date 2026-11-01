@@ -34,8 +34,8 @@ function EgressBadge({ to }: { to: string }) {
 const PRECEDENCE_HELP: Record<Precedence, string> = {
   "last-write-wins":
     "Packet layer: every set containing the address fires, and the last one to write the mark decides. This is how a direct carve-out beats an upstream one.",
-  "first-match-wins":
-    "Domain layer: the first route that accepts the name decides. Ordered direct first, then each upstream; within each, suffix then keyword then regex.",
+  "most-specific-wins":
+    "Domain layer: the longest matching domain suffix decides, whichever egress it belongs to, so mask.icloud.com can override icloud.com. Equally specific suffixes go direct first. Keywords and regexes apply only when no suffix matches, first match winning.",
 };
 
 /** The order column, labelled honestly.
@@ -129,7 +129,7 @@ function LookupPanel() {
                 </Text>
                 <EgressBadge to={data.domain.egress} />
                 <Text size="xs" c="dimmed">
-                  first match wins
+                  most specific suffix wins
                 </Text>
               </Group>
               {data.domain.matches.length === 0 ? (

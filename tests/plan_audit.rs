@@ -116,9 +116,12 @@ fn rendered_output_round_trips_to_the_desired_state() {
             "{name}: the restore rule must trust exactly the plan's known marks"
         );
         assert!(seen.ct_save, "{name}: ct-mark save rule");
+        assert_eq!(seen.ct_pin_default, fw.pin_default_flows, "{name}: default-flow pinning");
         assert_eq!(seen.killswitch_rule, fw.killswitch, "{name}: kill-switch rule");
+        assert_eq!(seen.invalid_drop, fw.killswitch, "{name}: invalid-state drop");
         assert_eq!(seen.masquerade, fw.masquerade, "{name}: masquerade interfaces");
         assert!(seen.dns_redirect, "{name}: DNS redirect rules");
+        assert!(seen.dns_redirect_skips_local, "{name}: gateway-addressed DNS is not NATed");
     }
 }
 
@@ -170,6 +173,8 @@ fn a_table_missing_its_protection_does_not_satisfy_the_gate() {
         })),
         ("the chain, with no drop rule in it", damaged(|p| p.killswitch_rule = false)),
         ("no conntrack mark saving", damaged(|p| p.ct_save = false)),
+        ("default-egress flows left unpinned", damaged(|p| p.ct_pin_default = false)),
+        ("invalid-state packets let through", damaged(|p| p.invalid_drop = false)),
         ("no conntrack restore rule", damaged(|p| p.ct_restore_marks = None)),
         (
             "marks from some other policy",
@@ -383,4 +388,71 @@ fn half_the_dns_interception_is_not_the_dns_interception() {
             );
         }
     }
+}
+
+/// The invalid-state drop shares the kill-switch chain, and must never be read as the kill-switch.
+///
+/// The observer used to count *any* `drop` in that chain as the kill-switch armed. With a second
+/// drop rule in there, a chain that had lost its mark-gated rule would have read as protected —
+/// and the gate in front of `wg0` would have let a client interface come up behind it.
+#[test]
+fn the_invalid_drop_alone_does_not_read_as_an_armed_kill_switch() {
+    use nftables::schema::{NfCmd, NfListObject, NfObject};
+    use nftables::stmt::Statement;
+    use std::borrow::Cow;
+
+    let fw = plan_for(&example()).firewall;
+    assert!(fw.killswitch);
+    let nft = ruleset_objects(&fw);
+    // Remove the mark-gated drop, keep the invalid-state one.
+    let kept: Vec<NfObject> = nft
+        .objects
+        .iter()
+        .filter(|o| {
+            !matches!(o, NfObject::CmdObject(NfCmd::Add(NfListObject::Rule(r)))
+                if r.chain == "killswitch"
+                    && r.expr.iter().any(|e| matches!(e, Statement::Match(m)
+                        if matches!(&m.left, nftables::expr::Expression::Named(
+                            nftables::expr::NamedExpression::Meta(meta))
+                            if meta.key == nftables::expr::MetaKey::Mark))))
+        })
+        .cloned()
+        .collect();
+    assert!(kept.len() < nft.objects.len(), "precondition: the kill-switch rule was removed");
+    let state = classify(&nftables::schema::Nftables { objects: Cow::Owned(kept) });
+    let seen = state.present().expect("table present");
+
+    assert!(seen.invalid_drop, "the invalid-state drop is still there");
+    assert!(!seen.killswitch_rule, "and it is not mistaken for the kill-switch");
+    assert!(
+        vpngw::net::firewall::effective_protection(&state, &fw).is_err(),
+        "so the gate refuses a chain that drops only invalid packets"
+    );
+}
+
+/// The observer against what a real nft hands back, not against what we rendered.
+///
+/// Every other test here classifies our own objects, which only proves the observer agrees with
+/// the renderer. The fixture is `nft -j list table inet vpngw` from nftables 1.0.9 after loading
+/// `--dump-nft` for `tests/fixtures/e3-lab.yaml`, so it carries the kernel's own spellings:
+/// `ct state` as a bare string, the conntrack mark as a number, `fib` with its operator, and no
+/// `meta l4proto` anchor on the DNS redirects. A recogniser that only matched our rendering would
+/// leave the rules it cannot read in `unknown_objects` on a real gateway, and the facts below
+/// would read false — permanent drift, and a gate that never lets `wg0` up.
+#[test]
+fn the_observer_reads_a_real_nft_listing_of_the_new_rules() {
+    let raw = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/nft/e3-lab-listed-nft-1.0.9.json"
+    ))
+    .expect("fixture");
+    let listed: nftables::schema::Nftables = serde_json::from_str(&raw).expect("parses");
+    let state = classify(&listed);
+    let seen = state.present().expect("table present");
+
+    assert!(seen.unknown_objects.is_empty(), "unreadable objects: {:#?}", seen.unknown_objects);
+    assert!(seen.ct_pin_default, "default-flow pinning read back");
+    assert!(seen.invalid_drop, "invalid-state drop read back");
+    assert!(seen.killswitch_rule, "the mark-gated kill-switch read back on its own");
+    assert!(seen.dns_redirect && seen.dns_redirect_skips_local, "both redirects, both exempting local");
 }

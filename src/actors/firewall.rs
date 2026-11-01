@@ -7,7 +7,6 @@
 //! of nftables constructs this daemon understands is explicit and closed: adding one to the
 //! renderer without teaching the mapper about it breaks the build's tests, not production.
 
-use std::collections::BTreeSet;
 
 use anyhow::Result;
 use nftables::expr::{Expression, NamedExpression, Payload};
@@ -44,7 +43,8 @@ pub fn classify(rs: &Nftables<'_>) -> FirewallState {
     let mut saw_table = false;
     // The DNS interception is one policy realised as two kernel rules, so it is accumulated
     // here and collapsed into the flag only once the whole ruleset has been read.
-    let mut dns_protos: BTreeSet<String> = BTreeSet::new();
+    // Transport → whether that redirect rule leaves gateway-addressed queries alone.
+    let mut dns_protos: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
 
     for obj in rs.objects.iter() {
         // The kernel reports state as list objects; a rendered ruleset wraps them in commands.
@@ -105,7 +105,9 @@ pub fn classify(rs: &Nftables<'_>) -> FirewallState {
     // silently stops being the policy, with the controller reporting converged. Same shape as
     // a half-removed v4/v6 `ip rule` pair, which is the other place one logical object is two
     // kernel objects.
-    present.dns_redirect = ["udp", "tcp"].iter().all(|p| dns_protos.contains(*p));
+    present.dns_redirect = ["udp", "tcp"].iter().all(|p| dns_protos.contains_key(*p));
+    present.dns_redirect_skips_local =
+        ["udp", "tcp"].iter().all(|p| dns_protos.get(*p).copied().unwrap_or(false));
 
     // Sorted, because this list is *identity*, not just text: the drift a foreign object
     // produces is keyed on the joined names, and a set of objects reported in two orders would
@@ -139,12 +141,14 @@ fn classify_rule(
     chain: &str,
     exprs: &[Statement<'_>],
     out: &mut FirewallPresent,
-    dns_protos: &mut BTreeSet<String>,
+    dns_protos: &mut std::collections::BTreeMap<String, bool>,
 ) {
     match chain {
         "premark" => {
             if let Some(marks) = ct_restore_marks(exprs) {
                 out.ct_restore_marks = Some(marks);
+            } else if is_ct_pin_default(exprs) {
+                out.ct_pin_default = true;
             } else if let Some((set, mark)) = steering(exprs) {
                 out.premark_steering.push((set, mark));
             } else if is_ct_save(exprs) {
@@ -159,12 +163,19 @@ fn classify_rule(
         },
         "dnsnat" => match dns_redirect_proto(exprs) {
             Some(proto) => {
-                dns_protos.insert(proto);
+                dns_protos.insert(proto, skips_local_daddr(exprs));
             }
             None => out.unknown_objects.push(format!("dnsnat rule {exprs:?}")),
         },
         "killswitch" => {
-            if exprs.iter().any(|e| matches!(e, Statement::Drop(_))) {
+            let drops = exprs.iter().any(|e| matches!(e, Statement::Drop(_)));
+            // Two drops share this chain, and only the mark-gated one is the kill-switch. Any
+            // `drop` used to count, so a chain holding just the invalid-state rule would have
+            // read as armed — exactly the "chain present, protects nothing" state the gate in
+            // front of `wg0` exists to refuse.
+            if drops && ct_value(exprs, "state") == Some("invalid") {
+                out.invalid_drop = true;
+            } else if drops && matches_meta_mark(exprs) {
                 out.killswitch_rule = true;
             } else {
                 out.unknown_objects.push(format!("killswitch rule {exprs:?}"));
@@ -254,6 +265,57 @@ fn steering(exprs: &[Statement<'_>]) -> Option<(String, u32)> {
         }
     }
     Some((set?, mark?))
+}
+
+/// `iifname X ct direction original ct state established ct mark 0 return`.
+fn is_ct_pin_default(exprs: &[Statement<'_>]) -> bool {
+    exprs.iter().any(|e| matches!(e, Statement::Return(_)))
+        && ct_value(exprs, "state") == Some("established")
+        && exprs.iter().any(|e| {
+            matches!(e, Statement::Match(m)
+                if matches!(&m.left, Expression::Named(NamedExpression::CT(ct)) if ct.key == "mark")
+                    && matches!(&m.right, Expression::Number(0)))
+        })
+}
+
+/// The string a `ct <key>` match compares against, e.g. `ct state invalid` → `invalid`.
+///
+/// nft lists a single flag either as a plain string or as a one-element array depending on
+/// version and operator, so both are read.
+fn ct_value<'a>(exprs: &'a [Statement<'_>], key: &str) -> Option<&'a str> {
+    exprs.iter().find_map(|e| match e {
+        Statement::Match(m) => match (&m.left, &m.right) {
+            (Expression::Named(NamedExpression::CT(ct)), right) if ct.key == key => match right {
+                Expression::String(s) => Some(s.as_ref()),
+                Expression::List(items) if items.len() == 1 => match &items[0] {
+                    Expression::String(s) => Some(s.as_ref()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// Whether a rule compares `meta mark` against a number — the kill-switch's direct-mark gate.
+fn matches_meta_mark(exprs: &[Statement<'_>]) -> bool {
+    exprs.iter().any(|e| {
+        matches!(e, Statement::Match(m)
+            if matches!(&m.left, Expression::Named(NamedExpression::Meta(meta)) if meta.key == nftables::expr::MetaKey::Mark)
+                && matches!(&m.right, Expression::Number(_)))
+    })
+}
+
+/// `fib daddr type != local` — a redirect rule that leaves gateway-addressed queries alone.
+fn skips_local_daddr(exprs: &[Statement<'_>]) -> bool {
+    exprs.iter().any(|e| {
+        matches!(e, Statement::Match(m)
+            if matches!(&m.left, Expression::Named(NamedExpression::Fib(_)))
+                && matches!(&m.right, Expression::String(s) if s == "local")
+                && m.op == nftables::stmt::Operator::NEQ)
+    })
 }
 
 /// `iifname X ct mark set meta mark`.

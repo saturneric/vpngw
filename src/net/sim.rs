@@ -50,10 +50,17 @@ pub enum Disposition {
 
 /// Why the classification stage settled on the mark it did.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(tag = "reason", rename_all = "snake_case")]
+// Adjacently tagged, not internally: `tag = "reason"` alone cannot represent a newtype
+// variant holding a string or a number, so serializing `StaticSet("direct4")` failed outright
+// — and `/api/rules/lookup?ip=` answered 500 for every address that matched any set, which is
+// to say every address anyone would want to ask about.
+#[serde(tag = "reason", content = "detail", rename_all = "snake_case")]
 pub enum Reason {
     /// An established flow whose mark the plan recognises: restored, not re-classified.
     CtPinned(u32),
+    /// An established flow that matched no steering set: kept on the default egress rather
+    /// than re-classified, so a later steering change cannot move it mid-flow.
+    CtPinnedDefault,
     /// Matched a static CIDR set (named).
     StaticSet(String),
     /// Matched a resolver-populated set (named).
@@ -163,8 +170,11 @@ pub struct Flow {
     /// Incoming interface. Only client traffic is steered or kill-switched.
     pub iif: String,
     pub daddr: IpAddr,
-    /// The connection's persisted `ct mark`. `0` is a brand-new flow.
+    /// The connection's persisted `ct mark`. `0` is a brand-new flow, or — when `established`
+    /// — one that was classified onto the default egress.
     pub ct_mark: u32,
+    /// Whether conntrack has seen the reply direction (`ct state established`).
+    pub established: bool,
     /// Transport and destination port, when known.
     pub l4: Option<(Proto, u16)>,
 }
@@ -172,12 +182,20 @@ pub struct Flow {
 impl Flow {
     /// A new (unpinned) flow from the client interface to `daddr`.
     pub fn new(iif: impl Into<String>, daddr: IpAddr) -> Flow {
-        Flow { iif: iif.into(), daddr, ct_mark: 0, l4: None }
+        Flow { iif: iif.into(), daddr, ct_mark: 0, established: false, l4: None }
     }
 
     /// The same flow, already established and pinned to `mark` by an earlier packet.
     pub fn pinned(mut self, mark: u32) -> Flow {
         self.ct_mark = mark;
+        self.established = true;
+        self
+    }
+
+    /// The same flow, already established on the default egress (`ct mark 0`).
+    pub fn established_default(mut self) -> Flow {
+        self.ct_mark = 0;
+        self.established = true;
         self
     }
 
@@ -381,6 +399,9 @@ impl Simulator {
             let (mark, _) = self.reclassify(flow.daddr);
             return (mark, Reason::StaleMark(flow.ct_mark));
         }
+        if flow.established && self.plan.firewall.pin_default_flows {
+            return (0, Reason::CtPinnedDefault);
+        }
         self.reclassify(flow.daddr)
     }
 
@@ -466,13 +487,24 @@ impl Simulator {
 /// Destinations the kernel will not forward regardless of policy: loopback, link-local and
 /// multicast. Asserted in the flow matrix so these can never be reported as `Forwarded` or as
 /// a kill-switch `Dropped` — neither would be true of the real kernel.
-fn is_martian(ip: IpAddr) -> bool {
+/// A destination the kernel never forwards: unspecified, loopback, link-local, multicast or
+/// broadcast.
+///
+/// Public because the resolver asks the same question before steering an answer: a blocking
+/// upstream answers `0.0.0.0`/`::` for every name it refuses, and a set element for an address no
+/// packet can be forwarded to is pure clutter.
+pub fn is_martian(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast()
+            v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
         }
         IpAddr::V6(v6) => {
-            v6.is_loopback()
+            v6.is_unspecified()
+                || v6.is_loopback()
                 || v6.is_multicast()
                 // fe80::/10 — link-local unicast.
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
@@ -527,6 +559,9 @@ pub fn explain(cfg: &Config, daddr: IpAddr, pinned: u32, port: Option<u16>) -> R
 fn describe_reason(r: &Reason) -> String {
     match r {
         Reason::CtPinned(m) => format!("established flow pinned to mark {m:#x}"),
+        Reason::CtPinnedDefault => {
+            "established flow pinned to the default egress (not re-classified)".to_string()
+        }
         Reason::StaticSet(s) => format!("matched static set @{s}"),
         Reason::DynamicSet(s) => format!("matched resolver-populated set @{s}"),
         Reason::Unmatched => "no steering rule matched".to_string(),
