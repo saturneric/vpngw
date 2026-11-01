@@ -58,6 +58,13 @@ struct Cli {
     #[arg(long)]
     dump_nft: bool,
 
+    /// Forget every registered passkey and login session, then exit — the way back in after
+    /// losing the only passkey. The API is open again until a new one is registered. Run it
+    /// against the same state directory as the daemon (`docker exec vpngw vpngw
+    /// --reset-passkeys`); the running daemon sees the change on its next request.
+    #[arg(long)]
+    reset_passkeys: bool,
+
     /// Report what this platform can do, what it is configured to do, and exit.
     ///
     /// Three different problems, kept apart: a kernel that cannot implement something
@@ -199,6 +206,12 @@ async fn main() -> Result<()> {
             Some(block) => std::process::exit(block.exit_code() as i32),
             None => Ok(()),
         };
+    }
+
+    if cli.reset_passkeys {
+        let n = state::Store::open(&cfg.state_dir)?.reset_auth()?;
+        info!(removed = n, "passkeys and sessions cleared; the API is open until one is registered");
+        return Ok(());
     }
 
     if cli.dump_nft {

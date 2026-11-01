@@ -21,6 +21,18 @@ pub struct Store {
     conn: Connection,
 }
 
+/// One registered passkey as stored.
+#[derive(Debug, Clone)]
+pub struct StoredPasskey {
+    /// The credential id, base64url.
+    pub id: String,
+    pub name: String,
+    /// The serialized `webauthn_rs::prelude::Passkey`.
+    pub data: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
 impl Store {
     /// Open (creating if needed) the state database under `state_dir`.
     pub fn open(state_dir: &Path) -> Result<Store> {
@@ -42,6 +54,18 @@ impl Store {
                 address6      TEXT,
                 enabled       INTEGER NOT NULL DEFAULT 1,
                 created_at    INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS passkeys (
+                id           TEXT PRIMARY KEY,
+                name         TEXT NOT NULL,
+                data         TEXT NOT NULL,
+                created_at   INTEGER NOT NULL,
+                last_used_at INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
             );
             "#,
         )?;
@@ -66,6 +90,86 @@ impl Store {
                 Ok(kp.private)
             }
         }
+    }
+
+    // --- passkey login (see api::auth) ---
+
+    /// Every registered passkey. `data` is the library's serialized credential.
+    pub fn passkeys(&self) -> Result<Vec<StoredPasskey>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, name, data, created_at, last_used_at FROM passkeys ORDER BY created_at",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(StoredPasskey {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                data: r.get(2)?,
+                created_at: r.get(3)?,
+                last_used_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn passkey_count(&self) -> Result<usize> {
+        let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM passkeys", [], |r| r.get(0))?;
+        Ok(n as usize)
+    }
+
+    pub fn add_passkey(&self, id: &str, name: &str, data: &str, now: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO passkeys(id, name, data, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, name, data, now],
+        )?;
+        Ok(())
+    }
+
+    /// Record a successful login: the credential's updated state (its signature counter) and
+    /// when it was used.
+    pub fn touch_passkey(&self, id: &str, data: &str, now: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE passkeys SET data = ?2, last_used_at = ?3 WHERE id = ?1",
+            params![id, data, now],
+        )?;
+        Ok(())
+    }
+
+    /// Returns whether it existed.
+    pub fn delete_passkey(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM passkeys WHERE id = ?1", [id])? > 0)
+    }
+
+    pub fn create_session(&self, token_hash: &str, now: i64, expires_at: i64) -> Result<()> {
+        // Expired rows are dropped here rather than by a timer: logins are rare, so the table
+        // stays small without anything running in the background.
+        self.conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", [now])?;
+        self.conn.execute(
+            "INSERT INTO sessions(token_hash, created_at, expires_at) VALUES (?1, ?2, ?3)",
+            params![token_hash, now, expires_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn session_valid(&self, token_hash: &str, now: i64) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE token_hash = ?1 AND expires_at > ?2",
+            params![token_hash, now],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn delete_session(&self, token_hash: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM sessions WHERE token_hash = ?1", [token_hash])?;
+        Ok(())
+    }
+
+    /// Forget every passkey and session — the recovery path (`--reset-passkeys`), which needs
+    /// shell access to the host and so is the right bar for undoing a lockout.
+    pub fn reset_auth(&self) -> Result<usize> {
+        let n = self.conn.execute("DELETE FROM passkeys", [])?;
+        self.conn.execute("DELETE FROM sessions", [])?;
+        Ok(n)
     }
 
     // --- persisted fwmarks (auto-allocated per egress; see net::marks) ---

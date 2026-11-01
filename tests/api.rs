@@ -39,6 +39,15 @@ fn disk_config(cfg: &Config) -> String {
 
 /// A router over a temporary store.
 async fn app(cfg: Config) -> (axum::Router, tempfile::TempDir) {
+    let (router, _store, dir) = app_with_store(cfg).await;
+    (router, dir)
+}
+
+/// Same, keeping a handle on the store so a test can arrange state the API cannot (a
+/// registered passkey without a browser to register it).
+async fn app_with_store(
+    cfg: Config,
+) -> (axum::Router, Arc<tokio::sync::Mutex<Store>>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = cfg;
     cfg.state_dir = dir.path().to_path_buf();
@@ -56,7 +65,7 @@ async fn app(cfg: Config) -> (axum::Router, tempfile::TempDir) {
     let meter = meter::spawn(cfg.clone());
     let state = AppState::new(vpngw::api::Services {
         cfg,
-        store,
+        store: store.clone(),
         tracker: Tracker::new(),
         meter,
         ctrl: None,
@@ -91,7 +100,7 @@ async fn app(cfg: Config) -> (axum::Router, tempfile::TempDir) {
     .await
     .unwrap();
 
-    (router(state), dir)
+    (router(state), store, dir)
 }
 
 fn get(uri: &str) -> Request<Body> {
@@ -580,4 +589,115 @@ fn urlencode(s: &str) -> String {
             c => c.to_string(),
         })
         .collect()
+}
+
+// --- passkey login ---------------------------------------------------------------
+
+fn with_passkeys() -> Config {
+    let mut cfg = example();
+    cfg.ui.passkey = Some(vpngw::config::PasskeyConfig {
+        rp_id: "example.com".into(),
+        origin: "https://vpngw.example.com".into(),
+    });
+    cfg
+}
+
+async fn json_of(res: axum::response::Response) -> serde_json::Value {
+    serde_json::from_str(&body_text(res).await).unwrap()
+}
+
+/// Turning passkeys on must not lock anyone out: until one is registered the API stays open,
+/// and the first registration needs no session.
+#[tokio::test]
+async fn passkeys_gate_nothing_until_one_is_registered() {
+    let (app, _dir) = app(with_passkeys()).await;
+    let st = json_of(app.clone().oneshot(get("/api/auth/status")).await.unwrap()).await;
+    assert_eq!(st["available"], true);
+    assert_eq!(st["enrolled"], false);
+
+    let res = app.clone().oneshot(get("/api/status")).await.unwrap();
+    assert!(res.status().is_success());
+
+    let res = app
+        .clone()
+        .oneshot(post("/api/auth/register/start", r#"{"name":"phone"}"#))
+        .await
+        .unwrap();
+    assert!(res.status().is_success(), "first registration is open: {}", res.status());
+    let body = json_of(res).await;
+    assert!(body["id"].as_str().is_some());
+    assert!(body["options"]["publicKey"]["challenge"].as_str().is_some());
+}
+
+/// Once a passkey exists, everything guarded needs a session — and health, the login flow and
+/// the static UI do not, or nobody could log in.
+#[tokio::test]
+async fn a_registered_passkey_gates_the_api_behind_a_session() {
+    let (app, store, _dir) = app_with_store(with_passkeys()).await;
+    store.lock().await.add_passkey("cred", "phone", "{}", 0).unwrap();
+
+    for uri in READ_ENDPOINTS {
+        let res = app.clone().oneshot(get(uri)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{uri} must need a session");
+    }
+    for uri in ["/api/health", "/api/auth/status", "/"] {
+        let res = app.clone().oneshot(get(uri)).await.unwrap();
+        assert_ne!(res.status(), StatusCode::UNAUTHORIZED, "{uri} must stay reachable");
+    }
+    let res = app
+        .clone()
+        .oneshot(post("/api/auth/register/start", r#"{"name":"thief"}"#))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "a second passkey needs a session");
+
+    // A valid session opens it; a made-up one does not.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    store
+        .lock()
+        .await
+        .create_session(&vpngw::api::auth::hash_token("good"), now, now + 60)
+        .unwrap();
+    let with_cookie = |uri: &str, token: &str| {
+        Request::builder()
+            .uri(uri)
+            .header("cookie", format!("{}={token}", vpngw::api::auth::COOKIE))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let res = app.clone().oneshot(with_cookie("/api/status", "good")).await.unwrap();
+    assert!(res.status().is_success(), "{}", res.status());
+    let res = app.clone().oneshot(with_cookie("/api/status", "forged")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    let st = json_of(app.clone().oneshot(with_cookie("/api/auth/status", "good")).await.unwrap()).await;
+    assert_eq!(st["enrolled"], true);
+    assert_eq!(st["authenticated"], true);
+
+    // Logging out ends it.
+    let out = Request::builder()
+        .uri("/api/auth/logout")
+        .method("POST")
+        .header("cookie", format!("{}=good", vpngw::api::auth::COOKIE))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(out).await.unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert!(res.headers()["set-cookie"].to_str().unwrap().contains("Max-Age=0"));
+    let res = app.oneshot(with_cookie("/api/status", "good")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// Without `ui.passkey`, a stray credential row changes nothing and the ceremonies say why.
+#[tokio::test]
+async fn without_passkey_config_the_api_stays_open() {
+    let (app, store, _dir) = app_with_store(example()).await;
+    store.lock().await.add_passkey("cred", "phone", "{}", 0).unwrap();
+    let res = app.clone().oneshot(get("/api/status")).await.unwrap();
+    assert!(res.status().is_success());
+    let res = app.oneshot(post("/api/auth/login/start", "{}")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }

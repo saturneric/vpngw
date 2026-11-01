@@ -297,11 +297,31 @@ pub struct UiConfig {
     /// value does not reach `/api/config` and an apply drops it from the file.
     #[serde(default, skip_serializing)]
     pub token: Option<serde_yaml::Value>,
+    /// Opt-in passkey login. Unset, the API is open. Set, the UI offers to register a passkey,
+    /// and once one exists every `/api/*` route except health and the login flow needs a
+    /// session.
+    ///
+    /// WebAuthn needs HTTPS and a domain name, so this assumes a TLS reverse proxy in front of
+    /// `ui.listen`: `origin` is the URL the browser shows, and `rp_id` its host (or a parent
+    /// domain of it). Plain `http://<wg0 address>` cannot use passkeys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey: Option<PasskeyConfig>,
+}
+
+/// Where the passkey ceremonies happen, as the browser sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyConfig {
+    /// The relying-party id: the origin's host, or a registrable parent of it. Credentials are
+    /// bound to it, so changing it later strands every registered passkey.
+    pub rp_id: String,
+    /// The exact origin the UI is served from, e.g. `https://vpngw.example.com`.
+    pub origin: String,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
-        UiConfig { listen: default_ui_listen(), token: None }
+        UiConfig { listen: default_ui_listen(), token: None, passkey: None }
     }
 }
 
@@ -600,6 +620,9 @@ impl Config {
         if self.ui.listen != next.ui.listen {
             out.push("ui.listen");
         }
+        if self.ui.passkey != next.ui.passkey {
+            out.push("ui.passkey");
+        }
         if self.dns.port != next.dns.port {
             out.push("dns.port");
         }
@@ -666,6 +689,9 @@ impl Config {
 
     /// Cheap sanity checks that fail fast with actionable messages.
     pub fn validate(&self) -> anyhow::Result<()> {
+        if let Some(p) = &self.ui.passkey {
+            crate::api::auth::relying_party(p)?;
+        }
         if self.dns.upstreams.is_empty() {
             anyhow::bail!(
                 "dns.upstreams must list at least one upstream (a https://<host>/dns-query DoH URL, or a plain <host>[:port] Do53 target)"

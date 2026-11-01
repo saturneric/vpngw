@@ -20,6 +20,7 @@ use crate::config::Config;
 use crate::state::Store;
 use crate::trace::{EgressMap, Meter, Tracker};
 
+pub mod auth;
 pub mod config;
 pub mod rules;
 
@@ -43,6 +44,8 @@ pub struct AppState {
     /// The file the daemon was started from, and the unmerged configuration it holds.
     config_path: Arc<std::path::PathBuf>,
     base: crate::config::ConfigHandle,
+    /// Opt-in passkey login; inert unless `ui.passkey` is set.
+    auth: Arc<auth::Auth>,
 }
 
 /// Everything the API serves, gathered so adding a view does not mean another positional
@@ -79,7 +82,9 @@ impl AppState {
             config_path,
             base,
         } = svc;
+        let auth = Arc::new(auth::Auth::new(cfg.ui.passkey.as_ref())?);
         Ok(AppState {
+            auth,
             cfg,
             store,
             tracker,
@@ -185,12 +190,23 @@ pub async fn serve(svc: Services) -> anyhow::Result<ShutdownReason> {
 /// Build the API + UI router. Split out from [`serve`] so the whole HTTP surface can be
 /// driven directly in tests (via `tower`'s `oneshot`) without binding a socket.
 pub fn router(state: AppState) -> Router {
-    // The API is unauthenticated by design: it is reached only from the user's own devices over
-    // the tunnel. Keep `ui.listen` off untrusted networks — it can mint peers and hand out their
-    // configs.
-    Router::new()
+    // Open by default: the API is reached from the operator's own devices over the tunnel.
+    // `ui.passkey` adds an opt-in login (see `auth`), which gates the routes below once a
+    // passkey is registered. Health and the login flow itself always stay reachable.
+    let public = Router::new()
         // What the container HEALTHCHECK and `--health-check` poll.
         .route("/api/health", get(health))
+        .route("/api/auth/status", get(auth::status))
+        .route("/api/auth/login/start", post(auth::login_start))
+        .route("/api/auth/login/finish", post(auth::login_finish))
+        .route("/api/auth/logout", post(auth::logout))
+        // Registration checks for itself: open for the first passkey, a session after that.
+        .route("/api/auth/register/start", post(auth::register_start))
+        .route("/api/auth/register/finish", post(auth::register_finish));
+
+    let guarded = Router::new()
+        .route("/api/auth/passkeys", get(auth::list))
+        .route("/api/auth/passkeys/{id}", axum::routing::delete(auth::remove))
         .route("/api/version", get(version))
         .route("/api/controller", get(controller_status))
         .route("/api/evidence", get(evidence_status))
@@ -212,6 +228,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/connections", get(connections))
         .route("/api/traffic", get(traffic))
         .route("/api/traffic/history", get(traffic_history))
+        // `route_layer` runs only for routes matched in *this* router, so health, the login
+        // flow and the static UI (which must load to show the login page) stay reachable.
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), auth::gate));
+
+    public
+        .merge(guarded)
         .with_state(state)
         // Everything else is the embedded React UI (see the `web/` project).
         .fallback(static_asset)

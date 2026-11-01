@@ -102,6 +102,11 @@ dns:
 
 # ui:
 #   listen: 0.0.0.0:51821   # management API + embedded web UI bind address (this is the default)
+#   # Opt-in passkey login. Needs the UI behind an HTTPS reverse proxy on a domain name; nothing
+#   # is gated until the first passkey is registered (Config tab). Recovery: --reset-passkeys.
+#   passkey:
+#     rp_id: vpngw.example.com
+#     origin: https://vpngw.example.com
 
 # Kernel performance/tuning. All optional. Correctness-critical sysctls (IP forwarding,
 # reverse-path filtering for the asymmetric split-routing) and any throughput knobs are set

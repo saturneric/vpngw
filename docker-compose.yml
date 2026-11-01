@@ -18,9 +18,10 @@ services:
     # `wg0`'s listen_port must be reachable from the user's devices; DNAT publishes it.
     # WireGuard is roaming UDP, so it tolerates the port-forward.
     #
-    # The API/UI on 51821 is unauthenticated and published on every host interface. VPN
-    # clients do not need this publish (they reach it at the wg0 address inside the
-    # container), so the host's firewall is what keeps it off untrusted networks.
+    # The API/UI on 51821 is open unless passkey login is set up (`ui.passkey`), and is
+    # published on every host interface. VPN clients do not need this publish (they reach it
+    # at the wg0 address inside the container), so the host's firewall is what keeps it off
+    # untrusted networks.
     ports:
       - "51820:51820/udp"
       - "0.0.0.0:51821:51821/tcp"

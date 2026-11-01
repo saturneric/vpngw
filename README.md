@@ -58,10 +58,25 @@ Manage devices at the web UI on `ui.listen` (default `:51821`): add a device, sc
 the WireGuard app, done. Live throughput, active connections, per-device DNS log, and gateway
 status are on the same page.
 
-The API and UI are **unauthenticated** by design: they are meant to be reached from your own
-devices over the VPN (the gateway's `wg0` address, e.g. `http://10.8.0.1:51821`). Anyone who can
-reach the port can mint peers and read their configs, so keep it off untrusted networks — check
-the `ports:` binding in `docker-compose.yml` and the host firewall.
+By default the API and UI are **open**: they are meant to be reached from your own devices over
+the VPN (the gateway's `wg0` address, e.g. `http://10.8.0.1:51821`). Anyone who can reach the
+port can mint peers and read their configs, so keep it off untrusted networks — check the
+`ports:` binding in `docker-compose.yml` and the host firewall.
+
+Passkey login is opt-in. Browsers allow passkeys only over HTTPS on a domain name, so put a TLS
+reverse proxy (Caddy, Traefik, …) in front of `ui.listen` and set:
+
+```yaml
+ui:
+  passkey:
+    rp_id: vpngw.example.com              # the host the browser shows (or a parent domain)
+    origin: https://vpngw.example.com     # the exact URL the proxy serves the UI at
+```
+
+After a restart, register a passkey under **Config → Passkey login**. Until the first one exists
+the API stays open; from then on every route except `/api/health` and the login flow needs a
+session (an `HttpOnly` cookie, 30 days). Lost every passkey? `docker exec vpngw vpngw
+--reset-passkeys` clears them and reopens the API.
 
 ## Upgrading safely
 
@@ -107,8 +122,9 @@ One file, `config.yaml` (see `config.example.yaml` for a fully-commented templat
   rule egresses direct.
 - `dns` — DoH/Do53 `upstreams` and the resolver `port`.
 - `performance` — optional kernel tuning (`mss_clamp`, per-interface `mtu`).
-- `ui.listen` — where the management UI/API listens (default `0.0.0.0:51821`). The API is
-  unauthenticated; `ui.token` from older configs is accepted, ignored, and warned about.
+- `ui.listen` — where the management UI/API listens (default `0.0.0.0:51821`). `ui.token`
+  from older configs is accepted, ignored, and warned about.
+- `ui.passkey` — opt-in passkey login: `{ rp_id, origin }`, see above. Needs a restart.
 - `state_dir` — mutable state directory (default `/var/lib/vpngw`).
 
 Device state (peers, generated keys, allocated fwmarks/table ids) is **not** in this file —
@@ -140,7 +156,10 @@ verbose logging.
 
 Served by the axum API on `ui.listen`:
 
-No route requires authentication; see the note on reachability above.
+Open unless passkey login is configured and a passkey registered; then every route below except
+`/api/health` and `/api/auth/{status,login/*,logout,register/*}` needs the session cookie.
+`/api/auth/register/*` is open only for the first passkey. `GET /api/auth/passkeys` lists them,
+`DELETE /api/auth/passkeys/{id}` removes one.
 
 - `GET /api/health` — 200 when the controller has converged and every plane is up, else 503,
   with per-plane detail, convergence phase and build id.

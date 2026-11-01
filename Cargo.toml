@@ -79,6 +79,8 @@ rust-embed = "8"
 mime_guess = "2"
 tar = "0.4"
 zstd = "0.13"
+webauthn-rs = "0.6.2"
+sha2 = "0.11"
 
 [dev-dependencies]
 tempfile = "3"
