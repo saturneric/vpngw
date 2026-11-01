@@ -203,7 +203,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/config/validate", post(config_validate))
         .route("/api/config/apply", post(config_apply))
         .route("/api/peers", get(list_peers).post(create_peer))
-        .route("/api/peers/{pubkey}", axum::routing::delete(delete_peer))
+        .route("/api/peers/{pubkey}", axum::routing::delete(delete_peer).patch(update_peer))
         .route("/api/peers/{pubkey}/enabled", post(set_enabled))
         .route("/api/peers/{pubkey}/config", get(peer_config))
         .route("/api/peers/{pubkey}/qr", get(peer_qr))
@@ -702,6 +702,24 @@ async fn delete_peer(
 ) -> ApiResult<StatusCode> {
     st.store.lock().await.delete_peer(&pubkey)?;
     resync(&st).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct UpdateReq {
+    name: String,
+}
+
+/// Rename a device. Names are presentation only, so nothing is resynced.
+async fn update_peer(
+    State(st): State<AppState>,
+    Path(pubkey): Path<String>,
+    Json(req): Json<UpdateReq>,
+) -> ApiResult<StatusCode> {
+    let name = validate_name(&req.name)?;
+    if !st.store.lock().await.rename_peer(&pubkey, &name)? {
+        return Err(ApiError::not_found("no such peer"));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -153,7 +153,8 @@ No route requires authentication; see the note on reachability above.
 - `GET /api/peers` (metadata only — never key material), `POST /api/peers {name}` (the one
   response that returns the new device's key), `DELETE /api/peers/{pubkey}`,
   `POST /api/peers/{pubkey}/enabled {enabled}`. A mutation answers 2xx only once the change has
-  reached the kernel; 503 means "recorded, still converging".
+  reached the kernel; 503 means "recorded, still converging". `PATCH /api/peers/{pubkey} {name}`
+  renames a device; names are not kernel state, so it never waits.
 - `GET /api/peers/{pubkey}/config` (WireGuard `.conf`), `GET /api/peers/{pubkey}/qr` (SVG).
 - `GET /api/peers/{pubkey}/dns` — recent DNS lookups made by that device.
 - `GET /api/wg/stats` — live per-peer WireGuard handshake/transfer stats.

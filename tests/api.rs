@@ -373,6 +373,37 @@ async fn peer_create_list_config_qr_disable_delete_round_trip() {
         .unwrap();
     assert!(res.status().is_success(), "disable: {}", res.status());
 
+    // Rename: validated like a new name, and a no-op for the kernel.
+    let patch = |uri: String, json: &str| {
+        Request::builder()
+            .uri(uri)
+            .method("PATCH")
+            .header("content-type", "application/json")
+            .body(Body::from(json.to_string()))
+            .unwrap()
+    };
+    let res = app
+        .clone()
+        .oneshot(patch(format!("/api/peers/{encoded}"), r#"{"name":"work laptop"}"#))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    let res = app.clone().oneshot(get("/api/peers")).await.unwrap();
+    let peers: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
+    assert_eq!(peers[0]["name"], "work laptop");
+    let res = app
+        .clone()
+        .oneshot(patch(format!("/api/peers/{encoded}"), r#"{"name":"   "}"#))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let res = app
+        .clone()
+        .oneshot(patch(format!("/api/peers/{}", urlencode("nope=")), r#"{"name":"x"}"#))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
     let del = Request::builder()
         .uri(format!("/api/peers/{encoded}"))
         .method("DELETE")

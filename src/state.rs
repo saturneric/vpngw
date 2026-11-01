@@ -191,6 +191,16 @@ impl Store {
         Ok(())
     }
 
+    /// Rename a peer. Returns whether it existed. The name is presentation only — it is not part
+    /// of the plan, so no kernel state follows it.
+    pub fn rename_peer(&self, public_key: &str, name: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE peers SET name = ?2 WHERE public_key = ?1",
+            params![public_key, name],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn delete_peer(&self, public_key: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM peers WHERE public_key = ?1", [public_key])?;
@@ -489,6 +499,11 @@ mod tests {
         assert!(!store.get_peer(&a.public_key).unwrap().unwrap().enabled);
         store.set_enabled(&a.public_key, true).unwrap();
         assert!(store.get_peer(&a.public_key).unwrap().unwrap().enabled);
+
+        // rename
+        assert!(store.rename_peer(&a.public_key, "laptop").unwrap());
+        assert_eq!(store.get_peer(&a.public_key).unwrap().unwrap().name, "laptop");
+        assert!(!store.rename_peer("nonexistent", "x").unwrap());
 
         // delete
         store.delete_peer(&b.public_key).unwrap();
