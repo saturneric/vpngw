@@ -69,9 +69,20 @@ use crate::net::plan::PolicyPlan;
 /// it doesn't — an operator flushing `nft`, a link deleted out from under it.
 pub const RESYNC_INTERVAL: Duration = Duration::from_secs(60);
 
-/// A tunnel must look dead this many consecutive passes before it is re-dialled. Three passes
-/// of "we sent traffic and nothing came back" is evidence; one is a blip.
-pub const SUSPECT_PASSES: u32 = 3;
+/// A tunnel must look dead this many consecutive passes before it is re-dialled.
+///
+/// A suspect pass is already strong evidence — traffic offered, nothing back, and a handshake
+/// past WireGuard's own 180 s reject threshold — so the second look exists to rule out a blip,
+/// not to accumulate certainty. It was three passes on the 60 s tick, and both production
+/// outages (Oct 10 and Oct 12) were re-dialled at handshake ages of 318 s and 305 s: three
+/// minutes of every default-egress flow dropped by the kill-switch after the tunnel was
+/// provably dead.
+pub const SUSPECT_PASSES: u32 = 2;
+
+/// How soon to look again once a pass found an upstream suspect, instead of waiting out
+/// [`RESYNC_INTERVAL`]. With [`SUSPECT_PASSES`] at two, the worst case from the first suspect
+/// observation to the re-dial is this long.
+pub const SUSPECT_RECHECK: Duration = Duration::from_secs(15);
 
 /// A handshake older than this, *combined with* outbound traffic and no inbound, suggests the
 /// tunnel is not passing traffic. On its own it means nothing: an idle tunnel rekeys only when
@@ -229,6 +240,34 @@ struct Window {
     seeded: bool,
 }
 
+impl Window {
+    /// Fold one observation in; `true` when the upstream should be re-dialled now.
+    ///
+    /// A pass is *suspect* only when we sent bytes, received none, and the handshake is stale.
+    /// All three together mean traffic was offered and nothing came back. A tunnel with no
+    /// outbound traffic is idle, not broken, however old its handshake — which is why handshake
+    /// age alone never triggers anything here.
+    fn observe(&mut self, present: bool, tx: u64, rx: u64, handshake_age: Option<Duration>) -> bool {
+        let d_tx = tx.saturating_sub(self.last_tx);
+        let d_rx = rx.saturating_sub(self.last_rx);
+        let stale = handshake_age.is_none_or(|a| a > HANDSHAKE_STALE);
+
+        // The first observation has no previous counters to compare against.
+        let suspect = self.seeded && present && d_tx > 0 && d_rx == 0 && stale;
+
+        self.last_tx = tx;
+        self.last_rx = rx;
+        self.seeded = true;
+        self.suspect_passes = if suspect { self.suspect_passes + 1 } else { 0 };
+
+        if self.suspect_passes >= SUSPECT_PASSES {
+            self.suspect_passes = 0; // re-arm; don't re-dial every pass
+            return true;
+        }
+        false
+    }
+}
+
 /// Start the controller and run the first pass to convergence.
 ///
 /// Returns once the initial desired state is in the kernel, so the caller can treat a failure
@@ -360,11 +399,20 @@ async fn run<K: Kernel>(
 
         // If the pass did not converge, come back promptly rather than waiting out the full
         // resync interval — repair should not be gated on a 60-second timer.
-        if !ctrl.status_tx.borrow().healthy_enough() {
+        let follow_up = if !ctrl.status_tx.borrow().healthy_enough() {
+            Some(Duration::from_secs(5))
+        } else if ctrl.liveness_suspect() {
+            // A converged pass can still have seen a tunnel go quiet. Waiting out the full
+            // interval for the confirming look is what made outage repair take five minutes.
+            Some(SUSPECT_RECHECK)
+        } else {
+            None
+        };
+        if let Some(after) = follow_up {
             let tx = self_tx.clone();
             ctrl.next_trigger = Trigger::FollowUp;
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::time::sleep(after).await;
                 let _ = tx.try_send(Event::Periodic);
             });
         }
@@ -638,33 +686,21 @@ impl<K: Kernel> Ctrl<K> {
     }
 
     /// Update each upstream's liveness window and return those needing a re-dial.
-    ///
-    /// The rule: a pass is *suspect* only when we sent bytes, received none, and the handshake
-    /// is stale. All three together mean traffic was offered and nothing came back. A tunnel
-    /// with no outbound traffic is idle, not broken, however old its handshake — which is why
-    /// handshake age alone never triggers anything here.
+    /// See [`Window::observe`] for what counts as evidence.
     fn assess_liveness(&mut self, seen: &KernelSnapshot) -> Vec<String> {
         let mut redial = Vec::new();
         for up in &seen.upstreams {
             let w = self.liveness.entry(up.name.clone()).or_default();
-            let d_tx = up.tx_bytes.saturating_sub(w.last_tx);
-            let d_rx = up.rx_bytes.saturating_sub(w.last_rx);
-            let stale = up.handshake_age.is_none_or(|a| a > HANDSHAKE_STALE);
-
-            // The first observation has no previous counters to compare against.
-            let suspect = w.seeded && up.present && d_tx > 0 && d_rx == 0 && stale;
-
-            w.last_tx = up.tx_bytes;
-            w.last_rx = up.rx_bytes;
-            w.seeded = true;
-            w.suspect_passes = if suspect { w.suspect_passes + 1 } else { 0 };
-
-            if w.suspect_passes >= SUSPECT_PASSES {
-                w.suspect_passes = 0; // re-arm; don't re-dial every pass
+            if w.observe(up.present, up.tx_bytes, up.rx_bytes, up.handshake_age) {
                 redial.push(up.name.clone());
             }
         }
         redial
+    }
+
+    /// Whether some upstream is part-way to a re-dial, so the next look should come sooner.
+    fn liveness_suspect(&self) -> bool {
+        self.liveness.values().any(|w| w.suspect_passes > 0)
     }
 
     fn publish(
@@ -793,4 +829,44 @@ impl ControllerStatus {
 /// Bridge for `Instant`-free status: seconds since observation, for serialization.
 pub fn secs_since(t: Instant) -> u64 {
     t.elapsed().as_secs()
+}
+
+#[cfg(test)]
+mod liveness_tests {
+    use super::*;
+
+    const STALE: Option<Duration> = Some(Duration::from_secs(240));
+
+    #[test]
+    fn two_suspect_passes_redial_and_one_does_not() {
+        let mut w = Window::default();
+        assert!(!w.observe(true, 1000, 500, STALE), "first look only seeds the counters");
+        assert!(!w.observe(true, 2000, 500, STALE), "one suspect pass is not enough");
+        assert!(w.observe(true, 3000, 500, STALE), "the confirming look re-dials");
+        assert_eq!(w.suspect_passes, 0, "and re-arms rather than re-dialling every pass");
+    }
+
+    #[test]
+    fn idle_or_answering_tunnels_are_never_suspect() {
+        let mut w = Window::default();
+        w.observe(true, 1000, 500, STALE);
+        // Nothing offered: idle, however old the handshake.
+        assert!(!w.observe(true, 1000, 500, Some(Duration::from_secs(86_400))));
+        assert!(!w.observe(true, 1000, 500, Some(Duration::from_secs(86_400))));
+        // Offered and answered.
+        assert!(!w.observe(true, 2000, 600, STALE));
+        // Offered, unanswered, but the handshake is fresh: a slow peer, not a dead one.
+        assert!(!w.observe(true, 3000, 600, Some(Duration::from_secs(30))));
+        assert!(!w.observe(true, 4000, 600, Some(Duration::from_secs(30))));
+    }
+
+    #[test]
+    fn a_single_answer_resets_the_count() {
+        let mut w = Window::default();
+        w.observe(true, 1000, 500, STALE);
+        assert!(!w.observe(true, 2000, 500, STALE));
+        assert!(!w.observe(true, 3000, 501, STALE), "something came back");
+        assert!(!w.observe(true, 4000, 501, STALE), "so the count starts again");
+        assert!(w.observe(true, 5000, 501, STALE));
+    }
 }
