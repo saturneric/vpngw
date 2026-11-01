@@ -23,7 +23,7 @@
 //! shows `INV-FIREWALL-FIRST` firing on each, and the `firewall-fails-on-cold-boot` and
 //! `firewall-install-incomplete` rows of the E0 matrix show the executor refusing to get there.
 
-mod common;
+use crate::common;
 
 use common::fake_kernel::{Behaviour, Damage, InitialState};
 use common::matrix::{run_case, PlanChoice, Started};

@@ -12,8 +12,7 @@
 //! will actually refuse a mistake. Needs root, `ip`, `nft`, `wg` and the WireGuard module, so it
 //! is `#[ignore]`d and skips itself when any of those is missing.
 
-#[path = "common/tier.rs"]
-mod tier;
+use crate::tier;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;

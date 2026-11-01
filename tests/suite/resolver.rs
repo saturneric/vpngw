@@ -9,7 +9,7 @@
 //! hickory resolver — against an in-process upstream authority, with a recording
 //! [`EgressSink`] standing in for the kernel. No DoH, no `nft`, no root.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

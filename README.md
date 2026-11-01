@@ -366,10 +366,10 @@ themselves checked. `crates/evidence/tests/sensitivity.rs` takes a bundle that p
 it one way at a time — deleting the record of a kernel write, moving an observation to before the
 work it certifies, claiming convergence no published phase supports — resealing each so the
 digest agrees, and asserts the exact non-pass outcome it must produce.
-`tests/sensitivity_controller.rs` does the same from the other end, with observers that fabricate
+`tests/suite/sensitivity_controller.rs` does the same from the other end, with observers that fabricate
 their answers from the plan and actors that keep authority they were handed.
 
-Sequences get their own tier. **E3** (`tests/e3_scenarios.rs`, and `tests/e3_scenarios_real.rs`
+Sequences get their own tier. **E3** (`tests/suite/e3_scenarios.rs`, and `tests/kernel/e3_scenarios_real.rs`
 against a real kernel) drives the real controller through ordered events — a fault that recovers
 and returns, several subsystems broken at once, a new policy arriving mid-repair, the reconciler
 stopped and restarted over a live data plane — because those are the situations a gateway is
@@ -400,7 +400,7 @@ broken, internet-bound traffic falls through to `main` too, and there the kill-s
 stops it. A kill-switch scoped by naming the uplink satisfies the second and breaks the first; one
 that drops everything not on a tunnel does the reverse. Scenario L asserts both at once.
 
-**E3c** (`tests/e3_concurrency.rs`) runs the same engine under load: hundreds of flows alive at
+**E3c** (`tests/kernel/e3_concurrency.rs`) runs the same engine under load: hundreds of flows alive at
 once, to several targets and over both families and both transports, while a target breaks or a
 new generation lands. Flows are first-class — each carries its own id in its payload, each is
 authorized from the configuration *before* it is sent, and each is graded individually. The
@@ -485,3 +485,5 @@ the job stops with nothing changed rather than part of a gateway built.
   `debian.local`) over a mirror of the working tree, and `scripts/remote.sh kernel` runs the
   kernel tiers there natively under sudo. Only files git would not ignore are copied. Prepare the
   host once with `scripts/remote-setup.sh`.
+- Integration tests build as two binaries, `tests/suite` and `tests/kernel`, with each former
+  test file as a module (`cargo test --test suite resolver::`).

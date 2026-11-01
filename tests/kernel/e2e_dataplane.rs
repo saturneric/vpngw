@@ -14,8 +14,7 @@
 //! Needs root, `ip` and `nft`, so it is `#[ignore]`d and additionally skips itself when the
 //! environment cannot provide them. Run it with `scripts/test-kernel.sh`.
 
-#[path = "common/tier.rs"]
-mod tier;
+use crate::tier;
 
 use std::path::PathBuf;
 

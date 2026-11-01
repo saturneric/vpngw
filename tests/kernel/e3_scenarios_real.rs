@@ -9,8 +9,7 @@
 //! not-applicable with the step and the reason, never silently skipped — `Backend::supports` is
 //! checked over the whole expanded step list before anything executes.
 
-#[path = "common/tier.rs"]
-mod tier;
+use crate::tier;
 
 use tier::{Skip, Tier};
 use vpngw::verify::harness::scenario::real::RealBackend;

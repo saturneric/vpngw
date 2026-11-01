@@ -3,7 +3,7 @@
 //!
 //! Three tiers, in increasing order of what they can prove and of what can go wrong with them:
 //!
-//! * **E0** — the real controller over an in-memory kernel (`tests/verify_controller.rs`).
+//! * **E0** — the real controller over an in-memory kernel (`tests/suite/verify_controller.rs`).
 //!   Proves the control-plane chain. Needs nothing.
 //! * **E1** — real namespaces, real nftables, real policy routing, real packets, no WireGuard
 //!   and no controller ([`runner::dataplane`]). Proves the data-plane chain.

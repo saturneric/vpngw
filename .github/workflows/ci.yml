@@ -97,8 +97,7 @@ jobs:
         run: |
           ./scripts/check-tiers.sh --clean
           sudo -E env "PATH=$PATH" "VPNGW_SKIP_WEB_BUILD=1" "VPNGW_REQUIRE_TIER=all" \
-            cargo test --no-fail-fast --test kernel_routing --test kernel_packets \
-            --test e2e_dataplane --test e2e_evidence --test e2e_lifecycle --test e3_scenarios_real --test e3_concurrency \
+            cargo test --no-fail-fast --test kernel \
             -- --include-ignored --test-threads=1 --nocapture
 
       # Separate from whether the assertions held. A tier that skipped itself leaves markers

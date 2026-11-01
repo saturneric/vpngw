@@ -8,16 +8,15 @@
 //! **Scope.** `ip route get` consults the routing policy database only. It does not traverse
 //! the nftables forward hook, so it can confirm a `Forwarded` decision's interface and table
 //! but says nothing about a kill-switch `Dropped` verdict. Those are covered by
-//! `tests/kernel_packets.rs`, which sends real packets. Nothing here should be read as
+//! `tests/kernel/kernel_packets.rs`, which sends real packets. Nothing here should be read as
 //! validating the complete oracle verdict.
 //!
 //! Runs unprivileged: `unshare -rn` gives a user+network namespace where veth pairs, addresses,
 //! rules and routes can all be created without root. Skipped automatically where that is not
 //! available, so `cargo test` stays green anywhere.
 
-mod common;
-#[path = "common/tier.rs"]
-mod tier;
+use crate::common;
+use crate::tier;
 
 use std::process::Command;
 
@@ -68,7 +67,6 @@ fn setup_script(plan: &PolicyPlan, cfg: &Config) -> String {
     // `sysctl` is not on an unprivileged PATH everywhere.
     s.push_str("echo 1 > /proc/sys/net/ipv4/ip_forward\n");
     s.push_str("echo 1 > /proc/sys/net/ipv6/conf/all/forwarding\n");
-
 
     let mut ifaces = vec![plan.device.iface.clone(), plan.firewall.uplink.clone()];
     ifaces.extend(plan.upstreams.iter().map(|u| u.iface.clone()));

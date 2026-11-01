@@ -12,7 +12,7 @@
 //! produced here declare `FakeKernel` as their provenance so a report cannot be mistaken for
 //! evidence about traffic.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

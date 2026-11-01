@@ -10,7 +10,7 @@
 //! `meta mark` rule covers both) while the steering sets are split per family — a place
 //! where the two families could easily diverge unnoticed.
 
-mod common;
+use crate::common;
 
 use std::net::IpAddr;
 

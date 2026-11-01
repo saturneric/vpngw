@@ -10,7 +10,7 @@
 //! is the point: the classification is what has to be right, and needing root to check it would
 //! mean it was only ever checked where it was least likely to be wrong.
 
-mod common;
+use crate::common;
 
 use common::example;
 use vpngw::config::Config;

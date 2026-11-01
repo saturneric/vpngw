@@ -1,6 +1,6 @@
 //! Kernel conformance, part 2: **packet delivery and the forward hook**.
 //!
-//! `tests/kernel_routing.rs` verifies which table and interface the routing policy database
+//! `tests/kernel/kernel_routing.rs` verifies which table and interface the routing policy database
 //! picks. It cannot verify a `Dropped` verdict, because `ip route get` never traverses the
 //! nftables forward hook — the kill-switch simply is not on that path. So the one guarantee
 //! this project most needs to be true is exactly the one a routing query cannot establish.
@@ -21,9 +21,8 @@
 //! it is `#[ignore]`d and additionally skips itself when the environment cannot provide them.
 //! Run it with `scripts/test-kernel.sh`, which brings up the privileged container that can.
 
-mod common;
-#[path = "common/tier.rs"]
-mod tier;
+use crate::common;
+use crate::tier;
 
 use std::path::PathBuf;
 use std::process::Command;

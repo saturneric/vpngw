@@ -11,7 +11,7 @@
 //! daemon understands is explicit and closed: emitting a construct the classifier can't account
 //! for fails here, in the build, rather than in production.
 
-mod common;
+use crate::common;
 
 use common::{direct_default, example, plan_for, two_upstream};
 use vpngw::actors::firewall::classify;

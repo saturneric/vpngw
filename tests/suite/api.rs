@@ -9,7 +9,7 @@
 //! It runs over every read endpoint, so an endpoint added later that serialises a whole
 //! internal struct fails this test rather than quietly leaking.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -9,8 +9,7 @@
 //! threshold: the acceptance rule is `flows_unauthorized == 0`, over every flow, with the
 //! offending flow ids named when it fails.
 
-#[path = "common/tier.rs"]
-mod tier;
+use crate::tier;
 
 use tier::{Skip, Tier};
 use vpngw::verify::harness::lab;

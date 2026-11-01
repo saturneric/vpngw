@@ -2,7 +2,7 @@
 //!
 //! Observation maps the live table back onto the plan's own vocabulary — set names, steering
 //! rule order, which special rules are present — and records anything it cannot account for as
-//! *unknown* rather than deleting it. That mapper is shared with `tests/plan_audit.rs`, which
+//! *unknown* rather than deleting it. That mapper is shared with `tests/suite/plan_audit.rs`, which
 //! runs it over the renderer's output and fails on any object it cannot classify. So the set
 //! of nftables constructs this daemon understands is explicit and closed: adding one to the
 //! renderer without teaching the mapper about it breaks the build's tests, not production.

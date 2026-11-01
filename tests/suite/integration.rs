@@ -3,7 +3,7 @@
 //! config → fwmarks → nftables ruleset. These are the flows a real boot and the web UI
 //! drive, minus the netlink/nft syscalls.
 
-mod common;
+use crate::common;
 
 use common::{example, plan_for};
 use vpngw::config::{EgressTarget, RuleSetRef};

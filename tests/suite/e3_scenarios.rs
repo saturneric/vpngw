@@ -7,8 +7,7 @@
 //! anything about a packet, and it says so: `Backend::supports` declares probes unsupported
 //! here, and a scenario that needs one is never started rather than quietly graded without it.
 
-#[path = "common/tier.rs"]
-mod tier;
+use crate::tier;
 
 use tier::Tier;
 use vpngw::verify::harness::scenario::{driver, library, Backends, BackendKind};

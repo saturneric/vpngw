@@ -6,7 +6,7 @@
 //! literal keys, so the naive round trip replaces the server's private key with the six-character
 //! string `<redacted>` and the gateway fails every handshake after the next restart.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

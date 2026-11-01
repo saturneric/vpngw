@@ -14,7 +14,7 @@
 //! The fake kernel makes both testable without root, netlink or `nft`, so the controller's
 //! ordering and fail-closed guarantees are exercised on every `cargo test`.
 
-mod common;
+use crate::common;
 
 use common::fake_kernel::{converged_snapshot, Damage, FakeKernel, InitialState};
 use common::peer;

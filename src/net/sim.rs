@@ -9,12 +9,12 @@
 //! renderers program into the kernel — rather than interpreting emitted nftables objects.
 //! That distinction matters: replaying an nft AST would mean maintaining a second, partial
 //! nftables implementation with its own semantic bugs. Here there is one policy, expressed
-//! once, and two consumers of it. `tests/plan_audit.rs` closes the loop from the other side by
+//! once, and two consumers of it. `tests/suite/plan_audit.rs` closes the loop from the other side by
 //! mapping every emitted nft object back onto a plan element and failing on anything it
 //! cannot account for.
 //!
 //! Pure and kernel-free, so it drives the flow matrix and `--explain-route` alike;
-//! `tests/kernel_routing.rs` and `tests/kernel_packets.rs` check its predictions against Linux.
+//! `tests/kernel/kernel_routing.rs` and `tests/kernel/kernel_packets.rs` check its predictions against Linux.
 
 use std::collections::HashMap;
 use std::net::IpAddr;

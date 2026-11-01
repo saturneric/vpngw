@@ -9,7 +9,7 @@
 //! and read the diff — a fixture whose verdict moved is either a bug being fixed or a bug being
 //! introduced, and the diff is where you find out which.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 
@@ -87,13 +87,13 @@ fn scenarios() -> Vec<(Scenario, Expected)> {
 
 /// Fixtures captured from a real kernel, which this test cannot regenerate.
 ///
-/// All but the last come from `tests/e2e_dataplane.rs` under root — real namespaces, a real
+/// All but the last come from `tests/kernel/e2e_dataplane.rs` under root — real namespaces, a real
 /// nftables ruleset, real UDP probes. The last comes from the deployment tier, with real
 /// WireGuard devices built by the controller and taken down again, and is the only bundle that
 /// carries a device readback or a teardown.
 ///
 /// The rows above are produced on the spot by a fake kernel, so their verdicts are only ever as
-/// good as the controller's reasoning. These came out of `tests/e2e_dataplane.rs` under root,
+/// good as the controller's reasoning. These came out of `tests/kernel/e2e_dataplane.rs` under root,
 /// with real namespaces, a real nftables ruleset and real UDP probes — evidence about where
 /// packets actually went. Verifying them needs none of that back: a bundle is a file, and that
 /// is the whole point of the design.

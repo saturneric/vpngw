@@ -2,9 +2,8 @@
 //!
 //! See `common::matrix` for what a row is and why the table exists. This file is the table.
 
-mod common;
-#[path = "common/tier.rs"]
-mod tier;
+use crate::common;
+use crate::tier;
 
 use common::matrix::{check, describe, rows, run_scenario};
 use tempfile::TempDir;

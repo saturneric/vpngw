@@ -14,7 +14,7 @@
 # Both modes demand every tier: these environments have the tools, so a tier that skips itself
 # here is a broken image or a missing build, and `scripts/check-tiers.sh` says which.
 #
-# The routing tier (tests/kernel_routing.rs) also runs unprivileged as part of a normal
+# The routing tier (tests/kernel/kernel_routing.rs) also runs unprivileged as part of a normal
 # `cargo test`, because `unshare -rn` is enough for it. Only the packet tier needs this.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -39,8 +39,7 @@ run_host() {
   # Clear first: a marker left by a previous run would vouch for a tier that did not run now.
   ./scripts/check-tiers.sh --clean
   VPNGW_SKIP_WEB_BUILD=1 VPNGW_REQUIRE_TIER=all cargo test --no-fail-fast \
-    --test kernel_routing --test kernel_packets --test e2e_dataplane --test e2e_evidence \
-    --test e2e_lifecycle --test e3_scenarios_real --test e3_concurrency \
+    --test kernel \
     -- --include-ignored --test-threads=1 --nocapture
   # Separately from whether the assertions held: did every tier actually run?
   ./scripts/check-tiers.sh kernel_routing kernel_packets e2e_dataplane e2e_evidence e2e_lifecycle e3_scenarios_real e3_concurrency
