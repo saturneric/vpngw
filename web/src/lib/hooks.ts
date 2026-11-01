@@ -131,8 +131,8 @@ export const usePeerDns = (pk: string, enabled: boolean) =>
 
 /** Wrap a peer-mutating action: run it, surface errors as a toast, then refresh the
  *  peer-related queries. Keeps every mutation site free of boilerplate. */
-export function usePeerMutation<Args extends unknown[]>(
-  fn: (...args: Args) => Promise<unknown>,
+export function usePeerMutation<Args extends unknown[], R = unknown>(
+  fn: (...args: Args) => Promise<R>,
   opts: { success?: string; error: string } = { error: "Action failed" },
 ) {
   const qc = useQueryClient();

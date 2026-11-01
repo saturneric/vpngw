@@ -42,6 +42,13 @@ export interface Peer {
   has_private_key?: boolean;
 }
 
+/** `POST /api/peers`: the one response that carries the new device's keys. */
+export interface PeerCreated extends Peer {
+  private_key?: string;
+  preshared_key?: string;
+}
+
+
 /** Live WireGuard transfer/handshake stats for one peer. */
 export interface PeerStat {
   public_key: string;
@@ -441,7 +448,9 @@ export const api = {
   peerDns: (pk: string) =>
     req<QueryRecord[]>(`/api/peers/${encodeURIComponent(pk)}/dns`),
 
-  addPeer: (name: string) => req<Peer>("/api/peers", json({ name })),
+  addPeer: (name: string) => req<PeerCreated>("/api/peers", json({ name })),
+  renamePeer: (pk: string, name: string) =>
+    req<void>(`/api/peers/${encodeURIComponent(pk)}`, { ...json({ name }), method: "PATCH" }),
   deletePeer: (pk: string) =>
     req<void>(`/api/peers/${encodeURIComponent(pk)}`, { method: "DELETE" }),
   setEnabled: (pk: string, enabled: boolean) =>
