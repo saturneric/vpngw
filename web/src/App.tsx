@@ -188,7 +188,8 @@ export default function App() {
               <System />
             </Tabs.Panel>
 
-            <Tabs.Panel value="config">
+            {/* Kept mounted so switching tabs does not throw away an unsaved draft. */}
+            <Tabs.Panel value="config" keepMounted>
               <ConfigTab />
             </Tabs.Panel>
           </Tabs>

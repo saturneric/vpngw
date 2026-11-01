@@ -97,6 +97,15 @@ export function ConfigTab() {
 
   const dirty = data !== undefined && draft !== data.yaml;
 
+  // The tab stays mounted, so switching views keeps the draft; closing or reloading the page
+  // would still lose it, and the browser asks first.
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
+
   const run = async (mode: "validate" | "apply") => {
     setBusy(mode);
     setOutcome(null);
