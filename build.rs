@@ -60,8 +60,12 @@ fn main() {
 ///      builds where the repo is present.
 ///   3. `"unknown"` — no git, no override.
 fn emit_git_sha() {
-    // Rebuild when the checked-out commit moves.
-    println!("cargo:rerun-if-changed=.git/HEAD");
+    // Rebuild when the checked-out commit moves. Only when there is a `.git` to watch: cargo
+    // treats a missing rerun-if-changed path as always changed, so a tree without one (the
+    // Docker context, a `scripts/remote.sh` mirror) recompiled the crate on every build.
+    if Path::new(".git/HEAD").exists() {
+        println!("cargo:rerun-if-changed=.git/HEAD");
+    }
     println!("cargo:rerun-if-env-changed=VPNGW_GIT_SHA");
 
     if let Ok(sha) = std::env::var("VPNGW_GIT_SHA") {
