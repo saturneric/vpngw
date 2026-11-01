@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import {
   Alert,
   Badge,
+  Box,
+  ScrollArea,
   Button,
   Card,
   Code,
@@ -13,6 +15,7 @@ import {
   Textarea,
   Title,
 } from "@mantine/core";
+import { modals } from "@mantine/modals";
 import { notifications } from "@mantine/notifications";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -24,6 +27,53 @@ import {
 } from "@tabler/icons-react";
 import { api, type ConfigOutcome } from "../lib/api";
 import { useConfig, keys } from "../lib/hooks";
+import { hunks, lineDiff } from "../lib/diff";
+
+/** The change about to be applied, as a compact diff against what the daemon is running. */
+function ChangePreview({ before, after }: { before: string; after: string }) {
+  const lines = hunks(lineDiff(before, after));
+  const added = lines.filter((l) => l?.op === "+").length;
+  const removed = lines.filter((l) => l?.op === "-").length;
+  return (
+    <Stack gap="xs">
+      <Text size="sm">
+        <Text span c="teal" fw={600}>
+          +{added}
+        </Text>{" "}
+        <Text span c="red" fw={600}>
+          −{removed}
+        </Text>{" "}
+        lines. The file is rewritten in normalized form; the old one is kept as{" "}
+        <Code>config.yaml.bak</Code>.
+      </Text>
+      <ScrollArea.Autosize mah={360} type="auto">
+        <Box component="pre" m={0} fz={12} ff="monospace">
+          {lines.map((l, i) =>
+            l === null ? (
+              <Box key={i} c="dimmed">
+                ⋯
+              </Box>
+            ) : (
+              <Box
+                key={i}
+                px={4}
+                bg={
+                  l.op === "+"
+                    ? "var(--mantine-color-teal-light)"
+                    : l.op === "-"
+                      ? "var(--mantine-color-red-light)"
+                      : undefined
+                }
+              >
+                {l.op} {l.text}
+              </Box>
+            ),
+          )}
+        </Box>
+      </ScrollArea.Autosize>
+    </Stack>
+  );
+}
 
 /** What the daemon said about a submission. */
 function Result({ outcome }: { outcome: ConfigOutcome }) {
@@ -114,6 +164,9 @@ export function ConfigTab() {
       const res =
         mode === "apply" ? await api.configApply(draft) : await api.configValidate(draft);
       setOutcome(res);
+      if (mode === "validate") {
+        notifications.show({ message: "Valid — the gateway could apply this", color: "teal" });
+      }
       if (mode === "apply") {
         notifications.show({ message: res.detail, color: "green" });
         // Everything downstream of the configuration moved with it.
@@ -231,7 +284,16 @@ export function ConfigTab() {
             </Button>
             <Button
               leftSection={<IconDeviceFloppy size={16} />}
-              onClick={() => run("apply")}
+              onClick={() =>
+                // Applying rewrites the file and reconfigures the kernel, so show what changes.
+                modals.openConfirmModal({
+                  title: "Apply this change?",
+                  size: "xl",
+                  children: <ChangePreview before={data.yaml} after={draft} />,
+                  labels: { confirm: "Apply", cancel: "Keep editing" },
+                  onConfirm: () => run("apply"),
+                })
+              }
               loading={busy === "apply"}
               disabled={busy !== null || !data.writable || !dirty}
             >
