@@ -1,6 +1,8 @@
+import { useState } from "react";
 import {
   Accordion,
   Alert,
+  Anchor,
   Badge,
   Card,
   Group,
@@ -8,6 +10,7 @@ import {
   Stack,
   Table,
   Text,
+  TextInput,
   Title,
 } from "@mantine/core";
 import { IconAlertTriangle } from "@tabler/icons-react";
@@ -73,7 +76,6 @@ export function ControllerCard({
   const c = controller;
   const converged = c.observed_generation === c.desired_generation;
   const behind = c.desired_generation - c.observed_generation;
-  const shown = c.drift.slice(0, RENDER_CAP);
 
   return (
     <Card withBorder radius="md" padding="md">
@@ -194,31 +196,67 @@ export function ControllerCard({
               </Text>
             </Accordion.Control>
             <Accordion.Panel>
-              <Stack gap={4}>
-                {shown.map((d, i) => (
-                  <Group key={i} gap="xs" wrap="nowrap" align="baseline">
-                    <Badge size="xs" variant="outline">
-                      {d.subsystem}
-                    </Badge>
-                    <Text size="xs" fw={600}>
-                      {d.kind}
-                    </Text>
-                    <Text size="xs" c="dimmed">
-                      {detailText(d)}
-                    </Text>
-                  </Group>
-                ))}
-                {c.drift.length > shown.length && (
-                  <Text size="xs" c="dimmed">
-                    …and {c.drift.length - shown.length} more
-                  </Text>
-                )}
-              </Stack>
+              <DriftList drift={c.drift} />
             </Accordion.Panel>
           </Accordion.Item>
         </Accordion>
       )}
     </Card>
+  );
+}
+
+/** Outstanding drift, searchable, capped until asked for the rest. */
+function DriftList({ drift }: { drift: Drift[] }) {
+  const [query, setQuery] = useState("");
+  const [all, setAll] = useState(false);
+  const q = query.trim().toLowerCase();
+  const matched = q
+    ? drift.filter((d) =>
+        `${d.subsystem} ${d.kind} ${detailText(d)}`.toLowerCase().includes(q),
+      )
+    : drift;
+  const shown = all ? matched : matched.slice(0, RENDER_CAP);
+  return (
+    <Stack gap={4}>
+      {drift.length > 10 && (
+        <TextInput
+          size="xs"
+          mb={4}
+          placeholder="Filter by subsystem, kind or detail…"
+          aria-label="Filter drift"
+          value={query}
+          onChange={(e) => setQuery(e.currentTarget.value)}
+        />
+      )}
+      {shown.map((d, i) => (
+        <Group key={i} gap="xs" wrap="nowrap" align="baseline">
+          <Badge size="xs" variant="outline">
+            {d.subsystem}
+          </Badge>
+          <Text size="xs" fw={600}>
+            {d.kind}
+          </Text>
+          <Text size="xs" c="dimmed">
+            {detailText(d)}
+          </Text>
+        </Group>
+      ))}
+      {matched.length > shown.length && (
+        <Group gap="xs">
+          <Text size="xs" c="dimmed">
+            …and {matched.length - shown.length} more
+          </Text>
+          <Anchor size="xs" component="button" type="button" onClick={() => setAll(true)}>
+            show all
+          </Anchor>
+        </Group>
+      )}
+      {q && matched.length === 0 && (
+        <Text size="xs" c="dimmed">
+          Nothing matches.
+        </Text>
+      )}
+    </Stack>
   );
 }
 
