@@ -6,7 +6,7 @@
 //! still works (`cargo test --test suite resolver::`).
 //!
 //! Two tests stay out on purpose: `srs_props` installs a process-wide `#[global_allocator]`
-//! that must not wrap anything else, and `e3_soak` belongs to its own scheduled job. The
+//! that must not wrap anything else, and `e3_soak` is a long run started by hand. The
 //! root-only tiers are `tests/kernel`.
 
 #[path = "../common/mod.rs"]

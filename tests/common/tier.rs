@@ -48,7 +48,7 @@ pub enum Tier {
     E3ScenariosReal,
     /// E3 under bounded concurrent load: many simultaneous flows, real kernel.
     E3Concurrency,
-    /// E3 repeated and larger, looking for what accumulates. Scheduled, never on a PR.
+    /// E3 repeated and larger, looking for what accumulates. Run by hand, never on a push.
     E3Soak,
 }
 

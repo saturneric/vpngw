@@ -64,7 +64,7 @@ fn scenarios_hold_over_a_real_kernel() {
 
     let exe = helper().expect("helper binary");
     // A substring filter, for iterating on one scenario without paying for the tier. Never a
-    // silent narrowing: it is announced, and CI does not set it — every scenario runs there.
+    // silent narrowing: it is announced, and `test-kernel.sh` does not set it — every scenario runs there.
     let only = std::env::var("VPNGW_E3_ONLY").ok();
     if let Some(f) = &only {
         println!("VPNGW_E3_ONLY={f}: running only scenarios whose name contains it");
