@@ -10,6 +10,7 @@ import {
   TextInput,
   Title,
   UnstyledButton,
+  Anchor,
 } from "@mantine/core";
 import {
   IconArrowDown,
@@ -19,6 +20,7 @@ import {
 } from "@tabler/icons-react";
 import { useInViewport } from "@mantine/hooks";
 import { useConnections } from "../lib/hooks";
+import { href } from "../lib/route";
 import type { Connection } from "../lib/api";
 import { bytes, rate } from "../lib/format";
 
@@ -301,9 +303,16 @@ export function Activity() {
                     </Text>
                   </Table.Td>
                   <Table.Td>
-                    <Text size="sm" ff="monospace">
+                    {/* "Why did this go that way?" is the question a flow raises. */}
+                    <Anchor
+                      href={href("rules", { domain: c.host ?? undefined, ip: c.dst_ip })}
+                      size="sm"
+                      ff="monospace"
+                      c="var(--mantine-color-text)"
+                      underline="hover"
+                    >
                       {destination(c)}
-                    </Text>
+                    </Anchor>
                   </Table.Td>
                   <Table.Td>
                     <EgressBadge egress={c.egress} />

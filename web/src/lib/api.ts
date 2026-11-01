@@ -148,6 +148,28 @@ export interface DomainMatch {
   match: string;
   egress: string;
   winner: boolean;
+  /** Where the matcher came from: the hand-written config, or a rule-set. */
+  origin: RuleOrigin[];
+}
+
+/** Why the packet layer settled on its mark (`net::sim::Reason`). */
+export interface IpReason {
+  reason:
+    | "ct_pinned"
+    | "ct_pinned_default"
+    | "static_set"
+    | "dynamic_set"
+    | "unmatched"
+    | "stale_mark"
+    | "local_address"
+    | "martian"
+    | "dns_intercept";
+  detail?: string | number;
+}
+
+/** What ultimately happens to the packet (`net::sim::Disposition`). */
+export interface IpDisposition {
+  disposition: "forwarded" | "redirected" | "dropped" | "local" | "unroutable";
 }
 
 export interface SetHit {
@@ -174,6 +196,8 @@ export interface Lookup {
     mark: number;
     table: number;
     oif?: string;
+    reason: IpReason;
+    disposition: IpDisposition;
     matches: SetHit[];
   };
   /** Only set when both a domain and an IP were supplied — with one there is nothing to compare. */

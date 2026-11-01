@@ -17,7 +17,13 @@ import {
 import { useDebouncedValue } from "@mantine/hooks";
 import { IconSearch, IconRoute } from "@tabler/icons-react";
 import { useLookup, useRules } from "../lib/hooks";
-import { originLabel, type Precedence, type RuleEntry } from "../lib/api";
+import {
+  originLabel,
+  type Lookup,
+  type Precedence,
+  type RuleEntry,
+  type RuleOrigin,
+} from "../lib/api";
 import { Hint } from "./Hint";
 
 /** A lookup target, as carried in the URL (`#rules?domain=…&ip=…`). */
@@ -31,6 +37,25 @@ function EgressBadge({ to }: { to: string }) {
     <Badge variant="light" color={to === "direct" ? "orange" : "teal"} size="sm">
       {to}
     </Badge>
+  );
+}
+
+/** Where a matcher came from: hand-written config (blue) or a rule-set (grape). */
+function OriginBadges({ origin }: { origin: RuleOrigin[] }) {
+  if (origin.length === 0)
+    return (
+      <Text size="xs" c="dimmed">
+        —
+      </Text>
+    );
+  return (
+    <Group gap={4}>
+      {origin.map((o, i) => (
+        <Badge key={i} size="xs" variant="light" color={o.source === "config" ? "blue" : "grape"}>
+          {originLabel(o)}
+        </Badge>
+      ))}
+    </Group>
   );
 }
 
@@ -54,10 +79,108 @@ function OrderCell({ entry }: { entry: RuleEntry }) {
           {entry.evaluation_order}
         </Text>
         <Text size="xs" c="dimmed">
-          {entry.precedence === "last-write-wins" ? "last wins" : "first wins"}
+          {entry.precedence === "last-write-wins" ? "last wins" : "most specific"}
         </Text>
       </Group>
     </Hint>
+  );
+}
+
+const from = (o: RuleOrigin[]) =>
+  o.length === 0 ? null : <> from <b>{o.map(originLabel).join(", ")}</b></>;
+
+/** The domain answer as one sentence: what won, where it came from, and what it beat. */
+function DomainVerdict({ d }: { d: NonNullable<Lookup["domain"]> }) {
+  const w = d.matches.find((m) => m.winner);
+  if (!w)
+    return (
+      <Text size="sm">
+        No rule matches <b>{d.domain}</b>, so it takes the default egress{" "}
+        <EgressBadge to={d.egress} />.
+      </Text>
+    );
+  const how =
+    w.kind === "domain" ? "suffix" : w.kind === "keyword" ? "keyword" : "pattern";
+  const beaten = d.matches.filter((m) => !m.winner && m.egress !== w.egress);
+  return (
+    <Text size="sm">
+      <b>{d.domain}</b> goes <EgressBadge to={d.egress} /> because it matches the {how}{" "}
+      <Code>{w.match}</Code>
+      {from(w.origin)}.
+      {beaten.length > 0 && (
+        <>
+          {" "}
+          That overrides{" "}
+          {beaten.map((m, i) => (
+            <span key={`${m.match}-${m.egress}`}>
+              {i > 0 && ", "}
+              <Code>{m.match}</Code> → {m.egress}
+              {from(m.origin)}
+            </span>
+          ))}
+          {w.kind === "domain" ? " — the most specific suffix wins." : "."}
+        </>
+      )}
+    </Text>
+  );
+}
+
+/** Why the packet layer chose what it chose, in words. */
+function reasonText(ip: NonNullable<Lookup["ip"]>): React.ReactNode {
+  const r = ip.reason;
+  switch (r.reason) {
+    case "static_set":
+      return <>it is in the configured address set <Code>{String(r.detail)}</Code></>;
+    case "dynamic_set":
+      return (
+        <>
+          the resolver added it to <Code>{String(r.detail)}</Code> after answering a DNS query
+          for a steered name
+        </>
+      );
+    case "unmatched":
+      return <>it is in no steering set, so it takes the default egress</>;
+    case "ct_pinned":
+    case "ct_pinned_default":
+      return <>an existing connection keeps the route it started on</>;
+    case "stale_mark":
+      return <>it carried a mark no current egress owns, so it was classified afresh</>;
+    case "local_address":
+      return <>it is one of the gateway's own addresses</>;
+    case "martian":
+      return <>the kernel never forwards this kind of address</>;
+    case "dns_intercept":
+      return <>DNS is intercepted and answered by the gateway's resolver</>;
+  }
+}
+
+/** The packet answer as one sentence, with the kill-switch said out loud when it applies. */
+function IpVerdict({ ip }: { ip: NonNullable<Lookup["ip"]> }) {
+  const d = ip.disposition.disposition;
+  if (d === "dropped")
+    return (
+      <Alert color="red" variant="light" title="Would be dropped by the kill-switch">
+        Traffic to <b>{ip.ip}</b> would head for the uplink without permission to, so the
+        kill-switch drops it rather than let it leave outside the VPN.
+      </Alert>
+    );
+  if (d === "local" || d === "unroutable" || d === "redirected")
+    return (
+      <Text size="sm">
+        <b>{ip.ip}</b> is not forwarded: {reasonText(ip)}.
+      </Text>
+    );
+  return (
+    <Text size="sm">
+      <b>{ip.ip}</b> goes <EgressBadge to={ip.egress} />
+      {ip.oif ? (
+        <>
+          {" "}
+          (out of <Code>{ip.oif}</Code>)
+        </>
+      ) : null}{" "}
+      because {reasonText(ip)}.
+    </Text>
   );
 }
 
@@ -89,9 +212,8 @@ function LookupPanel({
         Where would this go?
       </Title>
       <Text size="xs" c="dimmed" mb="sm">
-        Answered with the daemon's own matchers, not a re-implementation. A name and an address
-        are matched by different layers, so supplying both also shows whether they agree — which
-        is the interesting case for DNS-driven steering.
+        Answered by the gateway's own matchers. Names and addresses are matched separately —
+        give both to check they agree.
       </Text>
       <Group align="flex-end" gap="sm" mb="md">
         <TextInput
@@ -134,132 +256,113 @@ function LookupPanel({
             </Alert>
           )}
           {data.domain && (
-            <div>
-              <Group gap="xs" mb={4}>
-                <Text size="sm" fw={600}>
-                  {data.domain.domain}
-                </Text>
-                <Text size="sm" c="dimmed">
-                  →
-                </Text>
-                <EgressBadge to={data.domain.egress} />
-                <Text size="xs" c="dimmed">
-                  most specific suffix wins
-                </Text>
-              </Group>
-              {data.domain.matches.length === 0 ? (
-                <Text size="xs" c="dimmed">
-                  No route matches; takes the default egress.
-                </Text>
-              ) : (
-                <Table withTableBorder>
-                  <Table.Thead>
-                    <Table.Tr>
-                      <Table.Th>Order</Table.Th>
-                      <Table.Th>Kind</Table.Th>
-                      <Table.Th>Matcher</Table.Th>
-                      <Table.Th>Egress</Table.Th>
-                    </Table.Tr>
-                  </Table.Thead>
-                  <Table.Tbody>
-                    {data.domain.matches.map((m) => (
-                      <Table.Tr key={`${m.evaluation_order}-${m.match}`}>
-                        <Table.Td>
-                          <Text size="xs" ff="monospace">
-                            {m.evaluation_order}
-                          </Text>
-                        </Table.Td>
-                        <Table.Td>
-                          <Text size="xs">{m.kind}</Text>
-                        </Table.Td>
-                        <Table.Td>
-                          <Code>{m.match}</Code>
-                        </Table.Td>
-                        <Table.Td>
-                          <Group gap={6}>
-                            <EgressBadge to={m.egress} />
-                            {m.winner && (
-                              <Badge size="xs" variant="filled">
-                                winner
-                              </Badge>
-                            )}
-                          </Group>
-                        </Table.Td>
+            <Stack gap={6}>
+              <DomainVerdict d={data.domain} />
+              {data.domain.matches.length > 0 && (
+                <Table.ScrollContainer minWidth={480}>
+                  <Table withTableBorder fz="xs">
+                    <Table.Thead>
+                      <Table.Tr>
+                        <Table.Th>Order</Table.Th>
+                        <Table.Th>Kind</Table.Th>
+                        <Table.Th>Matcher</Table.Th>
+                        <Table.Th>Source</Table.Th>
+                        <Table.Th>Egress</Table.Th>
                       </Table.Tr>
-                    ))}
-                  </Table.Tbody>
-                </Table>
+                    </Table.Thead>
+                    <Table.Tbody>
+                      {data.domain.matches.map((m) => (
+                        <Table.Tr key={`${m.evaluation_order}-${m.match}`}>
+                          <Table.Td>
+                            <Text size="xs" ff="monospace">
+                              {m.evaluation_order}
+                            </Text>
+                          </Table.Td>
+                          <Table.Td>
+                            <Text size="xs">{m.kind}</Text>
+                          </Table.Td>
+                          <Table.Td>
+                            <Code>{m.match}</Code>
+                          </Table.Td>
+                          <Table.Td>
+                            <OriginBadges origin={m.origin} />
+                          </Table.Td>
+                          <Table.Td>
+                            <Group gap={6}>
+                              <EgressBadge to={m.egress} />
+                              {m.winner && (
+                                <Badge size="xs" variant="filled">
+                                  winner
+                                </Badge>
+                              )}
+                            </Group>
+                          </Table.Td>
+                        </Table.Tr>
+                      ))}
+                    </Table.Tbody>
+                  </Table>
+                </Table.ScrollContainer>
               )}
-            </div>
+            </Stack>
           )}
 
           {data.ip && (
-            <div>
-              <Group gap="xs" mb={4}>
-                <Text size="sm" fw={600}>
-                  {data.ip.ip}
-                </Text>
-                <Text size="sm" c="dimmed">
-                  →
-                </Text>
-                <EgressBadge to={data.ip.egress} />
-                <Text size="xs" c="dimmed">
-                  last write wins · mark {data.ip.mark.toString(16)} · table {data.ip.table}
-                  {data.ip.oif ? ` · out ${data.ip.oif}` : ""}
-                </Text>
-              </Group>
-              {data.ip.matches.length === 0 ? (
-                <Text size="xs" c="dimmed">
-                  In no steering set; takes the default egress.
-                </Text>
-              ) : (
-                <Table withTableBorder>
-                  <Table.Thead>
-                    <Table.Tr>
-                      <Table.Th>Order</Table.Th>
-                      <Table.Th>Set</Table.Th>
-                      <Table.Th>Prefix</Table.Th>
-                      <Table.Th>Egress</Table.Th>
-                    </Table.Tr>
-                  </Table.Thead>
-                  <Table.Tbody>
-                    {data.ip.matches.map((m, i) => (
-                      <Table.Tr key={m.set + m.prefix}>
-                        <Table.Td>
-                          <Text size="xs" ff="monospace">
-                            {m.order}
-                          </Text>
-                        </Table.Td>
-                        <Table.Td>
-                          <Group gap={4}>
-                            <Code>{m.set}</Code>
-                            {m.dynamic && (
-                              <Badge size="xs" variant="outline">
-                                resolver
-                              </Badge>
-                            )}
-                          </Group>
-                        </Table.Td>
-                        <Table.Td>
-                          <Code>{m.prefix}</Code>
-                        </Table.Td>
-                        <Table.Td>
-                          <Group gap={6}>
-                            <EgressBadge to={m.target} />
-                            {/* The last hit wins here, not the first. */}
-                            {i === data.ip!.matches.length - 1 && (
-                              <Badge size="xs" variant="filled">
-                                winner
-                              </Badge>
-                            )}
-                          </Group>
-                        </Table.Td>
+            <Stack gap={6}>
+              <IpVerdict ip={data.ip} />
+              <Text size="xs" c="dimmed">
+                mark 0x{data.ip.mark.toString(16)} · table {data.ip.table} · every matching set
+                fires and the last one listed decides
+              </Text>
+              {data.ip.matches.length > 0 && (
+                <Table.ScrollContainer minWidth={420}>
+                  <Table withTableBorder fz="xs">
+                    <Table.Thead>
+                      <Table.Tr>
+                        <Table.Th>Order</Table.Th>
+                        <Table.Th>Set</Table.Th>
+                        <Table.Th>Prefix</Table.Th>
+                        <Table.Th>Egress</Table.Th>
                       </Table.Tr>
-                    ))}
-                  </Table.Tbody>
-                </Table>
+                    </Table.Thead>
+                    <Table.Tbody>
+                      {data.ip.matches.map((m, i) => (
+                        <Table.Tr key={m.set + m.prefix}>
+                          <Table.Td>
+                            <Text size="xs" ff="monospace">
+                              {m.order}
+                            </Text>
+                          </Table.Td>
+                          <Table.Td>
+                            <Group gap={4}>
+                              <Code>{m.set}</Code>
+                              {m.dynamic && (
+                                <Badge size="xs" variant="outline">
+                                  resolver
+                                </Badge>
+                              )}
+                            </Group>
+                          </Table.Td>
+                          <Table.Td>
+                            <Code>{m.prefix}</Code>
+                          </Table.Td>
+                          <Table.Td>
+                            <Group gap={6}>
+                              <EgressBadge to={m.target} />
+                              {/* The last hit wins here, not the first. */}
+                              {i === data.ip!.matches.length - 1 && (
+                                <Badge size="xs" variant="filled">
+                                  winner
+                                </Badge>
+                              )}
+                            </Group>
+                          </Table.Td>
+                        </Table.Tr>
+                      ))}
+                    </Table.Tbody>
+                  </Table>
+                </Table.ScrollContainer>
               )}
-            </div>
+            </Stack>
           )}
 
           {!data.domain && !data.ip && (
@@ -330,10 +433,9 @@ export function Rules({
           )}
         </Group>
         <Text size="xs" c="dimmed" mb="md">
-          Everything below comes from one snapshot of a single generation, so a rule-set refresh
-          landing mid-request cannot mix one generation's matchers with another's plan. Default
-          egress <b>{data?.default_egress ?? "—"}</b>
-          {data?.uplink ? ` · uplink ${data.uplink}` : ""}.
+          Anything unmatched goes <b>{data?.default_egress ?? "—"}</b>
+          {data?.uplink ? ` · uplink ${data.uplink}` : ""}. Tap an order cell for how each layer
+          decides between overlapping rules.
         </Text>
 
         <Group gap="sm" mb="md" align="flex-end">
@@ -423,24 +525,7 @@ export function Rules({
                     <EgressBadge to={e.action} />
                   </Table.Td>
                   <Table.Td>
-                    <Group gap={4}>
-                      {e.origin.length === 0 ? (
-                        <Text size="xs" c="dimmed">
-                          —
-                        </Text>
-                      ) : (
-                        e.origin.map((o, i) => (
-                          <Badge
-                            key={i}
-                            size="xs"
-                            variant="light"
-                            color={o.source === "config" ? "blue" : "grape"}
-                          >
-                            {originLabel(o)}
-                          </Badge>
-                        ))
-                      )}
-                    </Group>
+                    <OriginBadges origin={e.origin} />
                   </Table.Td>
                   <Table.Td>
                     <OrderCell entry={e} />
