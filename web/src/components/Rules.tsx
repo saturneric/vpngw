@@ -15,7 +15,7 @@ import {
   Title,
 } from "@mantine/core";
 import { useDebouncedValue } from "@mantine/hooks";
-import { IconSearch, IconRoute } from "@tabler/icons-react";
+import { IconLock, IconRoute, IconSearch, IconWorld } from "@tabler/icons-react";
 import { useLookup, useRules } from "../lib/hooks";
 import {
   originLabel,
@@ -34,7 +34,12 @@ const PAGE = 50;
 /** Egress pill: direct (no VPN) reads distinct from a tunnel. */
 function EgressBadge({ to }: { to: string }) {
   return (
-    <Badge variant="light" color={to === "direct" ? "orange" : "teal"} size="sm">
+    <Badge
+      variant="light"
+      color={to === "direct" ? "orange" : "teal"}
+      size="sm"
+      leftSection={to === "direct" ? <IconWorld size={11} /> : <IconLock size={11} />}
+    >
       {to}
     </Badge>
   );

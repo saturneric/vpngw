@@ -11,12 +11,15 @@ import {
   Title,
   UnstyledButton,
   Anchor,
+  Select,
 } from "@mantine/core";
 import {
   IconArrowDown,
   IconArrowUp,
   IconSearch,
   IconSelector,
+  IconLock,
+  IconWorld,
 } from "@tabler/icons-react";
 import { useInViewport } from "@mantine/hooks";
 import { useConnections } from "../lib/hooks";
@@ -88,7 +91,13 @@ function EgressBadge({ egress }: { egress: string | null }) {
   }
   const direct = egress === "direct";
   return (
-    <Badge variant="light" color={direct ? "orange" : "teal"} size="sm">
+    // An icon as well as a colour, so the distinction survives colour blindness.
+    <Badge
+      variant="light"
+      color={direct ? "orange" : "teal"}
+      size="sm"
+      leftSection={direct ? <IconWorld size={11} /> : <IconLock size={11} />}
+    >
       {egress}
     </Badge>
   );
@@ -139,6 +148,8 @@ function Th({
 
 export function Activity() {
   const { ref: viewRef, inViewport } = useInViewport();
+  const [device, setDevice] = useState<string | null>(null);
+  const [egress, setEgress] = useState<string | null>(null);
   const { data, isLoading, dataUpdatedAt } = useConnections(inViewport);
   const [sortKey, setSortKey] = useState<SortKey>("up_rate");
   const [desc, setDesc] = useState(true);
@@ -185,10 +196,23 @@ export function Activity() {
     return out;
   }, [data, dataUpdatedAt]);
 
+  const devices = useMemo(
+    () => [...new Set(withRates.map(deviceLabel))].sort(),
+    [withRates],
+  );
+  const egresses = useMemo(
+    () => [...new Set(withRates.map((c) => c.egress).filter((e): e is string => !!e))].sort(),
+    [withRates],
+  );
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return withRates;
-    return withRates.filter(
+    const scoped = withRates.filter(
+      (c) =>
+        (!device || deviceLabel(c) === device) && (!egress || c.egress === egress),
+    );
+    if (!q) return scoped;
+    return scoped.filter(
       (c) =>
         deviceLabel(c).toLowerCase().includes(q) ||
         c.src_ip.toLowerCase().includes(q) ||
@@ -197,7 +221,7 @@ export function Activity() {
         c.proto.toLowerCase().includes(q) ||
         (c.state ?? "").toLowerCase().includes(q),
     );
-  }, [withRates, query]);
+  }, [withRates, query, device, egress]);
 
   const rows = useMemo(() => {
     const accessor = ACCESSORS[sortKey];
@@ -234,28 +258,56 @@ export function Activity() {
         </Title>
         {data && (
           <Badge variant="light" color="gray">
-            {query.trim() ? `${rows.length} / ${data.length}` : data.length}{" "}
+            {query.trim() || device || egress ? `${rows.length} / ${data.length}` : data.length}{" "}
             active
           </Badge>
         )}
       </Group>
 
-      <TextInput
-        placeholder="Filter by device, IP, host, egress, proto, state…"
-        leftSection={<IconSearch size={16} />}
-        value={query}
-        onChange={(e) => {
-          setQuery(e.currentTarget.value);
-          setPage(1);
-        }}
-        mb="md"
-      />
+      <Group gap="sm" mb="md" wrap="wrap">
+        <TextInput
+          placeholder="Filter by device, IP, host, egress, proto, state…"
+          aria-label="Filter connections"
+          leftSection={<IconSearch size={16} />}
+          value={query}
+          onChange={(e) => {
+            setQuery(e.currentTarget.value);
+            setPage(1);
+          }}
+          style={{ flex: 1, minWidth: 200 }}
+        />
+        <Select
+          placeholder="Any device"
+          aria-label="Filter by device"
+          clearable
+          searchable
+          data={devices}
+          value={device}
+          onChange={(v) => {
+            setDevice(v);
+            setPage(1);
+          }}
+          w={160}
+        />
+        <Select
+          placeholder="Any egress"
+          aria-label="Filter by egress"
+          clearable
+          data={egresses}
+          value={egress}
+          onChange={(v) => {
+            setEgress(v);
+            setPage(1);
+          }}
+          w={140}
+        />
+      </Group>
 
       {isLoading ? (
         <Skeleton height={120} />
       ) : rows.length === 0 ? (
         <Text c="dimmed" ta="center" py="xl">
-          {query.trim()
+          {query.trim() || device || egress
             ? "No connections match your filter."
             : "No active connections right now."}
         </Text>
@@ -295,7 +347,15 @@ export function Activity() {
               {pageRows.map((c) => (
                 <Table.Tr key={connKey(c)}>
                   <Table.Td>
-                    <Text size="sm">{deviceLabel(c)}</Text>
+                    {/* Click a device to see only its flows. */}
+                    <UnstyledButton
+                      onClick={() => {
+                        setDevice(deviceLabel(c));
+                        setPage(1);
+                      }}
+                    >
+                      <Text size="sm">{deviceLabel(c)}</Text>
+                    </UnstyledButton>
                   </Table.Td>
                   <Table.Td>
                     <Text size="xs" c="dimmed" ff="monospace">
