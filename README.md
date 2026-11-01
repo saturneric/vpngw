@@ -161,6 +161,8 @@ No route requires authentication; see the note on reachability above.
 - `GET /api/connections` — live active connections (from conntrack), attributed per device
   with destination hostname and the egress each was routed through.
 - `GET /api/traffic` — current up/down throughput, aggregate and per device.
+- `GET /api/traffic/history?window=10m|1h|24h` — recent throughput (per second for 10m, per
+  minute otherwise), aggregate and per device. In memory; a restart starts it again.
 
 Peer public keys contain `/`, `+`, `=` — clients must `encodeURIComponent(pubkey)` for the
 `/api/peers/{pubkey}/…` routes.

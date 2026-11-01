@@ -121,6 +121,8 @@ const READ_ENDPOINTS: &[&str] = &[
     "/api/wg/stats",
     "/api/connections",
     "/api/traffic",
+    "/api/traffic/history",
+    "/api/traffic/history?window=24h",
     "/api/controller",
     "/api/evidence",
     "/api/controller/events",

@@ -211,6 +211,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/wg/stats", get(wg_stats))
         .route("/api/connections", get(connections))
         .route("/api/traffic", get(traffic))
+        .route("/api/traffic/history", get(traffic_history))
         .with_state(state)
         // Everything else is the embedded React UI (see the `web/` project).
         .fallback(static_asset)
@@ -818,6 +819,22 @@ fn egress_map(cfg: &Config, store: &Store) -> anyhow::Result<EgressMap> {
 /// Current up/down throughput, in aggregate and per device (sampled once a second).
 async fn traffic(State(st): State<AppState>) -> Json<crate::trace::meter::Snapshot> {
     Json(st.meter.snapshot())
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoryQuery {
+    window: Option<String>,
+}
+
+/// Recent throughput: `?window=10m` (per second, the default), `1h` or `24h` (per minute).
+async fn traffic_history(
+    State(st): State<AppState>,
+    Query(q): Query<HistoryQuery>,
+) -> ApiResult<Json<crate::trace::meter::Series>> {
+    let raw = q.window.as_deref().unwrap_or("10m");
+    let window = crate::trace::meter::Window::parse(raw)
+        .ok_or_else(|| ApiError::bad_request(format!("window must be 10m, 1h or 24h, not {raw:?}")))?;
+    Ok(Json(st.meter.history(window)))
 }
 
 /// Recent DNS lookups made by one device (newest last).
