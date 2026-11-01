@@ -31,8 +31,11 @@ jobs:
       - name: Build
         run: cargo build --workspace --all-targets
 
+      # Two invocations: cargo refuses `--doc` alongside other target selectors.
       - name: Unit and doc tests
-        run: cargo test --workspace --lib --bins --doc
+        run: |
+          cargo test --workspace --lib --bins
+          cargo test --workspace --doc
 
   e0:
     name: controller, verifier and fixture replay
