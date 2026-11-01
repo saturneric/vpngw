@@ -62,6 +62,13 @@ fn probe() -> Result<(), Skip> {
 /// and those depend on names, addresses, rules and routes, not on link type.
 fn setup_script(plan: &PolicyPlan, cfg: &Config) -> String {
     let mut s = String::from("set -e\nip link set lo up\n");
+    // `ip route get … iif` is an input lookup, which answers EHOSTUNREACH while forwarding is
+    // off. A new namespace copies the host's v4 setting, so without this the tier passed on any
+    // machine running Docker and failed on one that was not. Written through /proc because
+    // `sysctl` is not on an unprivileged PATH everywhere.
+    s.push_str("echo 1 > /proc/sys/net/ipv4/ip_forward\n");
+    s.push_str("echo 1 > /proc/sys/net/ipv6/conf/all/forwarding\n");
+
 
     let mut ifaces = vec![plan.device.iface.clone(), plan.firewall.uplink.clone()];
     ifaces.extend(plan.upstreams.iter().map(|u| u.iface.clone()));

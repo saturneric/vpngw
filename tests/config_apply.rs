@@ -47,6 +47,10 @@ async fn env(with_controller: bool) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = common::example();
     cfg.state_dir = dir.path().to_path_buf();
+    // Pinned to the uplink the seeded plan below is built with. Left to detection, the apply path
+    // reads this machine's /proc/net/route, and a host whose default route is not on `eth0`
+    // compiles a different plan from a domain-only edit and waits on a convergence.
+    cfg.routing.uplink = Some("eth0".into());
     let cfg = Arc::new(cfg);
 
     // Write the file first, then parse the running configuration back *out of it*. In
