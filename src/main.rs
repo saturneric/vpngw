@@ -435,7 +435,13 @@ async fn main() -> Result<()> {
                 Err(e) => warn!(error = %e, "teardown failed"),
             }
         } else {
-            info!("leaving kernel data plane in place for a seamless restart");
+            // Only as seamless as the network namespace is durable. Under Docker's bridge mode
+            // the data plane lives in the container's own namespace and goes with it, so the
+            // successor cold-boots — observed in production on 2026-11-14 as a 34 s outage.
+            info!(
+                "leaving kernel data plane in place for the next start; it outlives this \
+                 process only if its network namespace does (a container's does not)"
+            );
         }
     }
 
