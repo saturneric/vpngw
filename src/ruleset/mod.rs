@@ -219,6 +219,20 @@ fn fetch(url: &str, cache: &Path) -> Result<Vec<u8>> {
             }
 
             match req.call() {
+                // Not modified: serve the cached body — unless an earlier bug cached an empty
+                // one, in which case drop the ETag and force a full re-download next sweep.
+                // ureq 2 only turns a status >= 400 into an error, so a 304 arrives here as a
+                // success with an empty body. Matched as `Err(Status(304, _))` it never fired:
+                // every refresh read the empty body as a throttled response and re-downloaded
+                // the whole set from a mirror instead.
+                Ok(resp) if resp.status() == 304 => match serve_cache(&data_path) {
+                    Ok(buf) => return Ok(buf),
+                    Err(_) => {
+                        warn!(url = %cand, "cached rule-set is empty; dropping ETag and refetching");
+                        let _ = std::fs::remove_file(&etag_path);
+                        etag = None;
+                    }
+                },
                 Ok(resp) => {
                     let new_etag = resp.header("ETag").map(str::to_string);
                     let mut buf = Vec::new();
@@ -254,18 +268,14 @@ fn fetch(url: &str, cache: &Path) -> Result<Vec<u8>> {
                     // usually succeeds — so this is expected noise, not a failure. The real
                     // failure (every candidate on every sweep exhausted) is surfaced by the
                     // `with_context` on `serve_cache` below at WARN via `resolve_into`.
-                    debug!(url = %cand, bytes = buf.len(), attempt, "non-rule-set response; trying next candidate (throttled?)");
-                }
-                // Not modified: serve the cached body — unless an earlier bug cached an empty
-                // one, in which case drop the ETag and force a full re-download next sweep.
-                Err(ureq::Error::Status(304, _)) => match serve_cache(&data_path) {
-                    Ok(buf) => return Ok(buf),
-                    Err(_) => {
-                        warn!(url = %cand, "cached rule-set is empty; dropping ETag and refetching");
-                        let _ = std::fs::remove_file(&etag_path);
-                        etag = None;
+                    // Losing the configured origin is worth seeing, though: it means every byte
+                    // of this rule-set now comes from a host the operator never named.
+                    if i == 0 {
+                        info!(url = %cand, bytes = buf.len(), attempt, "configured origin returned no rule-set; trying mirrors");
+                    } else {
+                        debug!(url = %cand, bytes = buf.len(), attempt, "non-rule-set response; trying next candidate (throttled?)");
                     }
-                },
+                }
                 // Any other status or transport error: record it and try the next candidate.
                 Err(e) => {
                     last_err = Some(format!("{cand}: {e}"));
@@ -481,6 +491,67 @@ mod tests {
         let cfg = Config::load(std::path::Path::new("config.example.yaml")).unwrap();
         assert!(!any_configured(&cfg));
         assert!(min_refresh(&cfg).is_none());
+    }
+
+    /// An origin that answers our `If-None-Match` with 304 must be served from the cache, on
+    /// the first request. ureq hands a 304 back as a success with an empty body, which the fetch
+    /// loop used to read as a throttled response: it retried every sweep and finally fell back
+    /// to the cache, and for a GitHub-backed URL it re-downloaded the set from a mirror first —
+    /// which is how production revalidated nothing on every refresh. The result alone cannot
+    /// tell the two apart (both end in the cached bytes), so the server counts the requests.
+    #[test]
+    fn not_modified_is_served_from_the_cache() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let url = format!("http://{addr}/geosite-x.srs");
+        let server = std::thread::spawn(move || {
+            let mut requests = 0;
+            let mut conditional = 0;
+            for stream in listener.incoming() {
+                let mut stream = stream.expect("accept");
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).expect("read");
+                if request_line.starts_with("GET /stop") {
+                    break;
+                }
+                requests += 1;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).expect("read") == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("if-none-match: \"v1\"") {
+                        conditional += 1;
+                    }
+                }
+                stream
+                    .write_all(b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\n\r\n")
+                    .expect("write");
+            }
+            (requests, conditional)
+        });
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let cached = b"SRS\x01cached body".to_vec();
+        let stem = slug(&url);
+        std::fs::write(dir.path().join(format!("{stem}.srs")), &cached).expect("seed body");
+        std::fs::write(dir.path().join(format!("{stem}.etag")), "\"v1\"").expect("seed etag");
+
+        let got = fetch(&url, dir.path()).expect("a 304 is a cache hit, not a failure");
+
+        std::net::TcpStream::connect(addr)
+            .and_then(|mut s| s.write_all(b"GET /stop HTTP/1.1\r\n\r\n"))
+            .expect("stop the server");
+        let (requests, conditional) = server.join().expect("server");
+        assert_eq!(got, cached);
+        assert_eq!((requests, conditional), (1, 1), "one conditional request, answered from the cache");
+        assert!(
+            dir.path().join(format!("{stem}.etag")).exists(),
+            "a good cache keeps its ETag for the next revalidation"
+        );
     }
 }
 
