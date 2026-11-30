@@ -21,9 +21,12 @@ RUN npm --prefix web ci
 #    member needs a manifest and a source file to exist for cargo to resolve the graph, so the
 #    evidence crate's manifest is copied and its lib stubbed alongside the root's.
 #    VPNGW_SKIP_WEB_BUILD avoids invoking npm here; removing the stubs' own artifacts forces a
-#    real recompile later. The `*vpngw*` glob is deliberate: a library artifact is named
-#    `libvpngw_evidence-*.rlib`, so a `vpngw*` glob would leave the empty stub behind and the
-#    real build would link against it.
+#    real recompile later. `cargo clean -p` does that removal because only cargo knows where
+#    its artifacts live: this step used to `rm target/release/deps/*vpngw*`, and when a newer
+#    toolchain (the base image floats on `rust:1`) moved them under `target/release/build/`, the
+#    glob matched nothing. The empty evidence stub survived, the real sources arrived with older
+#    mtimes than the stub build, cargo judged the stub fresh, and the real build linked against
+#    an empty crate — 181 "could not find `schema` in `vpngw_evidence`" errors.
 #    `cargo fetch` precedes the build because `build --release` downloads only what the release
 #    binary needs. The `kerneltest` stage compiles the test targets with no network at all, so
 #    the dev-dependencies (proptest, criterion, tempfile and their trees) have to be in the
@@ -38,8 +41,8 @@ RUN mkdir -p src/bin benches crates/evidence/src \
     && echo 'fn main() {}' > benches/core.rs \
     && cargo fetch --locked \
     && VPNGW_SKIP_WEB_BUILD=1 cargo build --release \
-    && rm -rf src benches crates/evidence/src \
-       target/release/deps/*vpngw* target/release/vpngw*
+    && cargo clean --release -p vpngw -p vpngw-evidence \
+    && rm -rf src benches crates/evidence/src
 
 # --- real build ---
 COPY . .
