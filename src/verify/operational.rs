@@ -46,7 +46,7 @@ use vpngw_evidence::ids::{
 };
 use vpngw_evidence::records::PlanRecord;
 use vpngw_evidence::schema::{
-    CapabilitySnapshot, Event, RunOutcome, SnapshotPurpose,
+    CapabilitySnapshot, Event, Phase as CtlPhase, RunOutcome, SnapshotPurpose,
 };
 use vpngw_evidence::sink::{
     ArtifactRef, OperationScope, PlanRef, SnapshotRequest, TraceSink,
@@ -122,6 +122,11 @@ struct Active {
     /// able to show the order the data plane came down in.
     final_segment: bool,
     baseline: Baseline,
+    /// Whether the last pass recorded *in this segment* ended converged — what a rotation
+    /// claims in `RunFinished`. False until a pass ends here: a segment with no pass of its own
+    /// (a `--dns-only` one, or one rotated at a resolver boundary before any pass) has nothing
+    /// to claim.
+    last_pass_converged: bool,
 }
 
 enum State {
@@ -280,6 +285,7 @@ impl OperationalSink {
             rotate_requested: None,
             final_segment: false,
             baseline,
+            last_pass_converged: false,
         })
     }
 
@@ -394,7 +400,9 @@ impl OperationalSink {
         let baseline = a.baseline.clone();
         let sealed = a.dir.clone();
 
-        if let Err(e) = a.writer.finish(RunOutcome::Rotated { reason: reason.clone() }, false) {
+        if let Err(e) =
+            a.writer.finish(RunOutcome::Rotated { reason: reason.clone() }, a.last_pass_converged)
+        {
             warn!(error = %e, "could not seal a rotated segment");
         }
 
@@ -496,12 +504,19 @@ impl TraceSink for OperationalSink {
         // A pass ends with `ControllerPhaseChanged`: the executor is awaited, both snapshots are
         // written, and no allocated id is left unreferenced. That is the controller's boundary.
         let boundary = matches!(event, Event::ControllerPhaseChanged(_));
+        let converged = match &event {
+            Event::ControllerPhaseChanged(e) => Some(e.phase == CtlPhase::Converged),
+            _ => None,
+        };
         let mut st = self.state.lock().expect("state");
         let State::Recording(a) = &*st else { return Ok(0) };
         let writer = a.writer.clone();
         match writer.emit(origin, desired_generation, event) {
             Ok(seq) => {
                 if let State::Recording(a) = &mut *st {
+                    if let Some(c) = converged {
+                        a.last_pass_converged = c;
+                    }
                     if a.rotate_requested.is_none() {
                         a.rotate_requested = self.budget_crossed(a);
                     }

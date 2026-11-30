@@ -67,6 +67,10 @@ fn generous() -> (Limits, Retention) {
 /// "converged" without reporting its residual comparison violates `INV-GENERATION` — the
 /// verifier will not take a producer's word that nothing was left over.
 fn write_pass(sink: &Arc<OperationalSink>, pass: u64) {
+    write_pass_ending(sink, pass, CtlPhase::Converged);
+}
+
+fn write_pass_ending(sink: &Arc<OperationalSink>, pass: u64, phase: CtlPhase) {
     let plan = sample_plan();
     let _ = sink.plan(1, &|| plan.clone());
     let snap = converged_snapshot(&plan);
@@ -95,7 +99,7 @@ fn write_pass(sink: &Arc<OperationalSink>, pass: u64) {
         Some(1),
         Event::ControllerPhaseChanged(ControllerPhaseChanged {
             pass,
-            phase: CtlPhase::Converged,
+            phase,
             desired_generation: 1,
             observed_generation: 1,
             residual_drift: Vec::new(),
@@ -223,6 +227,40 @@ fn a_rotated_segment_is_sealed_as_rotated() {
         "the sealed predecessor should say it rotated, got {outcome:?}"
     );
     assert_eq!(verify_bundle(&first).outcome, Outcome::Pass, "and still reach a verdict");
+}
+
+/// A rotated segment claims what its own last pass showed. Rotation used to hard-code
+/// `converged_at_end: false`, so every daily segment of a healthy production gateway recorded
+/// that it had not converged — a false statement the verifier happened to ignore.
+#[test]
+fn a_rotated_segment_claims_what_its_last_pass_showed() {
+    let tmp = tempfile::TempDir::new().expect("tmp");
+    let (_, r) = generous();
+    let limits = Limits { segment_bytes: 1, segment_age: Duration::from_secs(86_400) };
+    let sink = OperationalSink::start(seed(tmp.path(), limits, r));
+    write_pass_ending(&sink, 1, CtlPhase::Converged);
+    write_pass_ending(&sink, 2, CtlPhase::Reconciling);
+    sink.finish(RunOutcome::Completed, true);
+
+    let claims: Vec<Option<bool>> = dirs(tmp.path())
+        .iter()
+        .take(2)
+        .map(|dir| {
+            let run = LoadedRun::load(dir).expect("loads");
+            run.events.iter().find_map(|e| match &e.event {
+                Event::RunFinished(f) if matches!(f.outcome, RunOutcome::Rotated { .. }) => {
+                    Some(f.converged_at_end)
+                }
+                _ => None,
+            })
+        })
+        .collect();
+    assert_eq!(claims, vec![Some(true), Some(false)], "each rotation claims its own last pass");
+
+    let first = &dirs(tmp.path())[0];
+    let report = verify_bundle(first);
+    assert_eq!(report.outcome, Outcome::Pass, "{:#?}", report.violations);
+    assert!(report.statistics.converged_at_end, "and the claim agrees with the evidence");
 }
 
 /// No forward pointer. A crash between sealing one segment and creating the next must not leave
