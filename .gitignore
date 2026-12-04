@@ -26,6 +26,7 @@ yarn-error.log*
 *.pem
 .env
 .env.*
+!.env.example
 
 # --- Runtime state (peer DB, generated keys, ruleset cache) ---
 # Normally a Docker volume / /var/lib/vpngw, but ignore local strays.
@@ -50,3 +51,6 @@ Thumbs.db
 /tmp/
 perf.data*
 flamegraph.svg
+evidence-download/
+docs/
+/docker-compose.override.yml

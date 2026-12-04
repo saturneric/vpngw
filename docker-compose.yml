@@ -18,13 +18,14 @@ services:
     # `wg0`'s listen_port must be reachable from the user's devices; DNAT publishes it.
     # WireGuard is roaming UDP, so it tolerates the port-forward.
     #
-    # The API/UI on 51821 is open unless passkey login is set up (`ui.passkey`), and is
-    # published on every host interface. VPN clients do not need this publish (they reach it
-    # at the wg0 address inside the container), so the host's firewall is what keeps it off
-    # untrusted networks.
+    # The API/UI on 51821 is open unless passkey login is set up (`ui.passkey`), so it is
+    # published on the host's loopback only. Your devices do not need this publish: over the
+    # VPN they reach the UI at the gateway's wg0 address (e.g. http://10.8.0.1:51821). To
+    # publish it on every interface, override `ports:` in docker-compose.override.yml and
+    # make sure the host firewall keeps it off untrusted networks.
     ports:
       - "51820:51820/udp"
-      - "0.0.0.0:51821:51821/tcp"
+      - "127.0.0.1:51821:51821/tcp"
     cap_add:
       - NET_ADMIN
     environment:
@@ -68,16 +69,15 @@ services:
       - net.netfilter.nf_conntrack_acct=1
     # The host must have the wireguard module loaded (modprobe wireguard) — kernel modules
     # are global. No /dev/net/tun needed — this is kernel WireGuard, not a userspace TUN.
+    #
+    # ./config holds config.yaml. It is mounted read-write so the web UI's Config tab can
+    # apply edits (it keeps the previous file as config.yaml.bak); add `:ro` to forbid that.
     volumes:
-      - ./config.yaml:/etc/vpngw/config.yaml:ro
+      - ./config:/etc/vpngw/
       - vpngw-state:/var/lib/vpngw
-    networks:
-      vpn:
-        ipv4_address: 172.31.0.8
-        ipv6_address: fd01:beee:beee::8
     restart: unless-stopped
-    # The daemon now handles SIGTERM gracefully (drains the API/DNS, leaves the kernel
-    # data plane up); give it room to finish before Docker escalates to SIGKILL.
+    # The daemon handles SIGTERM gracefully (drains the API/DNS); give it room to finish
+    # before Docker escalates to SIGKILL.
     stop_grace_period: 15s
     # Self-contained probe (no curl in the image): the binary hits its own /api/health.
     healthcheck:
@@ -94,24 +94,5 @@ services:
       retries: 3
       start_period: 20s
 
-  adguardhome:
-    image: adguard/adguardhome
-    volumes:
-      - adguardhome-work:/opt/adguardhome/work
-      - adguardhome-conf:/opt/adguardhome/conf
-    ports:
-      - "3000:3000/tcp"
-    networks:
-      vpn:
-        ipv4_address: 172.31.0.16
-        ipv6_address: fd01:beee:beee::10
-    restart: unless-stopped
-
 volumes:
   vpngw-state:
-  adguardhome-work:
-  adguardhome-conf:
-
-networks:
-  vpn:
-    external: true
